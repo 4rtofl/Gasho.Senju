@@ -1,0 +1,219 @@
+// SPDX-FileCopyrightText: 2026 4rtofl
+//
+// SPDX-License-Identifier: MPL-2.0
+
+//! gasho-senju's registration with the Gasho server, as gasho-daemon registers a working server (its config.rs): a
+//! registration code is exchanged at `/api/pair` (`kind: "senju"`) for the device's id and token, kept in
+//! ~/.config/gasho/senju.json (mode 0600).
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use gasho_protocol::{DeviceKind, PairRequest, PairResponse};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Credentials {
+    /// Base URL of the Gasho server, e.g. http://192.168.1.10:7740
+    pub server: String,
+    pub device_id: String,
+    pub token: String,
+    pub name: String,
+}
+
+/// GASHO_SENJU_CONFIG, else ~/.config/gasho/senju.json.
+pub fn credentials_path() -> PathBuf {
+    match std::env::var_os("GASHO_SENJU_CONFIG") {
+        Some(p) => PathBuf::from(p),
+        None => std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+            .join(".config")
+            .join("gasho")
+            .join("senju.json"),
+    }
+}
+
+pub fn load_credentials(file: &Path) -> Result<Credentials, String> {
+    let raw = fs::read_to_string(file).map_err(|_| {
+        format!(
+            "{} not found. Register gasho-senju first: gasho-senju register --server <url> --code <code>",
+            file.display()
+        )
+    })?;
+    let c: Credentials =
+        serde_json::from_str(&raw).map_err(|e| format!("{}: {e}; register gasho-senju again", file.display()))?;
+    if c.server.is_empty() || c.device_id.is_empty() || c.token.is_empty() {
+        return Err(format!("{} is incomplete; register gasho-senju again", file.display()));
+    }
+    Ok(c)
+}
+
+pub fn save_credentials(file: &Path, c: &Credentials) -> std::io::Result<()> {
+    if let Some(dir) = file.parent() {
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    }
+    let mut text = serde_json::to_string_pretty(c).map_err(std::io::Error::other)?;
+    text.push('\n');
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(file)?;
+    f.write_all(text.as_bytes())?;
+    fs::set_permissions(file, fs::Permissions::from_mode(0o600))
+}
+
+/// `URL.origin`: http(s)://host[:port], without the default port, the path, the query and the fragment.
+pub fn origin(url: &str) -> Result<String, String> {
+    let (scheme, rest) = url.split_once("://").ok_or_else(|| format!("Invalid URL: {url}"))?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("not an http(s) URL: {url}"));
+    }
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    if host.is_empty() {
+        return Err(format!("Invalid URL: {url}"));
+    }
+    let host = match (scheme.as_str(), host.rsplit_once(':')) {
+        ("http", Some((h, "80"))) | ("https", Some((h, "443"))) => h.to_string(),
+        _ => host,
+    };
+    Ok(format!("{scheme}://{host}"))
+}
+
+/// http(s)://host:port -> ws(s)://host:port/ws/senju: the Gasho server's door for Senjus.
+pub fn senju_url(server: &str) -> Result<String, String> {
+    let base = origin(server)?;
+    let (scheme, host) = base.split_once("://").unwrap_or(("http", &base));
+    Ok(format!(
+        "{}://{host}/ws/senju",
+        if scheme == "https" { "wss" } else { "ws" }
+    ))
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(std::time::Duration::from_secs(30)))
+        .build()
+        .new_agent()
+}
+
+/// Exchanges a registration code for this Senju's id and token.
+pub fn register(server: &str, code: &str, name: &str) -> Result<Credentials, String> {
+    let base = origin(server)?;
+    let body = PairRequest {
+        code: code.trim().to_string(),
+        kind: DeviceKind::Senju,
+        name: name.to_string(),
+    };
+    let mut res = agent()
+        .post(&format!("{base}/api/pair"))
+        .header("content-type", "application/json")
+        .send(serde_json::to_string(&body).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("fetch failed: {e}"))?;
+    let status = res.status();
+    let text = res.body_mut().read_to_string().unwrap_or_default();
+    let data: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    match serde_json::from_value::<PairResponse>(data.clone()) {
+        Ok(PairResponse {
+            device_id,
+            token: Some(token),
+            name: given,
+        }) if status.is_success() && !device_id.is_empty() && !token.is_empty() => Ok(Credentials {
+            server: base,
+            device_id,
+            token,
+            name: if given.is_empty() { name.to_string() } else { given },
+        }),
+        _ => {
+            let why = data
+                .get("error")
+                .and_then(|e| e.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| status.canonical_reason().unwrap_or("").to_string());
+            Err(format!("registration failed ({}): {why}", status.as_u16()))
+        }
+    }
+}
+
+/// Where `server` says the Gasho server now is: its `/.well-known/gasho-hub` answers `{"hub":"http://<host>:7742"}` once
+/// the screen (gasho-web) has taken over its port (4rtofl/Gasho.Epic#4), as gasho-daemon follows it.
+pub fn discover_hub(server: &str) -> Result<String, String> {
+    let base = origin(server)?;
+    let a = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(std::time::Duration::from_secs(5)))
+        .build()
+        .new_agent();
+    let mut res = a
+        .get(&format!("{base}/.well-known/gasho-hub"))
+        .header("accept", "application/json")
+        .call()
+        .map_err(|e| format!("fetch failed: {e}"))?;
+    if !res.status().is_success() {
+        return Err(format!("{base}/.well-known/gasho-hub: {}", res.status().as_u16()));
+    }
+    let text = res
+        .body_mut()
+        .with_config()
+        .limit(64 * 1024)
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("not JSON: {e}"))?;
+    let hub = v
+        .get("hub")
+        .and_then(|h| h.as_str())
+        .ok_or_else(|| "no hub in the answer".to_string())?;
+    origin(hub)
+}
+
+/// Writes `server` into the registration in `file`, keeping the rest, when it still holds `device_id`'s.
+pub fn move_server(file: &Path, device_id: &str, server: &str) -> Result<(), String> {
+    let mut c = load_credentials(file)?;
+    if c.device_id != device_id {
+        return Err(format!("{} now holds another registration", file.display()));
+    }
+    c.server = server.to_string();
+    save_credentials(file, &c).map_err(|e| format!("{}: {e}", file.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls_are_made_as_gasho_daemon_makes_them() {
+        assert_eq!(origin("http://Host:80/x?y").unwrap(), "http://host");
+        assert_eq!(origin("https://h:7740/").unwrap(), "https://h:7740");
+        assert!(origin("ftp://h").is_err());
+        assert!(origin("h:7740").is_err());
+        assert_eq!(senju_url("http://h:7740").unwrap(), "ws://h:7740/ws/senju");
+        assert_eq!(senju_url("https://h").unwrap(), "wss://h/ws/senju");
+    }
+
+    #[test]
+    fn the_registration_is_kept_for_its_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gasho").join("senju.json");
+        let c = Credentials {
+            server: "http://h:7740".into(),
+            device_id: "d1".into(),
+            token: "t".into(),
+            name: "desk".into(),
+        };
+        save_credentials(&file, &c).unwrap();
+        assert_eq!(load_credentials(&file).unwrap(), c);
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(v["deviceId"], "d1");
+        move_server(&file, "d1", "http://h:7742").unwrap();
+        assert_eq!(load_credentials(&file).unwrap().server, "http://h:7742");
+        assert!(move_server(&file, "d2", "http://x").is_err());
+        assert!(load_credentials(&dir.path().join("none.json")).is_err());
+    }
+}

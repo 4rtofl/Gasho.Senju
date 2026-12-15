@@ -1,0 +1,294 @@
+// SPDX-FileCopyrightText: 2026 4rtofl
+//
+// SPDX-License-Identifier: MPL-2.0
+
+//! The connection to the Gasho server, as gasho-daemon keeps its own (its hub_client.rs): a WebSocket to `/ws/senju`
+//! opened with the device's token (hello), its state once welcomed (status, and again whenever it changes), the
+//! commands done one at a time (screen.request -> screen.result), and connecting again with backoff when it drops.
+//! When the URL opens no WebSocket, `/.well-known/gasho-hub` says where the Gasho server went.
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use gasho_protocol::{
+    HubToSenju, ScreenCommand, ScreenRefusal, ScreenRefusalKind, ScreenResult, ScreenSession, SenjuToHub,
+};
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+use crate::credentials::{self, Credentials};
+use crate::message::{self, Incoming};
+use crate::senju::Senju;
+
+/// The Gasho server does not know the registration, or revoked it: register again.
+pub const CLOSE_INVALID_CREDENTIALS: u16 = 4001;
+/// Another connection of the same device took this one's place (two gasho-senju with the same token).
+pub const CLOSE_REPLACED: u16 = 4002;
+/// The Beta feature senju is off on the Gasho server: tried again, seldom.
+pub const CLOSE_DISABLED: u16 = 4003;
+
+/// Why gasho-senju stopped connecting.
+#[derive(Debug, PartialEq, Eq)]
+pub enum End {
+    /// The registration is not known (4001): register again.
+    Rejected(String),
+    /// Another gasho-senju with this registration connected (4002): connecting again would only push it out.
+    Replaced(String),
+}
+
+/// How long to wait before connecting again.
+#[derive(Clone, Debug)]
+pub struct Backoff {
+    pub first: Duration,
+    pub max: Duration,
+    /// While the Beta feature senju is off (4003).
+    pub disabled_first: Duration,
+    pub disabled_max: Duration,
+}
+
+impl Default for Backoff {
+    fn default() -> Backoff {
+        Backoff {
+            first: Duration::from_secs(1),
+            max: Duration::from_secs(30),
+            disabled_first: Duration::from_secs(60),
+            disabled_max: Duration::from_secs(300),
+        }
+    }
+}
+
+pub struct Connect {
+    pub credentials: Credentials,
+    /// Where the registration is kept: told the Gasho server's new URL when it moved.
+    pub file: Option<PathBuf>,
+    pub backoff: Backoff,
+}
+
+/// A command, with the connection it came on.
+type Request = (u64, String, ScreenSession, ScreenCommand);
+
+fn text(m: &SenjuToHub) -> String {
+    serde_json::to_string(m).expect("a message is JSON")
+}
+
+fn log(what: &str) {
+    eprintln!("gasho-senju: {what}");
+}
+
+/// Connects to the Gasho server and keeps connecting, until it says not to.
+pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
+    let (requests, mut queued) = mpsc::unbounded_channel::<Request>();
+    let (answers, mut answered) = mpsc::unbounded_channel::<(u64, SenjuToHub)>();
+    // The connection now: a command that came on one before is not done (the Gasho server gave up on it).
+    let current = Arc::new(AtomicU64::new(0));
+    // The commands are done one at a time, in the order they came: the screen is one.
+    let worker = senju.clone();
+    let now = current.clone();
+    let doing = tokio::spawn(async move {
+        while let Some((conn, id, session, command)) = queued.recv().await {
+            if now.load(Ordering::SeqCst) != conn {
+                worker.record().event("dropped", Some(&id));
+                continue;
+            }
+            let s = worker.clone();
+            let done = tokio::task::spawn_blocking(move || {
+                let result = s.run(&id, &session, &command);
+                SenjuToHub::ScreenResult { request_id: id, result }
+            })
+            .await;
+            match done {
+                Ok(m) => {
+                    let _ = answers.send((conn, m));
+                }
+                Err(e) => log(&format!("a command failed: {e}")),
+            }
+        }
+    });
+
+    let Connect {
+        credentials: creds,
+        file,
+        backoff: wait,
+    } = c;
+    let mut server = creds.server.clone();
+    let mut url = match credentials::senju_url(&server) {
+        Ok(u) => u,
+        Err(e) => {
+            doing.abort();
+            return End::Rejected(e);
+        }
+    };
+    let hello = text(&SenjuToHub::Hello {
+        device_id: creds.device_id.clone(),
+        token: creds.token.clone(),
+        senju_version: crate::VERSION.to_string(),
+        platform: senju.platform().platform(),
+    });
+    let mut backoff = wait.first;
+    let mut disabled = wait.disabled_first;
+    let mut conn = 0u64;
+    // The Gasho server that `/.well-known/gasho-hub` named, being tried: its URL and its WebSocket's.
+    let mut trying: Option<(String, String)> = None;
+    loop {
+        conn += 1;
+        current.store(conn, Ordering::SeqCst);
+        let target = trying.as_ref().map_or_else(|| url.clone(), |(_, ws)| ws.clone());
+        let mut opened = false;
+        let mut ready = false;
+        let close = match tokio_tungstenite::connect_async(target.as_str()).await {
+            Ok((ws, _)) => {
+                opened = true;
+                let (mut write, mut read) = ws.split();
+                let mut changes = senju.watch();
+                let mut close: Option<(u16, String)> = None;
+                if write.send(Message::text(hello.clone())).await.is_ok() {
+                    loop {
+                        tokio::select! {
+                            frame = read.next() => match frame {
+                                Some(Ok(Message::Text(t))) => match message::read(&t) {
+                                    Incoming::Message(HubToSenju::Welcome) => {
+                                        if ready {
+                                            continue;
+                                        }
+                                        ready = true;
+                                        backoff = wait.first;
+                                        disabled = wait.disabled_first;
+                                        log(&format!("connected to {target}"));
+                                        senju.record().event("connected", Some(&target));
+                                        if let Some((found, ws)) = trying.take() {
+                                            log(&format!("the Gasho server moved from {server} to {found}"));
+                                            if let Some(f) = &file
+                                                && let Err(e) = credentials::move_server(f, &creds.device_id, &found)
+                                            {
+                                                log(&e);
+                                            }
+                                            server = found;
+                                            url = ws;
+                                        }
+                                        senju.set_connected(true);
+                                        changes.mark_unchanged();
+                                        // Answers of a connection before belong to requests the Gasho server gave up.
+                                        while answered.try_recv().is_ok() {}
+                                        if write.send(Message::text(text(&senju.status()))).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Incoming::Message(HubToSenju::ScreenRequest { request_id, session, command }) => {
+                                        if ready {
+                                            let _ = requests.send((conn, request_id, session, command));
+                                        }
+                                    }
+                                    Incoming::Message(HubToSenju::Unrecognized) => {}
+                                    Incoming::Unreadable { request_id, why } => {
+                                        log(&format!("could not read command {request_id}: {why}"));
+                                        senju.record().unreadable(&request_id, &why);
+                                        let m = SenjuToHub::ScreenResult {
+                                            request_id,
+                                            result: ScreenResult {
+                                                image: None,
+                                                text: None,
+                                                refused: Some(ScreenRefusal {
+                                                    kind: ScreenRefusalKind::Unsupported,
+                                                    reason: "この命令は、この版の gasho-senju には読めませんでした（知らない欄があります）。".into(),
+                                                }),
+                                            },
+                                        };
+                                        if write.send(Message::text(text(&m))).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Incoming::Dropped(why) => log(&format!("dropped a message: {why}")),
+                                },
+                                Some(Ok(Message::Close(frame))) => {
+                                    close = frame.map(|f| (u16::from(f.code), f.reason.to_string()));
+                                    break;
+                                }
+                                Some(Ok(_)) => {}
+                                Some(Err(_)) | None => break,
+                            },
+                            Some((from, m)) = answered.recv(), if ready => {
+                                if from == conn && write.send(Message::text(text(&m))).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(()) = changes.changed(), if ready => {
+                                changes.mark_unchanged();
+                                if write.send(Message::text(text(&senju.status()))).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                close
+            }
+            Err(_) => None,
+        };
+        // Nothing it was sent is done any more.
+        current.store(0, Ordering::SeqCst);
+        senju.set_connected(false);
+        let (code, reason) = close.unwrap_or((u16::from(CloseCode::Abnormal), String::new()));
+        if ready {
+            log(&format!("disconnected ({code} {reason})"));
+            senju.record().event("disconnected", Some(&format!("{code} {reason}")));
+        }
+        // The Gasho server that was named did not take gasho-senju: back to the registration's, left as it is.
+        let named_failed = !ready && trying.is_some();
+        if let Some((found, _)) = trying.take().filter(|_| named_failed) {
+            log(&format!(
+                "{found} did not take gasho-senju ({code} {reason}); trying {url} again"
+            ));
+        } else if !opened {
+            let from = server.clone();
+            let found = tokio::task::spawn_blocking(move || credentials::discover_hub(&from))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            if let Ok(found) = found
+                && let Ok(ws) = credentials::senju_url(&found)
+                && ws != url
+            {
+                log(&format!("{server} says the Gasho server is at {found}"));
+                trying = Some((found, ws));
+                continue;
+            }
+        }
+        if !named_failed {
+            match code {
+                CLOSE_INVALID_CREDENTIALS => {
+                    doing.abort();
+                    return End::Rejected(if reason.is_empty() {
+                        "invalid credentials".into()
+                    } else {
+                        reason
+                    });
+                }
+                CLOSE_REPLACED => {
+                    doing.abort();
+                    return End::Replaced(if reason.is_empty() {
+                        "replaced by another connection".into()
+                    } else {
+                        reason
+                    });
+                }
+                CLOSE_DISABLED => {
+                    log(&format!(
+                        "the Gasho server does not take Senjus now ({reason}); trying again in {} s",
+                        disabled.as_secs()
+                    ));
+                    tokio::time::sleep(disabled).await;
+                    disabled = (disabled * 2).min(wait.disabled_max);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(wait.max);
+    }
+}
+
+#[cfg(test)]
+mod tests;

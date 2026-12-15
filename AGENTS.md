@@ -1,0 +1,44 @@
+# エージェントへの決まり
+
+Gasho.Senju で作業するエージェント（Claude Code・Codex など）が守ることです。`CLAUDE.md` は、このファイルを読み込むだけです。Gasho の 8 つのリポジトリで、リポジトリ名のほかは同じ文面にしています。
+
+貢献の決まりは [Gasho.Epic の CONTRIBUTING.md](https://github.com/4rtofl/Gasho.Epic/blob/main/CONTRIBUTING.md) に、このリポジトリの必須のチェックと手元で確かめるコマンドは [CONTRIBUTING.md](CONTRIBUTING.md) にあり、エージェントもそれに従います。ここには、エージェントが作業の中で必ず守ることを抜き出します。
+
+## Issue
+
+- Issue は、利用者に頼まれたときだけ、Gasho.Epic にテンプレートの形で立てます。各リポジトリには、Gasho.Epic の Issue につながない Issue を立てません。各リポジトリでの作業は、取りかかる人（エージェントも含む）が、そのリポジトリに sub-issue を立て、Gasho.Epic の親の Issue につなぎます。作業は、その sub-issue で行います
+- 取りかかるときは、作業を始める前に、作業する sub-issue に自分を Assign し、Status を「In progress」にします。親の Issue（Gasho.Epic の Issue）も、最初の sub-issue に取りかかるときに、同じようにします
+
+```sh
+gh issue edit <番号> -R 4rtofl/<リポジトリ> --add-assignee @me
+gh api graphql \
+  -f query='mutation($issue: ID!) { setIssueStatus(input: {issueId: $issue, statusId: "IS_kgAE"}) { clientMutationId } }' \
+  -f issue="$(gh issue view <番号> -R 4rtofl/<リポジトリ> --json id -q .id)"
+```
+
+`IS_kgAE` は「In progress」の ID です（値は組織 4rtofl で共通）。
+
+## PR
+
+- ブランチは、このリポジトリに `feat/<sub-issue の番号>-<短い名前>` で作ります。不具合を直すときは `fix/<sub-issue の番号>-<短い名前>` にします。fork からは出しません
+- PR の題は、やることを日本語の「〜する」で書き、末尾に `（4rtofl/Gasho.Epic#<親の番号>）` を付けます。題の番号は、Gasho.Epic の親の Issue の番号です
+- PR の本文には、作業した sub-issue を `Closes 4rtofl/Gasho.Senju#<sub-issue の番号>` と書きます。マージで sub-issue が閉じます
+- コミットには、エージェントの trailer を付けます（Claude Code なら `Co-Authored-By:` と `Claude-Session:`）
+- 自分ではマージしません。マージは、自動マージか人が行います
+
+## UI/UX の Epic の PR を見張る
+
+- 親の Issue に `ui-ux` があり、Gasho.Epic の Epic の PR（`epic/<親の番号>`）に `review:ui-ux` が付いたら、sub PR がすべてマージされたあとも作業を終えず、監視のタスクで Approve を待ちます。待つのは、親の Issue を立てた人以外の Org の人の Approve が付き、`epic-acceptance` が通るまでです
+- Approve が付いたら、続けて、Epic の PR がマージされたか（`state` が `MERGED`）を監視のタスクで確かめます
+- マージされずに止まったとき（必須のチェックが落ちた、`hold` が付いた、PR が閉じられた、Approve が外れた）は、理由を調べて利用者に知らせます
+- 待つあいだは、通知や監視のタスクで待ち、短い間隔で問い合わせ続けません
+- sub-issue がすべて Gasho.GPUI にある親は、Approve を待たずに進む扱い（[Gasho.Epic#677](https://github.com/4rtofl/Gasho.Epic/issues/677)）なので、マージの確認だけをします
+
+```sh
+gh pr view <番号> -R 4rtofl/Gasho.Epic --json state,reviewDecision,labels,statusCheckRollup
+```
+
+## 貢献の流れを変えるとき
+
+- 貢献の流れ（Issue のテンプレートとラベル、Status、ブランチと PR の書き方、自動マージ、Epic の PR のレビュー、リリース、ルールセットと必須のチェック、手元で確かめるコマンド）を変える作業では、Gasho.Epic の CONTRIBUTING.md も、同じ親の Issue の中で直します。直すのは、Gasho.Epic の sub-issue です。同じ親に、それを受け持つ Gasho.Epic の sub-issue が無ければ、利用者に知らせます
+- このリポジトリの必須のチェックや、手元で確かめるコマンドを変えたときは、このリポジトリの CONTRIBUTING.md を、同じ PR で直します

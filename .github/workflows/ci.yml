@@ -76,11 +76,15 @@ jobs:
   # session bus, PipeWire and the portals are its own. The first consent is given beforehand there, in the test only.
   test-wayland:
     name: test (linux-wayland-${{ matrix.desktop }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        desktop: [gnome, kde]
+        include:
+          - desktop: gnome
+            runner: ubuntu-latest
+          - desktop: kde
+            runner: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       # kwin's screencast renders with OpenGL on a DRM device: vgem's, a virtual one (Mesa renders in software).
@@ -90,6 +94,7 @@ jobs:
           sudo modprobe vgem || {
             sudo apt-get update && sudo apt-get install -y "linux-modules-extra-$(uname -r)" && sudo modprobe vgem
           }
+          uname -r
           ls -l /dev/dri
           for d in /sys/class/drm/card*; do echo "$d: $(cat "$d/device/uevent" | tr '\n' ' ')"; done
       - run: docker build -t gasho-senju-wayland-test wayland/tests

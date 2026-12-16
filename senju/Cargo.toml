@@ -15,6 +15,7 @@ gasho-senju-core = { path = "../core" }
 tokio.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+gasho-senju-wayland = { path = "../wayland" }
 gasho-senju-x11 = { path = "../x11" }
 
 [dev-dependencies]

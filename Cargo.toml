@@ -5,7 +5,7 @@
 # gasho-senju: the common core (core/), the parts of each desktop (x11/; Windows, macOS and Wayland come later), the
 # program (senju/), and a fake Gasho server for the tests (testhub/).
 [workspace]
-members = ["core", "senju", "testhub", "x11"]
+members = ["core", "senju", "testhub", "wayland", "x11"]
 resolver = "3"
 
 [workspace.package]

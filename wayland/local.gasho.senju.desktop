@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: 2026 4rtofl
+#
+# SPDX-License-Identifier: MPL-2.0
+
+[Desktop Entry]
+Type=Application
+Name=Gasho Senju
+Comment=Shows this desktop's screens to Gasho's sessions and sends them their input
+Exec=gasho-senju run
+Icon=preferences-desktop-remote-desktop
+Terminal=false
+NoDisplay=true
+Categories=Utility;

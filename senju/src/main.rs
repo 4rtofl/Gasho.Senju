@@ -15,16 +15,22 @@ const USAGE: &str = "\
 usage:
   gasho-senju register --server <url> --code <code> [--name <name>]
       Registers this desktop with the Gasho server (a code from Gasho's settings).
-  gasho-senju [run] [--display <:0>] [--stop-key <keys>] [--max-image <px>] [--no-mark] [--no-guard]
-                    [--log <file> | --no-log]
+  gasho-senju [run] [--desktop x11|wayland] [--display <:0>] [--stop-key <keys>] [--max-image <px>] [--no-mark]
+                    [--no-guard] [--log <file> | --no-log]
       Runs, connected to the Gasho server, until stopped (Ctrl+C).
   gasho-senju version
 
-The stop key (ctrl+alt+shift+s unless --stop-key says otherwise) stops gasho-senju: every command is refused until
-the person presses it again. Touching the mouse or the keyboard stops it too.
+The desktop: Wayland in a Wayland session (XDG_SESSION_TYPE, else WAYLAND_DISPLAY), else X11 (DISPLAY); --desktop
+or --display says otherwise.
+
+On X11, the stop key (ctrl+alt+shift+s unless --stop-key says otherwise) stops gasho-senju: every command is refused
+until the person presses it again. Touching the mouse or the keyboard stops it too. On Wayland, the desktop asks the
+person the first time whether gasho-senju may see and use the screen; ending the sharing where the desktop shows it
+stops gasho-senju.
 
 Files: GASHO_SENJU_CONFIG (~/.config/gasho/senju.json) keeps the registration, GASHO_SENJU_LOG
-($XDG_STATE_HOME/gasho/senju.jsonl) the record of commands and answers (without images).";
+($XDG_STATE_HOME/gasho/senju.jsonl) the record of commands and answers (without images), and on Wayland
+$XDG_STATE_HOME/gasho/senju-wayland.token the desktop's restore token (its consent, kept).";
 
 fn hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
@@ -66,6 +72,7 @@ fn register_with(args: &[String]) -> Result<(), String> {
 }
 
 struct RunArgs {
+    desktop: Option<String>,
     display: Option<String>,
     stop_key: Option<String>,
     mark: bool,
@@ -75,6 +82,7 @@ struct RunArgs {
 
 fn run_args(args: &[String]) -> Result<RunArgs, String> {
     let mut a = RunArgs {
+        desktop: None,
         display: None,
         stop_key: None,
         mark: true,
@@ -84,6 +92,7 @@ fn run_args(args: &[String]) -> Result<RunArgs, String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--desktop" => a.desktop = Some(value(args, &mut i)?),
             "--display" => a.display = Some(value(args, &mut i)?),
             "--stop-key" => a.stop_key = Some(value(args, &mut i)?),
             "--max-image" => {
@@ -105,15 +114,66 @@ fn run_args(args: &[String]) -> Result<RunArgs, String> {
     Ok(a)
 }
 
+/// The desktops of Linux gasho-senju has a part for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Desktop {
+    X11,
+    Wayland,
+}
+
+/// Which desktop to run on: as --desktop says, X11 with --display, else the session's (XDG_SESSION_TYPE, then
+/// WAYLAND_DISPLAY and DISPLAY). A Wayland session has DISPLAY too (Xwayland), which shows its X11 windows only.
+fn desktop(flag: Option<&str>, display: bool, env: impl Fn(&str) -> Option<String>) -> Result<Desktop, String> {
+    let set = |k: &str| env(k).is_some_and(|v| !v.is_empty());
+    match flag {
+        Some("x11") => return Ok(Desktop::X11),
+        Some("wayland") => return Ok(Desktop::Wayland),
+        Some(other) => return Err(format!("--desktop: x11 or wayland, not {other}")),
+        None => {}
+    }
+    if display {
+        return Ok(Desktop::X11);
+    }
+    match env("XDG_SESSION_TYPE").as_deref() {
+        Some("wayland") if set("WAYLAND_DISPLAY") => return Ok(Desktop::Wayland),
+        Some("x11") if set("DISPLAY") => return Ok(Desktop::X11),
+        _ => {}
+    }
+    if set("WAYLAND_DISPLAY") {
+        Ok(Desktop::Wayland)
+    } else if set("DISPLAY") {
+        Ok(Desktop::X11)
+    } else {
+        Err("no desktop: neither WAYLAND_DISPLAY nor DISPLAY is set (or pass --desktop, --display)".into())
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn start(a: &RunArgs, record: Record) -> Result<Arc<Senju>, String> {
+    match desktop(a.desktop.as_deref(), a.display.is_some(), |k| std::env::var(k).ok())? {
+        Desktop::X11 => start_x11(a, record),
+        Desktop::Wayland => {
+            use gasho_senju_wayland::{Options as WaylandOptions, Wayland};
+            if a.stop_key.is_some() {
+                return Err(
+                    "--stop-key: Wayland lets no program take a key for itself; end the desktop's sharing to stop gasho-senju"
+                        .into(),
+                );
+            }
+            Senju::start(
+                |events| Wayland::open(WaylandOptions::default(), events),
+                a.options.clone(),
+                record,
+            )
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn start_x11(a: &RunArgs, record: Record) -> Result<Arc<Senju>, String> {
     use gasho_senju_x11::{Options as X11Options, X11};
     if a.display.is_none() && std::env::var_os("DISPLAY").is_none() {
-        return Err(if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            "this is a Wayland desktop without X11 (DISPLAY): gasho-senju does not run on Wayland yet".into()
-        } else {
-            "no X display: set DISPLAY, or pass --display".into()
-        });
+        return Err("no X display: set DISPLAY, or pass --display".into());
     }
     let mut o = X11Options {
         display: a.display.clone(),
@@ -135,7 +195,8 @@ fn start(a: &RunArgs, record: Record) -> Result<Arc<Senju>, String> {
 
 #[cfg(not(target_os = "linux"))]
 fn start(_: &RunArgs, _: Record) -> Result<Arc<Senju>, String> {
-    Err("gasho-senju runs on Linux (X11) only, for now".into())
+    let _ = (desktop, Desktop::X11, Desktop::Wayland);
+    Err("gasho-senju runs on Linux (X11 and Wayland) only, for now".into())
 }
 
 fn run(args: &[String]) -> Result<ExitCode, String> {
@@ -201,4 +262,39 @@ fn main() -> ExitCode {
         eprintln!("gasho-senju: {e}");
         ExitCode::FAILURE
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |k| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+    }
+
+    #[test]
+    fn the_desktop_is_the_sessions_unless_told() {
+        let wayland = [
+            ("XDG_SESSION_TYPE", "wayland"),
+            ("WAYLAND_DISPLAY", "wayland-0"),
+            ("DISPLAY", ":0"),
+        ];
+        // A Wayland session has Xwayland's DISPLAY too: it is Wayland.
+        assert_eq!(desktop(None, false, env(&wayland)), Ok(Desktop::Wayland));
+        assert_eq!(desktop(None, true, env(&wayland)), Ok(Desktop::X11));
+        assert_eq!(desktop(Some("x11"), false, env(&wayland)), Ok(Desktop::X11));
+        assert_eq!(
+            desktop(None, false, env(&[("XDG_SESSION_TYPE", "x11"), ("DISPLAY", ":0")])),
+            Ok(Desktop::X11)
+        );
+        // Without XDG_SESSION_TYPE (started from a shell that lacks it): what is there.
+        assert_eq!(desktop(None, false, env(&[("WAYLAND_DISPLAY", "wayland-0")])), Ok(Desktop::Wayland));
+        assert_eq!(desktop(None, false, env(&[("DISPLAY", ":99")])), Ok(Desktop::X11));
+        assert_eq!(
+            desktop(None, false, env(&[("XDG_SESSION_TYPE", "wayland"), ("DISPLAY", ":0")])),
+            Ok(Desktop::X11)
+        );
+        assert!(desktop(None, false, env(&[])).is_err());
+        assert!(desktop(Some("mir"), false, env(&wayland)).is_err());
+    }
 }

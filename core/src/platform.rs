@@ -60,6 +60,9 @@ pub enum Event {
     ScreensChanged,
     /// It waits for the person (`Some`: what to do), or no more (`None`).
     NeedsHuman(Option<String>),
+    /// The person stopped gasho-senju some other way than the stop key (on Wayland, by ending the desktop's sharing):
+    /// why, for people. It stays stopped until gasho-senju starts again.
+    Stop(String),
 }
 
 /// Where the desktop's part tells the core what happens; it may call this from any thread.

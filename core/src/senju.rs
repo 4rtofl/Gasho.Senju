@@ -354,6 +354,7 @@ impl Senju {
                 }
             }
             Event::NeedsHuman(what) => self.set_needs_human(true, what),
+            Event::Stop(why) => self.stop(&why),
         }
     }
 
@@ -413,11 +414,17 @@ impl Senju {
         if let Some(stop) = &self.state().stopped {
             return Some(refused(
                 ScreenRefusalKind::Stopped,
-                format!(
-                    "gasho-senju の止めるスイッチが入っています（{}）。人が {} で戻すまで、命令はすべて断られます。自分でやり直さず、人に知らせてください。",
-                    stop.why,
-                    self.stop_key_name()
-                ),
+                match self.platform.stop_key() {
+                    Some(_) => format!(
+                        "gasho-senju の止めるスイッチが入っています（{}）。人が {} で戻すまで、命令はすべて断られます。自分でやり直さず、人に知らせてください。",
+                        stop.why,
+                        self.stop_key_name()
+                    ),
+                    None => format!(
+                        "gasho-senju の止めるスイッチが入っています（{}）。人が戻すまで、命令はすべて断られます。自分でやり直さず、人に知らせてください。",
+                        stop.why
+                    ),
+                },
             ));
         }
         self.set_needs_human(false, self.platform.needs_human());

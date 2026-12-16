@@ -337,6 +337,18 @@ fn the_stop_switch_refuses_every_command_until_the_person_starts_it_again() {
 }
 
 #[test]
+fn the_desktop_tells_that_the_person_stopped_it() {
+    let (s, d, _dir) = start();
+    // On Wayland: the person ended the desktop's sharing.
+    emit(&d, Event::Stop("人が画面の共有を止めました".into()));
+    assert!(s.is_stopped());
+    let r = run(&s, json!({ "type": "screenshot" }));
+    assert_eq!(kind(&r), Some(ScreenRefusalKind::Stopped), "{r:?}");
+    assert!(r.refused.unwrap().reason.contains("人が画面の共有を止めました"));
+    assert_eq!(d.shown.lock().unwrap().last(), Some(&Shown::Stopped));
+}
+
+#[test]
 fn the_persons_touch_stops_a_command_on_its_way() {
     let (s, d, _dir) = start();
     *d.per_char.lock().unwrap() = Duration::from_millis(10);

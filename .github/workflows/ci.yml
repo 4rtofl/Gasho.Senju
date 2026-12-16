@@ -84,7 +84,7 @@ jobs:
           - desktop: gnome
             runner: ubuntu-latest
           - desktop: kde
-            runner: ubuntu-24.04
+            runner: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       # kwin's screencast renders with OpenGL on a DRM device: vgem's, a virtual one (Mesa renders in software).

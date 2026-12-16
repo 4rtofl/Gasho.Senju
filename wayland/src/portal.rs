@@ -248,9 +248,7 @@ pub async fn locked(conn: &ashpd::zbus::Connection) -> bool {
         ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver"),
         ("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver"),
     ] {
-        let reply = conn
-            .call_method(Some(name), path, Some(name), "GetActive", &())
-            .await;
+        let reply = conn.call_method(Some(name), path, Some(name), "GetActive", &()).await;
         if let Ok(m) = reply
             && let Ok(active) = m.body().deserialize::<bool>()
         {

@@ -68,7 +68,9 @@ impl Default for Options {
 #[derive(Clone, Debug, PartialEq)]
 enum Phase {
     /// Asking the desktop; `asked`: long enough that the desktop must be asking the person.
-    Starting { asked: bool },
+    Starting {
+        asked: bool,
+    },
     Ready,
     Denied,
     Failed(String),
@@ -78,7 +80,8 @@ enum Phase {
 
 const ASKING: &str = "デスクトップが、gasho-senju に画面を見せて操作させてよいかを人に聞いています。人がデスクトップの問いに答えてください（次からは聞かずに戻ります）。";
 const DENIED: &str = "デスクトップの問いで、gasho-senju に画面を見せて操作させることが許されませんでした。許すときは、人が gasho-senju を起動し直して、問いに答えてください。";
-const ENDED: &str = "人がデスクトップで画面の共有を止めました。また使わせるときは、人が gasho-senju を起動し直してください。";
+const ENDED: &str =
+    "人がデスクトップで画面の共有を止めました。また使わせるときは、人が gasho-senju を起動し直してください。";
 const LOCKED: &str = "画面がロックされています。人が画面のロックを解いてください。";
 
 struct Inner {
@@ -192,7 +195,9 @@ impl Wayland {
         if options.desktop_file
             && let Err(e) = put_desktop_file()
         {
-            eprintln!("gasho-senju: cannot put the .desktop file of {APP_ID} ({e}); the desktop may not name gasho-senju");
+            eprintln!(
+                "gasho-senju: cannot put the .desktop file of {APP_ID} ({e}); the desktop may not name gasho-senju"
+            );
         }
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -317,7 +322,8 @@ impl Inner {
 
     fn fail(&self, e: String) {
         eprintln!("gasho-senju: the desktop's session did not start: {e}");
-        let why = format!("デスクトップで画面の共有を始められませんでした（{e}）。人が gasho-senju を起動し直してください。");
+        let why =
+            format!("デスクトップで画面の共有を始められませんでした（{e}）。人が gasho-senju を起動し直してください。");
         self.set_phase(Phase::Failed(e));
         (self.events)(Event::NeedsHuman(Some(why)));
     }
@@ -348,9 +354,7 @@ impl Inner {
         if let Some(why) = self.waiting() {
             return Err(Failure::NeedsHuman(why));
         }
-        self.live
-            .get()
-            .ok_or_else(|| Failure::NeedsHuman(ASKING.into()))
+        self.live.get().ok_or_else(|| Failure::NeedsHuman(ASKING.into()))
     }
 
     fn input(&self, f: impl AsyncFnOnce(&Live) -> ashpd::Result<()>) -> Result<()> {
@@ -367,7 +371,9 @@ impl Inner {
     fn clipboard(&self) -> Result<std::sync::MutexGuard<'_, Option<Clipboard>>> {
         let mut c = self.clipboard.lock().unwrap_or_else(|e| e.into_inner());
         if c.is_none() {
-            *c = Some(Clipboard::open(APP_ID).map_err(|e| Failure::Failed(format!("クリップボードを使えません（{e}）。")))?);
+            *c = Some(
+                Clipboard::open(APP_ID).map_err(|e| Failure::Failed(format!("クリップボードを使えません（{e}）。")))?,
+            );
         }
         Ok(c)
     }
@@ -442,9 +448,8 @@ impl Platform for Wayland {
     fn move_to(&self, x: i32, y: i32) -> Result<()> {
         let (node, lx, ly) = {
             let ds = self.s.displays.lock().unwrap_or_else(|e| e.into_inner());
-            let inside = |d: &Display| {
-                (d.x..d.x + d.width as i32).contains(&x) && (d.y..d.y + d.height as i32).contains(&y)
-            };
+            let inside =
+                |d: &Display| (d.x..d.x + d.width as i32).contains(&x) && (d.y..d.y + d.height as i32).contains(&y);
             let Some((d, n)) = ds.iter().find(|(d, _)| inside(d)).or(ds.first()) else {
                 return Err(Failure::Failed("画面が見つかりません。".into()));
             };
@@ -547,7 +552,10 @@ mod tests {
             },
         ];
         let ds = displays_of(&streams, |n| (n == 40).then_some((2880, 1800)));
-        assert_eq!(ds.iter().map(|(d, n)| (d.id.as_str(), *n)).collect::<Vec<_>>(), [("0", 40), ("1", 50)]);
+        assert_eq!(
+            ds.iter().map(|(d, n)| (d.id.as_str(), *n)).collect::<Vec<_>>(),
+            [("0", 40), ("1", 50)]
+        );
         assert!(ds[0].0.primary && !ds[1].0.primary);
         assert_eq!((ds[0].0.width, ds[0].0.height, ds[0].0.scale), (1440, 900, Some(2.0)));
         assert_eq!((ds[1].0.x, ds[1].0.scale), (1440, None));

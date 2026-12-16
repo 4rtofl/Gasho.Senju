@@ -69,17 +69,14 @@ kde)
 <Menu><Name>Applications</Name><DefaultAppDirs/><Include><All/></Include></Menu>
 MENU
     kbuildsycoca6 --noincremental >>"$log" 2>&1 || true
+    # kwin's screencast renders with OpenGL, on a DRM device: none, and the portal finds no screencast.
+    [ -n "$(ls /dev/dri 2>/dev/null)" ] ||
+        { echo "desktop.sh: KDE's desktop needs a DRM device (/dev/dri), for kwin's screencast" >&2; exit 1; }
     # kwin_wayland carries a file capability (CAP_SYS_NICE) a container does not allow: a copy goes without it.
     cp "$(command -v kwin_wayland)" "$XDG_RUNTIME_DIR/kwin_wayland"
     env -u WAYLAND_DISPLAY QT_LOGGING_RULES="${GASHO_SENJU_KWIN_LOG:-}" "$XDG_RUNTIME_DIR/kwin_wayland" --virtual --width 1440 --height 900 --no-lockscreen --socket "$WAYLAND_DISPLAY" >>"$log" 2>&1 &
     started $!
     wait_for "$WAYLAND_DISPLAY"
-    # kwin asks for the portals as it starts, before its plugins (the screencast's) are loaded: KDE's portal started
-    # then finds no screencast. It goes, and the session bus starts it again when it is asked for.
-    until gdbus call --session --dest org.kde.KWin --object-path /KWin --method org.kde.KWin.supportInformation \
-        2>/dev/null | grep -q screencast; do sleep 0.2; done
-    sleep 0.5
-    pkill -f libexec/xdg-desktop-portal-kde || true
     ;;
 gnome)
     mutter --headless --virtual-monitor 1440x900 --wayland-display "$WAYLAND_DISPLAY" --no-x11 >>"$log" 2>&1 &
@@ -98,4 +95,10 @@ until gdbus introspect --session --dest org.freedesktop.portal.Desktop --object-
 done
 
 export GASHO_SENJU_TEST_WAYLAND="$WAYLAND_DISPLAY" GASHO_SENJU_TEST_DESKTOP="$desktop"
-"$@"
+# A failure shows what the desktop said.
+"$@" || {
+    status=$?
+    echo "desktop.sh: the command failed ($status); the end of $log:" >&2
+    tail -80 "$log" >&2
+    exit $status
+}

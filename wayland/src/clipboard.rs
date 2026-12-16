@@ -79,7 +79,9 @@ impl Clipboard {
 
     fn ask(&self, job: impl FnOnce(mpsc::Sender<Result<(), String>>) -> Job) -> Result<(), String> {
         let (tx, rx) = mpsc::channel();
-        self.jobs.send(job(tx)).map_err(|_| "the clipboard's thread ended".to_string())?;
+        self.jobs
+            .send(job(tx))
+            .map_err(|_| "the clipboard's thread ended".to_string())?;
         let _ = rustix::io::write(&self.wake, &[1]);
         rx.recv_timeout(Duration::from_secs(10))
             .map_err(|_| "the clipboard did not answer".to_string())?
@@ -141,7 +143,9 @@ impl Client {
         st.shm = Some(globals.bind(&qh, 1..=1, ()).map_err(|_| need("wl_shm"))?);
         st.wm = Some(globals.bind(&qh, 1..=6, ()).map_err(|_| need("xdg_wm_base"))?);
         let seat: WlSeat = globals.bind(&qh, 1..=7, ()).map_err(|_| need("wl_seat"))?;
-        let manager: WlDataDeviceManager = globals.bind(&qh, 1..=3, ()).map_err(|_| need("wl_data_device_manager"))?;
+        let manager: WlDataDeviceManager = globals
+            .bind(&qh, 1..=3, ())
+            .map_err(|_| need("wl_data_device_manager"))?;
         st.device = Some(manager.get_data_device(&seat, &qh, ()));
         // The seat's capabilities bring its keyboard.
         queue.roundtrip(&mut st).map_err(|e| format!("Wayland: {e}"))?;
@@ -189,11 +193,11 @@ impl Client {
 
     fn serve(&mut self, jobs: mpsc::Receiver<Job>, wake: OwnedFd) {
         loop {
-            if let Err(e) = self.queue.dispatch_pending(&mut self.st).and_then(|_| {
-                self.queue
-                    .flush()
-                    .map_err(wayland_client::DispatchError::Backend)
-            }) {
+            if let Err(e) = self
+                .queue
+                .dispatch_pending(&mut self.st)
+                .and_then(|_| self.queue.flush().map_err(wayland_client::DispatchError::Backend))
+            {
                 eprintln!("gasho-senju: the Wayland display's connection ended: {e}");
                 return;
             }
@@ -202,10 +206,7 @@ impl Client {
             };
             let (display, woken) = {
                 let fd = guard.connection_fd();
-                let mut fds = [
-                    PollFd::new(&fd, PollFlags::IN),
-                    PollFd::new(&wake, PollFlags::IN),
-                ];
+                let mut fds = [PollFd::new(&fd, PollFlags::IN), PollFd::new(&wake, PollFlags::IN)];
                 if poll(&mut fds, None).is_err() {
                     (false, false)
                 } else {
@@ -420,7 +421,15 @@ macro_rules! no_events {
         }
     )*};
 }
-no_events!(WlCompositor, WlShm, WlShmPool, WlBuffer, WlSurface, WlDataDeviceManager, XdgToplevel);
+no_events!(
+    WlCompositor,
+    WlShm,
+    WlShmPool,
+    WlBuffer,
+    WlSurface,
+    WlDataDeviceManager,
+    XdgToplevel
+);
 
 impl Dispatch<WlSeat, ()> for State {
     fn event(st: &mut State, seat: &WlSeat, e: wl_seat::Event, _: &(), _: &Connection, qh: &QueueHandle<State>) {
@@ -502,7 +511,14 @@ impl Dispatch<WlDataDevice, ()> for State {
 }
 
 impl Dispatch<WlDataOffer, ()> for State {
-    fn event(st: &mut State, offer: &WlDataOffer, e: wl_data_offer::Event, _: &(), _: &Connection, _: &QueueHandle<State>) {
+    fn event(
+        st: &mut State,
+        offer: &WlDataOffer,
+        e: wl_data_offer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<State>,
+    ) {
         if let wl_data_offer::Event::Offer { mime_type } = e {
             st.offers.entry(offer.id()).or_default().push(mime_type);
         }
@@ -510,7 +526,14 @@ impl Dispatch<WlDataOffer, ()> for State {
 }
 
 impl Dispatch<WlDataSource, ()> for State {
-    fn event(st: &mut State, source: &WlDataSource, e: wl_data_source::Event, _: &(), _: &Connection, _: &QueueHandle<State>) {
+    fn event(
+        st: &mut State,
+        source: &WlDataSource,
+        e: wl_data_source::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<State>,
+    ) {
         match e {
             wl_data_source::Event::Send { mime_type, fd } => {
                 if st.pasting.as_ref() == Some(&source.id()) {

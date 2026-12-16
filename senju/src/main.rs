@@ -373,7 +373,10 @@ mod tests {
             Ok(Desktop::X11)
         );
         // Without XDG_SESSION_TYPE (started from a shell that lacks it): what is there.
-        assert_eq!(desktop(None, false, env(&[("WAYLAND_DISPLAY", "wayland-0")])), Ok(Desktop::Wayland));
+        assert_eq!(
+            desktop(None, false, env(&[("WAYLAND_DISPLAY", "wayland-0")])),
+            Ok(Desktop::Wayland)
+        );
         assert_eq!(desktop(None, false, env(&[("DISPLAY", ":99")])), Ok(Desktop::X11));
         assert_eq!(
             desktop(None, false, env(&[("XDG_SESSION_TYPE", "wayland"), ("DISPLAY", ":0")])),

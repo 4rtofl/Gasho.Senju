@@ -268,10 +268,11 @@ impl TestWindow {
                 }
                 let _ = queue.flush();
                 let Some(guard) = queue.prepare_read() else { continue };
-                let fd = guard.connection_fd();
-                let mut fds = [PollFd::new(&fd, PollFlags::IN)];
-                let ready = poll(&mut fds, Some(&Timespec::try_from(Duration::from_millis(20)).unwrap())).unwrap_or(0);
-                drop(fds);
+                let ready = {
+                    let fd = guard.connection_fd();
+                    let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+                    poll(&mut fds, Some(&Timespec::try_from(Duration::from_millis(20)).unwrap())).unwrap_or(0)
+                };
                 if ready > 0 {
                     if guard.read().is_err() {
                         return;
@@ -331,7 +332,14 @@ macro_rules! no_events {
 no_events!(WlCompositor, WlShm, WlShmPool, WlSurface, WlDataDeviceManager);
 
 impl Dispatch<WlBuffer, ()> for Window {
-    fn event(_: &mut Window, b: &WlBuffer, e: wayland_client::protocol::wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Window>) {
+    fn event(
+        _: &mut Window,
+        b: &WlBuffer,
+        e: wayland_client::protocol::wl_buffer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Window>,
+    ) {
         if let wayland_client::protocol::wl_buffer::Event::Release = e {
             b.destroy();
         }
@@ -339,7 +347,14 @@ impl Dispatch<WlBuffer, ()> for Window {
 }
 
 impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Window {
-    fn event(_: &mut Window, wm: &xdg_wm_base::XdgWmBase, e: xdg_wm_base::Event, _: &(), _: &Connection, _: &QueueHandle<Window>) {
+    fn event(
+        _: &mut Window,
+        wm: &xdg_wm_base::XdgWmBase,
+        e: xdg_wm_base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Window>,
+    ) {
         if let xdg_wm_base::Event::Ping { serial } = e {
             wm.pong(serial);
         }
@@ -347,7 +362,14 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Window {
 }
 
 impl Dispatch<xdg_surface::XdgSurface, ()> for Window {
-    fn event(w: &mut Window, _: &xdg_surface::XdgSurface, e: xdg_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Window>) {
+    fn event(
+        w: &mut Window,
+        _: &xdg_surface::XdgSurface,
+        e: xdg_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Window>,
+    ) {
         if let xdg_surface::Event::Configure { serial } = e {
             let (cw, ch) = w.seen.lock().unwrap().size.unwrap_or((0, 0));
             w.configured = Some((serial, cw, ch));
@@ -425,7 +447,14 @@ impl Dispatch<WlPointer, ()> for Window {
 }
 
 impl Dispatch<WlKeyboard, ()> for Window {
-    fn event(w: &mut Window, _: &WlKeyboard, e: wl_keyboard::Event, _: &(), conn: &Connection, qh: &QueueHandle<Window>) {
+    fn event(
+        w: &mut Window,
+        _: &WlKeyboard,
+        e: wl_keyboard::Event,
+        _: &(),
+        conn: &Connection,
+        qh: &QueueHandle<Window>,
+    ) {
         match e {
             wl_keyboard::Event::Enter { serial, .. } => {
                 w.seen.lock().unwrap().focused = true;
@@ -472,7 +501,14 @@ impl Dispatch<WlKeyboard, ()> for Window {
 }
 
 impl Dispatch<WlDataDevice, ()> for Window {
-    fn event(w: &mut Window, _: &WlDataDevice, e: wl_data_device::Event, _: &(), _: &Connection, _: &QueueHandle<Window>) {
+    fn event(
+        w: &mut Window,
+        _: &WlDataDevice,
+        e: wl_data_device::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Window>,
+    ) {
         match e {
             wl_data_device::Event::DataOffer { id } => {
                 w.offers.insert(id.id(), Vec::new());
@@ -488,7 +524,14 @@ impl Dispatch<WlDataDevice, ()> for Window {
 }
 
 impl Dispatch<WlDataOffer, ()> for Window {
-    fn event(w: &mut Window, o: &WlDataOffer, e: wl_data_offer::Event, _: &(), _: &Connection, _: &QueueHandle<Window>) {
+    fn event(
+        w: &mut Window,
+        o: &WlDataOffer,
+        e: wl_data_offer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Window>,
+    ) {
         if let wl_data_offer::Event::Offer { mime_type } = e {
             w.offers.entry(o.id()).or_default().push(mime_type);
         }
@@ -496,7 +539,14 @@ impl Dispatch<WlDataOffer, ()> for Window {
 }
 
 impl Dispatch<WlDataSource, ()> for Window {
-    fn event(_: &mut Window, s: &WlDataSource, e: wl_data_source::Event, _: &(), _: &Connection, _: &QueueHandle<Window>) {
+    fn event(
+        _: &mut Window,
+        s: &WlDataSource,
+        e: wl_data_source::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Window>,
+    ) {
         match e {
             wl_data_source::Event::Send { fd, .. } => {
                 let mut f = std::fs::File::from(fd);
@@ -509,7 +559,14 @@ impl Dispatch<WlDataSource, ()> for Window {
 }
 
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Window {
-    fn event(w: &mut Window, _: &xdg_toplevel::XdgToplevel, e: xdg_toplevel::Event, _: &(), _: &Connection, _: &QueueHandle<Window>) {
+    fn event(
+        w: &mut Window,
+        _: &xdg_toplevel::XdgToplevel,
+        e: xdg_toplevel::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Window>,
+    ) {
         if let xdg_toplevel::Event::Configure { width, height, .. } = e {
             w.sized(width, height);
         }
@@ -680,8 +737,9 @@ async fn on_a_wayland_desktop_it_waits_for_the_consent_captures_clicks_and_paste
     assert!(r.get("refused").is_none(), "{r}");
     let f = picture(&r);
     keep("1-screenshot", &f);
-    assert_eq!(f.pixel(250, 200), RED);
-    assert_eq!(f.pixel(100, 100), WHITE);
+    // The colors are read away from where the pointer goes: kwin's virtual output has it in its picture.
+    assert_eq!(f.pixel(210, 160), RED);
+    assert_eq!(f.pixel(60, 60), WHITE);
 
     // GNOME's headless desktop makes its pointer and keyboard as the session's first input comes, and that input
     // goes to none: a click on the white and a Shift make them.
@@ -703,15 +761,19 @@ async fn on_a_wayland_desktop_it_waits_for_the_consent_captures_clicks_and_paste
     window.until("the click", |s| s.green);
     // The click gave the window the focus (the desktop's question had it).
     window.until("the test window to have the focus", |s| s.focused);
-    assert_eq!(window.seen.lock().unwrap().clicks, vec![(250, 200, 0x110)]);
+    // The click on the white reaches the window on KDE, whose devices are there from the start.
+    assert_eq!(window.seen.lock().unwrap().clicks.last(), Some(&(250, 200, 0x110)));
     let f = picture(&r);
     keep("2-clicked", &f);
-    assert_eq!(f.pixel(250, 200), GREEN);
+    assert_eq!(f.pixel(210, 160), GREEN);
 
     // Typed as keys: what every keyboard has.
     let ascii = "Hello, 1+1=2!";
     let r = conn
-        .request("type", json!({ "type": "type_text", "text": ascii, "screenshot": false }))
+        .request(
+            "type",
+            json!({ "type": "type_text", "text": ascii, "screenshot": false }),
+        )
         .await;
     assert!(r.get("refused").is_none(), "{r}");
     window.until("the typed text", |s| s.text == ascii);
@@ -736,7 +798,8 @@ async fn on_a_wayland_desktop_it_waits_for_the_consent_captures_clicks_and_paste
     let r = conn.request("nokey", json!({ "type": "key", "keys": "ctrl+あ" })).await;
     assert!(r.get("refused").is_some(), "{r}");
 
-    // A command it cannot read is answered by its requestId.
+    // A command it cannot read is answered by its requestId, and does nothing.
+    let clicks = window.seen.lock().unwrap().clicks.len();
     conn.send(json!({
         "type": "screen.request",
         "requestId": "unknown-field",
@@ -745,7 +808,12 @@ async fn on_a_wayland_desktop_it_waits_for_the_consent_captures_clicks_and_paste
     }))
     .await;
     assert_eq!(conn.result("unknown-field").await["refused"]["kind"], "unsupported");
-    assert_eq!(window.seen.lock().unwrap().clicks.len(), 1);
+    sleep(Duration::from_millis(300));
+    assert_eq!(
+        window.seen.lock().unwrap().clicks.len(),
+        clicks,
+        "the command it could not read did nothing"
+    );
     drop(senju_);
 
     // The next time, the restore token brings the session back without asking (the consent given beforehand gone).
@@ -758,7 +826,7 @@ async fn on_a_wayland_desktop_it_waits_for_the_consent_captures_clicks_and_paste
         .await;
     let r = conn.request("restored", json!({ "type": "screenshot" })).await;
     assert!(r.get("refused").is_none(), "{r}");
-    assert_eq!(picture(&r).pixel(250, 200), GREEN);
+    assert_eq!(picture(&r).pixel(210, 160), GREEN);
 
     // The record has the commands and their answers, not the images.
     let text = std::fs::read_to_string(&log).unwrap();

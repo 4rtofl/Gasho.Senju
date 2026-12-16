@@ -155,28 +155,42 @@ impl Capture {
         self.frame_after(node, None, wait)
     }
 
-    /// The last frame of `node`, waiting up to `wait` for one. With `after`, a frame that came before it is taken
-    /// only once `wait` has gone: the stream sends a frame when the screen changes, and one that shows what an input
-    /// did may come a while after it (later with a desktop that renders in software).
+    /// The last frame of `node`, waiting up to `wait` for one. With `after` (an input), the frame once the screen
+    /// has settled after it (`Settle`).
     pub fn frame_after(&self, node: u32, after: Option<Instant>, wait: Duration) -> Result<Frame, String> {
         let (lock, cv) = &*self.frames;
         let end = Instant::now() + wait;
         let mut f = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            let over = Instant::now() >= end;
-            if let Some(raw) = f.raw.get(&node)
-                && (over || after.is_none_or(|a| raw.came > a))
-            {
-                return raw.rgb();
+            let now = Instant::now();
+            let raw = f.raw.get(&node);
+            let wake = match after {
+                Some(a) => SETTLE.decide(a, raw.map(|r| r.came), now).err(),
+                None if raw.is_some() => None,
+                None => Some(end),
+            };
+            match (wake, raw) {
+                (None, Some(raw)) => return raw.rgb(),
+                (Some(at), _) if at > now && now < end => {
+                    if let Some(why) = f.failed.get(&node) {
+                        return Err(why.clone());
+                    }
+                    f = cv
+                        .wait_timeout(f, at.min(end) - now)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+                (_, Some(raw)) => return raw.rgb(),
+                (_, None) => {
+                    if let Some(why) = f.failed.get(&node) {
+                        return Err(why.clone());
+                    }
+                    if now >= end {
+                        return Err("the desktop has sent no frame of this screen yet".into());
+                    }
+                    f = cv.wait_timeout(f, end - now).unwrap_or_else(|e| e.into_inner()).0;
+                }
             }
-            if let Some(why) = f.failed.get(&node) {
-                return Err(why.clone());
-            }
-            let left = end.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err("the desktop has sent no frame of this screen yet".into());
-            }
-            f = cv.wait_timeout(f, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
 
@@ -184,6 +198,40 @@ impl Capture {
     pub fn size(&self, node: u32) -> Option<(u32, u32)> {
         let f = self.frames.0.lock().unwrap_or_else(|e| e.into_inner());
         f.raw.get(&node).map(|r| (r.width, r.height))
+    }
+}
+
+/// When the screen has settled after an input. The stream sends a frame when the screen changes, so one that came after
+/// the input may show only its start: the pointer moved (kwin draws it in its frames on an output without a plane for
+/// the pointer, as in the test's desktop, though it is asked not to), and the window's answer to the
+/// click comes with the next frame, which a desktop that renders in software may send a few hundred milliseconds
+/// later. Settled is when no frame has come for `quiet` since one came after the input; or `first` after the input,
+/// if none came (the input changed nothing on the screen); and at most `most` after it (a screen that keeps changing).
+#[derive(Clone, Copy, Debug)]
+struct Settle {
+    first: Duration,
+    quiet: Duration,
+    most: Duration,
+}
+
+const SETTLE: Settle = Settle {
+    first: Duration::from_millis(500),
+    quiet: Duration::from_millis(300),
+    most: Duration::from_secs(2),
+};
+
+impl Settle {
+    /// Settled (Ok), or when to look again: `last` is when the last frame came, if one did.
+    fn decide(&self, input: Instant, last: Option<Instant>, now: Instant) -> Result<(), Instant> {
+        let most = input + self.most;
+        if now >= most {
+            return Ok(());
+        }
+        let at = match last {
+            Some(l) if l > input => l + self.quiet,
+            _ => input + self.first,
+        };
+        if now >= at { Ok(()) } else { Err(at.min(most)) }
     }
 }
 
@@ -294,6 +342,26 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn after_an_input_the_screen_settles_when_no_frame_has_come_for_a_while() {
+        let t = Instant::now();
+        let ms = |n: u64| t + Duration::from_millis(n);
+        // The pointer's frame came 50 ms after the click: the window's may come yet.
+        assert_eq!(SETTLE.decide(t, Some(ms(50)), ms(150)), Err(ms(350)));
+        // The window's came at 300 ms: settled 300 ms after it.
+        assert_eq!(SETTLE.decide(t, Some(ms(300)), ms(400)), Err(ms(600)));
+        assert_eq!(SETTLE.decide(t, Some(ms(300)), ms(600)), Ok(()));
+        // No frame since the input: what was there, after a while.
+        assert_eq!(
+            SETTLE.decide(t, Some(ms(0) - Duration::from_millis(10)), ms(100)),
+            Err(ms(500))
+        );
+        assert_eq!(SETTLE.decide(t, None, ms(500)), Ok(()));
+        // A screen that keeps changing: at most 2 s.
+        assert_eq!(SETTLE.decide(t, Some(ms(1900)), ms(1950)), Err(ms(2000)));
+        assert_eq!(SETTLE.decide(t, Some(ms(1990)), ms(2000)), Ok(()));
+    }
 
     #[test]
     fn frames_turn_into_rgb_whatever_their_layout() {

@@ -8,6 +8,7 @@
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
+use ashpd::desktop::global_shortcuts::{BindShortcutsOptions, GlobalShortcuts, ListShortcutsOptions, NewShortcut};
 use ashpd::desktop::remote_desktop::{
     Axis, DeviceType, KeyState, NotifyKeyboardKeysymOptions, NotifyPointerAxisDiscreteOptions,
     NotifyPointerAxisOptions, NotifyPointerButtonOptions, NotifyPointerMotionAbsoluteOptions, RemoteDesktop,
@@ -256,4 +257,79 @@ pub async fn locked(conn: &ashpd::zbus::Connection) -> bool {
         }
     }
     false
+}
+
+/// The stop key, taken from the desktop with the GlobalShortcuts portal (GNOME 48 and later, KDE Plasma 6).
+pub struct StopKey {
+    pub portal: GlobalShortcuts,
+    pub session: Session<GlobalShortcuts>,
+    /// What the desktop says the keys are: those asked for, or those the person chose.
+    pub trigger: String,
+}
+
+/// The id of the stop key's shortcut.
+pub const STOP_SHORTCUT: &str = "stop";
+
+/// Asks the desktop for the stop key: `trigger` as the shortcuts specification writes it ("CTRL+ALT+SHIFT+s"). The
+/// desktop may ask the person (GNOME's dialog), who may choose other keys. A shortcut the desktop keeps from before
+/// (KDE keeps it) is taken as it is, without binding it again: KDE shows its shortcut settings at every binding.
+pub async fn stop_key(trigger: &str, description: &str) -> Result<StopKey, String> {
+    let portal = GlobalShortcuts::new()
+        .await
+        .map_err(|e| format!("this desktop has no GlobalShortcuts portal ({e})"))?;
+    let session = portal
+        .create_session(Default::default())
+        .await
+        .map_err(|e| format!("GlobalShortcuts' CreateSession: {e}"))?;
+    if let Some(trigger) = bound(&portal, &session).await {
+        return Ok(StopKey {
+            portal,
+            session,
+            trigger,
+        });
+    }
+    let shortcut = NewShortcut::new(STOP_SHORTCUT, description).preferred_trigger(trigger);
+    let answer = portal
+        .bind_shortcuts(&session, &[shortcut], None, BindShortcutsOptions::default())
+        .await
+        .and_then(|r| r.response());
+    let trigger = match answer {
+        Ok(b) => b
+            .shortcuts()
+            .iter()
+            .find(|s| s.id() == STOP_SHORTCUT)
+            .map(|s| s.trigger_description().to_string()),
+        Err(ashpd::Error::Response(ResponseError::Cancelled)) => {
+            return Err("the person did not let gasho-senju take the keys".into());
+        }
+        // GNOME's portal 48.0 answers a binding that went well as if it had not (its 27511907 mends that): what the
+        // session has bound tells.
+        Err(e @ ashpd::Error::Response(ResponseError::Other)) => Some(
+            bound(&portal, &session)
+                .await
+                .ok_or(format!("GlobalShortcuts' BindShortcuts: {e}"))?,
+        ),
+        Err(e) => return Err(format!("GlobalShortcuts' BindShortcuts: {e}")),
+    }
+    .ok_or("the desktop bound no stop key")?;
+    Ok(StopKey {
+        portal,
+        session,
+        trigger,
+    })
+}
+
+/// The stop key the session has bound, as the desktop says it is: one it kept from before (KDE keeps it), or one just
+/// bound.
+async fn bound(portal: &GlobalShortcuts, session: &Session<GlobalShortcuts>) -> Option<String> {
+    portal
+        .list_shortcuts(session, ListShortcutsOptions::default())
+        .await
+        .and_then(|r| r.response())
+        .ok()?
+        .shortcuts()
+        .iter()
+        .find(|s| s.id() == STOP_SHORTCUT)
+        .map(|s| s.trigger_description().to_string())
+        .filter(|t| !t.is_empty())
 }

@@ -25,6 +25,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use ashpd::desktop::PersistMode;
+use ashpd::desktop::remote_desktop::{
+    DeviceType, KeyState, NotifyKeyboardKeysymOptions, RemoteDesktop, SelectDevicesOptions, StartOptions,
+};
 use base64::Engine;
 use gasho_senju_core::image::Frame;
 use gasho_senju_testhub::{Answer, CODE, DEVICE_ID, Senju, TestHub};
@@ -588,6 +592,92 @@ fn picture(r: &Value) -> Frame {
     Frame::from_png(&bytes).unwrap()
 }
 
+/// The stop key gasho-senju asks for, as a keyboard presses it: Control_L, Alt_L, Shift_L and s.
+const STOP_KEYS: [u32; 4] = [0xffe3, 0xffe9, 0xffe1, 0x73];
+
+/// The restore token of the presser's session, on GNOME.
+const PRESSER_TOKEN: &str = "0b1c2d3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e";
+
+/// Presses keys from outside gasho-senju, as the person's keyboard does: a RemoteDesktop session of the test's own
+/// (keyboard only), started with its consent given beforehand, in the test's desktop only. The test does not register
+/// an app ID: the portals know it as a host app without one ("").
+struct Presser {
+    remote: RemoteDesktop,
+    session: ashpd::desktop::Session<RemoteDesktop>,
+}
+
+impl Presser {
+    async fn open(which: &str) -> Presser {
+        let out = match which {
+            "kde" => gdbus(&[
+                "org.freedesktop.impl.portal.PermissionStore.SetPermission",
+                "kde-authorized",
+                "true",
+                "remote-desktop",
+                "",
+                "['yes']",
+            ]),
+            // A keyboard, and no screen.
+            "gnome" => gdbus(&[
+                "org.freedesktop.impl.portal.PermissionStore.Set",
+                "remote-desktop",
+                "true",
+                PRESSER_TOKEN,
+                "{'': ['yes']}",
+                "<('GNOME', uint32 1, <(int64 0, int64 0, uint32 1, false, @a(uuv) [])>)>",
+            ]),
+            other => panic!("no presser on the desktop {other}"),
+        };
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let remote = RemoteDesktop::new().await.expect("the RemoteDesktop portal");
+        let session = remote.create_session(Default::default()).await.expect("a session");
+        let token = (which == "gnome").then_some(PRESSER_TOKEN);
+        remote
+            .select_devices(
+                &session,
+                SelectDevicesOptions::default()
+                    .set_devices(DeviceType::KEYBOARD)
+                    .set_persist_mode(PersistMode::ExplicitlyRevoked)
+                    .set_restore_token(token),
+            )
+            .await
+            .expect("SelectDevices");
+        let started = remote
+            .start(&session, None, StartOptions::default())
+            .await
+            .expect("Start")
+            .response()
+            .expect("the presser's session starts without asking");
+        assert!(started.devices().contains(DeviceType::KEYBOARD));
+        Presser { remote, session }
+    }
+
+    /// Presses the keys together, and lets them go.
+    async fn press(&self, syms: &[u32]) {
+        for (down, list) in [(true, syms.to_vec()), (false, syms.iter().rev().copied().collect())] {
+            for k in list {
+                let state = if down { KeyState::Pressed } else { KeyState::Released };
+                self.remote
+                    .notify_keyboard_keysym(&self.session, k as i32, state, NotifyKeyboardKeysymOptions::default())
+                    .await
+                    .expect("a key");
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        }
+    }
+}
+
+/// The record's notes of the desktop (gasho-senju's record of commands and answers).
+fn notes(log: &Path) -> Vec<String> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|l| l["event"] == "desktop")
+        .filter_map(|l| l["detail"].as_str().map(str::to_string))
+        .collect()
+}
+
 /// The session is up: the screens are there, and no one is waited for.
 fn ready(s: &Value) -> bool {
     s.get("needsHuman").is_none() && !s["screens"].as_array().unwrap().is_empty()
@@ -817,6 +907,38 @@ async fn on_a_wayland_desktop_it_waits_for_the_consent_captures_clicks_and_paste
     window.until("the keys", |s| s.text == format!("{ascii}こんにちは、世界。ｶﾀｶﾅ と "));
     let r = conn.request("nokey", json!({ "type": "key", "keys": "ctrl+あ" })).await;
     assert!(r.get("refused").is_some(), "{r}");
+
+    // The stop key: the desktop gave the keys asked for (the record says which), and commands may not press them.
+    let end = Instant::now() + Duration::from_secs(5);
+    let note = loop {
+        if let Some(n) = notes(&log).into_iter().find(|n| n.starts_with("the stop key is")) {
+            break n;
+        }
+        assert!(Instant::now() < end, "no note of the stop key: {:?}", notes(&log));
+        sleep(Duration::from_millis(100));
+    };
+    assert!(!note.contains("as asked") && !note.contains("cannot read"), "{note}");
+    let r = conn
+        .request("own-stop", json!({ "type": "key", "keys": "ctrl+alt+shift+s" }))
+        .await;
+    assert!(r.get("refused").is_some(), "{r}");
+    // Pressed from outside gasho-senju (as the person's keyboard), it stops gasho-senju: every command is refused.
+    let presser = Presser::open(&which).await;
+    presser.press(&STOP_KEYS).await;
+    status_within(&mut conn, "the stop key's stop", |s| s["stopped"] == true).await;
+    let r = conn.request("stopped", json!({ "type": "screenshot" })).await;
+    assert_eq!(r["refused"]["kind"], "stopped", "{r}");
+    assert!(r["refused"]["reason"].as_str().unwrap().contains("で戻すまで"), "{r}");
+    assert!(
+        !window.seen.lock().unwrap().text.ends_with('S'),
+        "the stop key reaches no window"
+    );
+    // Pressed again, it starts again.
+    sleep(Duration::from_millis(1200));
+    presser.press(&STOP_KEYS).await;
+    status_within(&mut conn, "the stop key's start", |s| s["stopped"] == false).await;
+    let r = conn.request("resumed", json!({ "type": "screenshot" })).await;
+    assert!(r.get("refused").is_none(), "{r}");
 
     // A command it cannot read is answered by its requestId, and does nothing.
     let clicks = window.seen.lock().unwrap().clicks.len();

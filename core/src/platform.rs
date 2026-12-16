@@ -63,6 +63,8 @@ pub enum Event {
     /// The person stopped gasho-senju some other way than the stop key (on Wayland, by ending the desktop's sharing):
     /// why, for people. It stays stopped until gasho-senju starts again.
     Stop(String),
+    /// Something of the desktop's for the record (on Wayland: the stop key the desktop gave, or why it gave none).
+    Note(String),
 }
 
 /// Where the desktop's part tells the core what happens; it may call this from any thread.

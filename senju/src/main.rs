@@ -28,8 +28,10 @@ On Linux, the desktop is Wayland in a Wayland session (XDG_SESSION_TYPE, else WA
 The stop key (ctrl+alt+shift+s unless --stop-key says otherwise; Control+Option+Shift+S on a Mac) stops gasho-senju:
 every command is refused until the person presses it again. Touching the mouse or the keyboard stops it too.
 --no-mark shows no mark of its state (a square in a corner on X11, an icon in the notification area on Windows, in the
-menu bar on macOS). Wayland has neither: the desktop asks the person the first time whether gasho-senju may see and
-use the screen, shows that it is shared, and ending the sharing there stops gasho-senju.
+menu bar on macOS). Wayland has no mark, and does not tell gasho-senju of the person's touch: the desktop asks the
+person the first time whether gasho-senju may see and use the screen, and shows that it is shared. The stop key is
+asked of the desktop (its GlobalShortcuts portal: GNOME 48 and later, KDE Plasma 6), which may ask the person and let
+them choose other keys; ending the sharing stops gasho-senju too, and is the only way without that portal.
 
 Files: GASHO_SENJU_CONFIG (~/.config/gasho/senju.json; %APPDATA%\\gasho\\senju.json on Windows) keeps the
 registration, GASHO_SENJU_LOG ($XDG_STATE_HOME/gasho/senju.jsonl; %LOCALAPPDATA%\\gasho\\senju.jsonl on Windows) the
@@ -182,17 +184,11 @@ fn start(a: &RunArgs, record: Record) -> Result<Arc<Senju>, String> {
         Desktop::X11 => start_x11(a, record),
         Desktop::Wayland => {
             use gasho_senju_wayland::{Options as WaylandOptions, Wayland};
-            if a.stop_key.is_some() {
-                return Err(
-                    "--stop-key: Wayland lets no program take a key for itself; end the desktop's sharing to stop gasho-senju"
-                        .into(),
-                );
+            let mut o = WaylandOptions::default();
+            if let Some(k) = &a.stop_key {
+                o.stop_key = stop_key(k)?;
             }
-            Senju::start(
-                |events| Wayland::open(WaylandOptions::default(), events),
-                a.options.clone(),
-                record,
-            )
+            Senju::start(|events| Wayland::open(o, events), a.options.clone(), record)
         }
     }
 }

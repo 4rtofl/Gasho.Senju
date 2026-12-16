@@ -146,9 +146,6 @@ impl Client {
         // The seat's capabilities bring its keyboard.
         queue.roundtrip(&mut st).map_err(|e| format!("Wayland: {e}"))?;
         queue.roundtrip(&mut st).map_err(|e| format!("Wayland: {e}"))?;
-        if st.keyboard.is_none() {
-            return Err("the Wayland display's seat has no keyboard".into());
-        }
         Ok(Client {
             conn,
             queue,
@@ -430,10 +427,16 @@ impl Dispatch<WlSeat, ()> for State {
         if let wl_seat::Event::Capabilities {
             capabilities: WEnum::Value(c),
         } = e
-            && c.contains(wl_seat::Capability::Keyboard)
-            && st.keyboard.is_none()
         {
-            st.keyboard = Some(seat.get_keyboard(qh, ()));
+            // On GNOME's headless desktop, the keyboard comes and goes with a RemoteDesktop session's.
+            match (c.contains(wl_seat::Capability::Keyboard), st.keyboard.is_some()) {
+                (true, false) => st.keyboard = Some(seat.get_keyboard(qh, ())),
+                (false, true) => {
+                    st.keyboard.take().unwrap().release();
+                    st.focused = false;
+                }
+                _ => {}
+            }
         }
     }
 }

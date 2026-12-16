@@ -60,22 +60,42 @@ wireplumber >>"$log" 2>&1 & started $!
 
 case $desktop in
 kde)
+    # kwin gives its restricted interfaces (the screencast's, the fake input's) to the programs whose .desktop file asks
+    # for them (KDE's portal), found in the KService database: built before kwin starts.
+    # The database lists the applications of the menu: one that has them all.
+    mkdir -p "$XDG_CONFIG_HOME/menus"
+    cat >"$XDG_CONFIG_HOME/menus/applications.menu" <<'MENU'
+<!DOCTYPE Menu PUBLIC "-//freedesktop//DTD Menu 1.0//EN" "http://www.freedesktop.org/standards/menu-spec/1.0/menu.dtd">
+<Menu><Name>Applications</Name><DefaultAppDirs/><Include><All/></Include></Menu>
+MENU
+    kbuildsycoca6 --noincremental >>"$log" 2>&1 || true
     # kwin_wayland carries a file capability (CAP_SYS_NICE) a container does not allow: a copy goes without it.
     cp "$(command -v kwin_wayland)" "$XDG_RUNTIME_DIR/kwin_wayland"
-    env -u WAYLAND_DISPLAY "$XDG_RUNTIME_DIR/kwin_wayland" --virtual --width 1440 --height 900 --no-lockscreen --socket "$WAYLAND_DISPLAY" >>"$log" 2>&1 &
+    env -u WAYLAND_DISPLAY QT_LOGGING_RULES="${GASHO_SENJU_KWIN_LOG:-}" "$XDG_RUNTIME_DIR/kwin_wayland" --virtual --width 1440 --height 900 --no-lockscreen --socket "$WAYLAND_DISPLAY" >>"$log" 2>&1 &
     started $!
     wait_for "$WAYLAND_DISPLAY"
-    /usr/lib/x86_64-linux-gnu/libexec/xdg-desktop-portal-kde >>"$log" 2>&1 & started $!
+    # kwin asks for the portals as it starts, before its plugins (the screencast's) are loaded: KDE's portal started
+    # then finds no screencast. It goes, and the session bus starts it again when it is asked for.
+    until gdbus call --session --dest org.kde.KWin --object-path /KWin --method org.kde.KWin.supportInformation \
+        2>/dev/null | grep -q screencast; do sleep 0.2; done
+    sleep 0.5
+    pkill -f libexec/xdg-desktop-portal-kde || true
     ;;
 gnome)
     mutter --headless --virtual-monitor 1440x900 --wayland-display "$WAYLAND_DISPLAY" --no-x11 >>"$log" 2>&1 &
     started $!
     wait_for "$WAYLAND_DISPLAY"
-    /usr/libexec/xdg-desktop-portal-gnome >>"$log" 2>&1 & started $!
     ;;
 esac
-/usr/libexec/xdg-desktop-portal >>"$log" 2>&1 & started $!
-sleep 1
+# The session bus starts the portals when they are asked for (the compositor asks for them as it starts): until the
+# RemoteDesktop portal is there.
+i=0
+until gdbus introspect --session --dest org.freedesktop.portal.Desktop --object-path /org/freedesktop/portal/desktop \
+    2>/dev/null | grep -q "interface org.freedesktop.portal.RemoteDesktop"; do
+    i=$((i + 1))
+    [ $i -gt 100 ] && { echo "desktop.sh: the RemoteDesktop portal did not come; $log:" >&2; tail -50 "$log" >&2; exit 1; }
+    sleep 0.2
+done
 
 export GASHO_SENJU_TEST_WAYLAND="$WAYLAND_DISPLAY" GASHO_SENJU_TEST_DESKTOP="$desktop"
 "$@"

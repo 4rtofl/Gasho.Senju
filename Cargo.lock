@@ -433,9 +433,12 @@ dependencies = [
  "gasho-senju-wayland",
  "gasho-senju-windows",
  "gasho-senju-x11",
+ "rustix",
  "serde_json",
  "tempfile",
  "tokio",
+ "wayland-client",
+ "wayland-protocols",
  "windows",
  "x11rb",
 ]

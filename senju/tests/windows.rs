@@ -440,6 +440,32 @@ async fn on_windows_it_captures_clicks_and_types_japanese_and_the_person_stops_i
         window.text()
     );
 
+    // For whoever looks at the screenshots: gasho-senju's icon, which Windows 11 keeps in the hidden icons at first,
+    // is put on the taskbar as the person does in Settings, and the corner is captured and zoomed.
+    if std::env::var_os("GASHO_SENJU_SHOT_DIR").is_some() {
+        let promoted = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                r"Get-ChildItem 'HKCU:\Control Panel\NotifyIconSettings' -ErrorAction SilentlyContinue | Where-Object { (Get-ItemProperty $_.PSPath).ExecutablePath -like '*gasho-senju.exe' } | ForEach-Object { Set-ItemProperty $_.PSPath IsPromoted 1 -Type DWord }",
+            ])
+            .status();
+        eprintln!("the icon put on the taskbar: {promoted:?}");
+        sleep(Duration::from_millis(1500));
+        let r = conn.request("tray", json!({ "type": "screenshot" })).await;
+        assert!(r.get("refused").is_none(), "{r}");
+        keep("5-tray", &picture(&r));
+        let (zw, zh) = (sw.min(320), sh.min(60));
+        let r = conn
+            .request(
+                "tray-zoom",
+                json!({ "type": "zoom", "x": sw - zw, "y": sh - zh, "width": zw, "height": zh }),
+            )
+            .await;
+        assert!(r.get("refused").is_none(), "{r}");
+        keep("6-tray-zoom", &picture(&r));
+    }
+
     // And presses it again: it stops.
     person_presses_the_stop_key();
     conn.status_until(|s| s["stopped"] == true).await;

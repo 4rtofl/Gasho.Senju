@@ -1,0 +1,7 @@
+version = 1
+
+# Files that cannot hold a comment.
+[[annotations]]
+path = "**/*.json"
+SPDX-FileCopyrightText = "2026 4rtofl"
+SPDX-License-Identifier = "MPL-2.0"

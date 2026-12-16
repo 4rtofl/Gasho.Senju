@@ -1,0 +1,39 @@
+# SPDX-FileCopyrightText: 2026 4rtofl
+#
+# SPDX-License-Identifier: MPL-2.0
+
+# Brings main into open pull requests and has Claude Code resolve their conflicts, and the mismatches that break the
+# verify commands (.github/chusai.json) only once merged with main (https://github.com/4rtofl/Chusai). Copied from
+# examples/chusai.yml there, with Claude reached through sigw instead of Workload Identity Federation.
+#
+# There is no code yet, so .github/chusai.json installs nothing and verifies with `true` only (Chusai needs one verify
+# command, and would run `npm ci` and its default checks without the file). The sub-issue that brings the code and its
+# CI puts the commands of CONTRIBUTING.md's 手元で確かめる there.
+name: Chusai
+
+on:
+  # Every merge to main can make open pull requests conflict, or break them without a conflict.
+  push:
+    branches: [main]
+  # A branch made from an old main may conflict as soon as it is opened or pushed to.
+  # A stacked pull request only gets main once GitHub retargets its base there (edited) after the one below it is merged;
+  # Chusai skips pull requests whose base is not main, so this is when it can first bring main in.
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  chusai:
+    uses: 4rtofl/Chusai/.github/workflows/resolve.yml@main
+    with:
+      # Half the per-token price of the default, claude-opus-5-5. When the result fails the commands in
+      # .github/chusai.json, Chusai pushes nothing and asks in a comment on the pull request instead.
+      model: claude-sonnet-5-5
+      # The secret CHUSAI_ANTHROPIC_API_KEY holds `sgk_….sgu_…`, so that sigw records who spent what.
+      anthropic-base-url: https://si.sigw.4rtofl.org/anthropic
+    secrets:
+      anthropic-api-key: ${{ secrets.CHUSAI_ANTHROPIC_API_KEY }}
+      app-id: ${{ secrets.CHUSAI_APP_ID }}
+      app-private-key: ${{ secrets.CHUSAI_APP_PRIVATE_KEY }}

@@ -355,6 +355,7 @@ impl Senju {
             }
             Event::NeedsHuman(what) => self.set_needs_human(true, what),
             Event::Stop(why) => self.stop(&why),
+            Event::Note(what) => self.record.event("desktop", Some(&what)),
         }
     }
 

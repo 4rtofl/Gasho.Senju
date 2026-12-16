@@ -59,11 +59,19 @@ Xvfb を入れられない機械では、Xvfb の入ったコンテナー（`ubu
 
 ### Wayland の試験
 
-`senju/tests/wayland.rs` は、Wayland の画面で gasho-senju を実際に動かし、デスクトップの同意を待つこと（同意の前は `needsHuman` で命令を断る）、全画面の試験の窓を撮り、押し、ASCII の字を打ち、日本語を貼って元のクリップボードに戻すこと、restore token で次の起動から聞かれずに戻ることを確かめます。Gasho サーバーは仮のもの（`testhub/`）です。
+`senju/tests/wayland.rs` は、Wayland の画面で gasho-senju を実際に動かし、デスクトップの同意を待つこと（同意の前は `needsHuman` で命令を断る）、全画面の試験の窓を撮り、押し、ASCII の字を打ち、日本語を貼って元のクリップボードに戻すこと、止めるキーをデスクトップに頼めて（記録に `the stop key is ...`）、命令からは押せず、外から押すと止まり、もう一度押すとまた動くこと、restore token で次の起動から聞かれずに戻ることを確かめます。止めるキーは、gasho-senju のセッションではなく、試験が自分で開く RemoteDesktop のセッション（キーボードだけ）から、人のキーボードのように押します。Gasho サーバーは仮のもの（`testhub/`）です。
 
 この試験は画面に入力を送るので、`GASHO_SENJU_TEST_WAYLAND` で名前を挙げた Wayland の画面でだけ動き、`WAYLAND_DISPLAY` の画面では動きません。名前が無いときは飛ばします。CI は `GASHO_SENJU_REQUIRE_WAYLAND=1` を付けるので、飛ばさずに落ちます。
 
-画面は、コンテナーの中にだけ立てます（人の使う機械では立てない）。`wayland/tests/desktop.sh kde|gnome <コマンド>` が、セッションの D-Bus、PipeWire、コンポジター（GNOME は `mutter --headless`、KDE は `kwin_wayland --virtual`）とポータルを立て、`GASHO_SENJU_TEST_WAYLAND` を付けてコマンドを流します。デスクトップの最初の同意は、実機では人が答えますが、この画面の中でだけ、試験が前もって与えます（KDE は permission store の `kde-authorized`、GNOME はポータルが同意のときに残すもの）。
+画面は、コンテナーの中にだけ立てます（人の使う機械では立てない）。`wayland/tests/desktop.sh kde|gnome <コマンド>` が、セッションの D-Bus、PipeWire、コンポジター（GNOME は `gnome-shell --headless`、KDE は `kwin_wayland --virtual`）とポータルを立て、`GASHO_SENJU_TEST_WAYLAND` を付けてコマンドを流します。デスクトップの最初の同意は、実機では人が答えますが、この画面の中でだけ、試験が前もって与えます（KDE は permission store の `kde-authorized`、GNOME はポータルが同意のときに残すもの）。
+
+GNOME の画面は、次のように立てます。どれも試験の画面の中だけのもので、gasho-senju のコードには、デスクトップの問いを越える道はありません。
+
+- gnome-shell は、セッションを systemd-logind に問います。そのため、試験の画面に自分の system bus（サービスを起動しない設定）を立て、logind を python3-dbusmock の仮のもの（`--template logind`）にします
+- GNOME の GlobalShortcuts のポータルは、組み合わせを人に聞く窓を GNOME 設定（`org.gnome.Settings.GlobalShortcutsProvider`）に頼みます。試験の画面では、`wayland/tests/shortcuts-provider.py` が GNOME 設定のかわりに答え、頼まれた組み合わせを人が許した形で返します。セッションの bus は、GNOME 設定のかわりにこれを起動します（`$XDG_DATA_HOME/dbus-1/services` の .service）
+- gnome-shell は、立ち上がると overview を開きます。`desktop.sh` が、それが開いてから閉じ（`org.gnome.Shell` の `OverviewActive`）、試験の窓が画面に出るようにします。root で動くので出る知らせの帯は、試験の画面の設定（`GSETTINGS_BACKEND=keyfile`）で出さないようにします
+
+止めるキーの組み合わせを使わせてよいかの、実機での問い（GNOME は GNOME 設定の窓、KDE はシステム設定のショートカットの画面）は、この試験では確かめません。実機で確かめます（PR の「実機での確かめ方」）。KDE の画面には、システム設定が無いので、問いの画面は開きません。
 
 ```sh
 docker build -t gasho-senju-wayland-test wayland/tests

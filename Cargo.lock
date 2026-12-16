@@ -426,6 +426,7 @@ dependencies = [
 name = "gasho-senju"
 version = "0.1.0"
 dependencies = [
+ "ashpd",
  "base64 0.22.1",
  "gasho-senju-core",
  "gasho-senju-macos",

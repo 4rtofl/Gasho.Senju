@@ -55,7 +55,12 @@ target/release/gasho-senju run
 - 人が許すと、gasho-senju は restore token を残し、次の起動からは聞かれずに戻ります（ポータルの `persist_mode` 2：人が取り消すまで）。もう一度聞かせるときは、token のファイルを消して起動し直します
 - 人が断ると、命令を断ったままになります。許すときは、人が gasho-senju を起動し直して、問いに答えます
 - 画面がロックされているあいだも、「人の操作が要る」として命令を断ります
-- Wayland には、ほかのプログラムが全体の入力を見る仕組みも、キーを取る仕組みもありません。そのため、人がマウスやキーボードに触れたら止まる働きと、止めるキーはありません（`--stop-key` は使えません）。印も出しません。かわりに、デスクトップが共有中であることを出します（GNOME は上のバーの印、KDE は通知）。人がそこで共有を止めると、gasho-senju は止まり、起動し直すまで、命令をすべて断ります
+- 止めるキー（`Ctrl+Alt+Shift+S`。`--stop-key` で変えられる）は、デスクトップの GlobalShortcuts のポータルに頼みます（GNOME 48 以降と KDE Plasma 6）。押すと止まり、止まっているあいだ命令をすべて断り、もう一度押すとまた動きます。初めて頼むとき、デスクトップがその組み合わせを使わせてよいかを人に聞きます（GNOME は GNOME 設定の窓、KDE はシステム設定のショートカットの画面）。人は、ほかの組み合わせを選べます。そのときは、選ばれた組み合わせが止めるキーになり、gasho-senju はそれを記録に書きます（`the stop key is ...`）。次からは、デスクトップが覚えた組み合わせを使います
+- GlobalShortcuts のポータルが無いデスクトップ（GNOME 45〜47、古いポータル）や、人が組み合わせを断ったときは、止めるキーはありません。その理由を記録に書き、かわりに、次の「共有を止める」で止めます
+- GNOME 48.0 の xdg-desktop-portal-gnome は、組み合わせを結べたときにも「失敗」と答えることがあります（上流の 27511907 で直りました）。そのときは、結ばれた組み合わせをポータルに問い直して使います
+- デスクトップは、共有中であることを出します（GNOME は上のバーの印、KDE は通知）。人がそこで共有を止めると、gasho-senju は止まり、起動し直すまで、命令をすべて断ります
+- 撮る絵には、矢印（ポインター）を入れないよう、ポータルに頼みます（ScreenCast の cursor mode を Hidden）。ただ、KDE は、頼んでも絵に矢印が入ることがあります。試験の画面（kwin の仮の出力）では入りました。そのときは、エージェントの見る絵に、矢印の形が写ります（X11 の絵には入りません）
+- Wayland には、ほかのプログラムが全体の入力を見る仕組みがありません。そのため、人がマウスやキーボードに触れたら止まる働きはありません。印も出しません
 
 ### Wayland で日本語を打つ
 
@@ -154,7 +159,7 @@ macos/scripts/notarize.sh "dist/Gasho Senju.app" dist/gasho-senju-macos.zip   # 
 
 - `core/`：どの OS でも同じところ。Gasho サーバーとのつなぎ（登録・WebSocket・つなぎ直し）、命令、止めるスイッチ、「人の操作が要る」の状態、座標の換算、画像、記録
 - `x11/`：X11 の部品。RandR で画面を、GetImage で撮り、XTest で送り、XInput2 で人の入力を見分ける
-- `wayland/`：Wayland の部品。xdg-desktop-portal の RemoteDesktop と ScreenCast（D-Bus。ashpd）で同意を得て入力を送り、PipeWire で撮り、日本語は wl_data_device のクリップボードから貼る。`wayland/tests/` に試験の画面（コンテナーの中の GNOME と KDE）
+- `wayland/`：Wayland の部品。xdg-desktop-portal の RemoteDesktop と ScreenCast（D-Bus。ashpd）で同意を得て入力を送り、PipeWire で撮り、日本語は wl_data_device のクリップボードから貼る。止めるキーは GlobalShortcuts のポータルに頼む。`wayland/tests/` に試験の画面（コンテナーの中の GNOME と KDE）
 - `windows/`：Windows の部品。DXGI Desktop Duplication で撮り、SendInput で送り、低レベルのフックで人の入力を見分ける。止めるキーはホットキー、印は通知領域のアイコン
 - `macos/`：macOS の部品。ScreenCaptureKit で撮り、CGEventPost で送り、event tap で人の入力と止めるキーを見分ける。印はメニューバー。`macos/scripts/` に .app の組み立て・署名・公証、`macos/ci/` に CI の試験の準備
 - `senju/`：実行ファイル `gasho-senju`

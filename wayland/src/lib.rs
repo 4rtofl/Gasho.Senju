@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use ashpd::desktop::remote_desktop::Axis;
 use futures_util::StreamExt;
 use gasho_senju_core::image::Frame;
-use gasho_senju_core::keys::{self, Combo, Key};
+use gasho_senju_core::keys::{self, Combo, Key, Modifier, Named};
 use gasho_senju_core::platform::{Button, Display, Event, Events, Failure, Platform, Result};
 use gasho_senju_core::protocol::SenjuPlatform;
 use gasho_senju_x11::keysym;
@@ -51,6 +51,8 @@ pub struct Options {
     pub key_interval: Duration,
     /// Puts gasho-senju's .desktop file in $XDG_DATA_HOME/applications, for its app ID.
     pub desktop_file: bool,
+    /// The stop key asked of the desktop (GlobalShortcuts): Ctrl+Alt+Shift+S.
+    pub stop_key: Combo,
 }
 
 impl Default for Options {
@@ -60,6 +62,7 @@ impl Default for Options {
             paste: keys::parse_combo("ctrl+v").expect("the paste key reads"),
             key_interval: Duration::from_millis(10),
             desktop_file: true,
+            stop_key: keys::parse_combo("ctrl+alt+shift+s").expect("the stop key reads"),
         }
     }
 }
@@ -82,8 +85,12 @@ const ASKING: &str = "デスクトップが、gasho-senju に画面を見せて�
 const DENIED: &str = "デスクトップの問いで、gasho-senju に画面を見せて操作させることが許されませんでした。許すときは、人が gasho-senju を起動し直して、問いに答えてください。";
 const ENDED: &str =
     "人がデスクトップで画面の共有を止めました。また使わせるときは、人が gasho-senju を起動し直してください。";
-/// How long the first screenshot after an input waits for a frame newer than it.
-const FRESH_FRAME: Duration = Duration::from_millis(500);
+/// What the desktop shows the person of the stop key.
+const STOP_DESCRIPTION: &str = "gasho-senju を止める（止まっているときは、また動かす）";
+/// The stop key pressed this soon after gasho-senju's own input may be that input's doing: it stops, but does not
+/// start again.
+const OWN_INPUT: Duration = Duration::from_millis(500);
+
 const LOCKED: &str = "画面がロックされています。人が画面のロックを解いてください。";
 
 struct Inner {
@@ -102,6 +109,10 @@ struct Inner {
     kde: bool,
     /// The last input not yet seen in a screenshot: the next screenshot waits a while for a frame newer than it.
     input_at: Mutex<Option<Instant>>,
+    /// The last input sent.
+    sent_at: Mutex<Option<Instant>>,
+    /// The stop key the desktop gave (GlobalShortcuts), when it gave one gasho-senju can read.
+    stop_key: Mutex<Option<Combo>>,
 }
 
 /// The Wayland part.
@@ -203,6 +214,7 @@ impl Wayland {
                 "gasho-senju: cannot put the .desktop file of {APP_ID} ({e}); the desktop may not name gasho-senju"
             );
         }
+        trigger_of(&options.stop_key).map_err(|e| format!("--stop-key: {e}"))?;
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .thread_name("wayland-portal")
@@ -231,6 +243,8 @@ impl Wayland {
             options,
             kde,
             input_at: Mutex::new(None),
+            sent_at: Mutex::new(None),
+            stop_key: Mutex::new(None),
         });
         let me = s.clone();
         s.rt.spawn(async move { me.start().await });
@@ -264,16 +278,19 @@ impl Inner {
             }
         });
         let started = portal::start(token.as_deref()).await;
-        asking.abort();
         let (live, new_token, fd) = match started {
             Ok(s) => s,
             Err(NotStarted::Denied) => {
+                asking.abort();
                 eprintln!("gasho-senju: the desktop did not let gasho-senju see and use the screen");
                 self.set_phase(Phase::Denied);
                 (self.events)(Event::NeedsHuman(Some(DENIED.into())));
                 return;
             }
-            Err(NotStarted::Failed(e)) => return self.fail(e),
+            Err(NotStarted::Failed(e)) => {
+                asking.abort();
+                return self.fail(e);
+            }
         };
         match new_token {
             Some(t) => {
@@ -286,6 +303,9 @@ impl Inner {
             }
             None => eprintln!("gasho-senju: the desktop gave no restore token: it will ask again next time"),
         }
+        // The stop key: the desktop may ask the person too.
+        let stop = self.take_stop_key().await;
+        asking.abort();
         let nodes: Vec<u32> = live.streams.iter().map(|s| s.node).collect();
         let streams = live.streams.clone();
         let capture = match tokio::task::spawn_blocking(move || Capture::start(fd, nodes)).await {
@@ -313,6 +333,10 @@ impl Inner {
         );
         (self.events)(Event::NeedsHuman(None));
         (self.events)(Event::ScreensChanged);
+        if let Some(stop) = stop {
+            let me = self.clone();
+            tokio::spawn(async move { me.listen(stop).await });
+        }
 
         // Until the session ends: the person ended the sharing (or the desktop did).
         let live = self.live.get().expect("the session is there");
@@ -323,6 +347,46 @@ impl Inner {
         eprintln!("gasho-senju: the desktop ended the sharing");
         self.set_phase(Phase::Ended);
         (self.events)(Event::Stop("人がデスクトップで画面の共有を止めました".into()));
+    }
+
+    /// Asks the desktop for the stop key. Without one (no GlobalShortcuts portal, as on GNOME 45 to 47, or the person
+    /// said no), the person stops gasho-senju by ending the desktop's sharing.
+    async fn take_stop_key(&self) -> Option<portal::StopKey> {
+        let trigger = trigger_of(&self.options.stop_key).expect("the stop key was read at the start");
+        let got = portal::stop_key(&trigger, STOP_DESCRIPTION).await;
+        let (combo, said) = stop_key_given(
+            &self.options.stop_key,
+            &trigger,
+            got.as_ref().map(|k| k.trigger.as_str()).map_err(String::as_str),
+        );
+        eprintln!("gasho-senju: {said}");
+        (self.events)(Event::Note(said));
+        *self.stop_key.lock().unwrap_or_else(|e| e.into_inner()) = combo;
+        got.ok()
+    }
+
+    /// Until the session ends: the stop key pressed is the core's.
+    async fn listen(&self, stop: portal::StopKey) {
+        let activated = match stop.portal.receive_activated().await {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("gasho-senju: the stop key is not heard ({e})");
+                return;
+            }
+        };
+        let mut activated = std::pin::pin!(activated);
+        while let Some(a) = activated.next().await {
+            // gasho-senju has one session of the portal: its shortcut is the stop key.
+            if a.shortcut_id() != portal::STOP_SHORTCUT {
+                continue;
+            }
+            let own = self
+                .sent_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some_and(|t| t.elapsed() < OWN_INPUT);
+            (self.events)(Event::StopKey { person: !own });
+        }
     }
 
     fn fail(&self, e: String) {
@@ -364,10 +428,12 @@ impl Inner {
 
     fn input(&self, f: impl AsyncFnOnce(&Live) -> ashpd::Result<()>) -> Result<()> {
         let live = self.live()?;
-        *self.input_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-        self.rt
-            .block_on(f(live))
-            .map_err(|e| Failure::Failed(format!("the RemoteDesktop portal: {e}")))
+        let sent = self.rt.block_on(f(live));
+        // When the desktop has it: what it shows of it comes after.
+        let now = Some(Instant::now());
+        *self.input_at.lock().unwrap_or_else(|e| e.into_inner()) = now;
+        *self.sent_at.lock().unwrap_or_else(|e| e.into_inner()) = now;
+        sent.map_err(|e| Failure::Failed(format!("the RemoteDesktop portal: {e}")))
     }
 
     fn keysym(&self, sym: u32, down: bool) -> Result<()> {
@@ -444,15 +510,12 @@ impl Platform for Wayland {
             .map(|(_, n)| *n)
             .ok_or_else(|| Failure::Failed(format!("画面 {} はもうありません。", display.id)))?;
         let capture = self.s.capture.get().ok_or_else(|| Failure::NeedsHuman(ASKING.into()))?;
-        // After an input, the first screenshot waits a while for a frame that may show it; the next ones take the
-        // last frame (when the input changed nothing, no frame comes).
+        // After an input, the first screenshot waits for the screen to settle (the frames that show what the input did
+        // to stop coming); the next ones take the last frame.
         let after = self.s.input_at.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let wait = if after.is_some() {
-            FRESH_FRAME
-        } else {
-            Duration::from_secs(2)
-        };
-        capture.frame_after(node, after, wait).map_err(Failure::Failed)
+        capture
+            .frame_after(node, after, Duration::from_secs(2))
+            .map_err(Failure::Failed)
     }
 
     fn move_to(&self, x: i32, y: i32) -> Result<()> {
@@ -541,11 +604,162 @@ impl Platform for Wayland {
         let bus = self.s.bus.as_ref()?;
         self.s.rt.block_on(portal::locked(bus)).then(|| LOCKED.to_string())
     }
+
+    fn stop_key(&self) -> Option<Combo> {
+        self.s.stop_key.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+/// The stop key the desktop gave (`got`: what it says its keys are, or why there is none), and what the record says
+/// of it. Without one, the person stops gasho-senju by ending the desktop's sharing (the core's Event::Stop).
+fn stop_key_given(asked: &Combo, trigger: &str, got: std::result::Result<&str, &str>) -> (Option<Combo>, String) {
+    match got {
+        Ok(said) => {
+            let combo = combo_of_trigger(said);
+            let line = match &combo {
+                Some(c) if keys::same_keys(c, asked) => format!("the stop key is {said}"),
+                Some(_) => format!("the stop key is {said} (the desktop's, not {trigger} as asked)"),
+                None => format!(
+                    "the stop key is {said} (the desktop's, which gasho-senju cannot read: commands may press it)"
+                ),
+            };
+            (combo, line)
+        }
+        Err(why) => (
+            None,
+            format!("no stop key ({why}): the person stops gasho-senju by ending the desktop's sharing"),
+        ),
+    }
+}
+
+/// The keys as the shortcuts specification writes a trigger ("CTRL+ALT+SHIFT+s"), for the GlobalShortcuts portal.
+fn trigger_of(combo: &Combo) -> std::result::Result<String, String> {
+    let mut parts = Vec::new();
+    for k in combo {
+        parts.push(match k {
+            Key::Modifier(Modifier::Ctrl) => "CTRL".to_string(),
+            Key::Modifier(Modifier::Alt) => "ALT".to_string(),
+            Key::Modifier(Modifier::Shift) => "SHIFT".to_string(),
+            Key::Modifier(Modifier::Super) => "LOGO".to_string(),
+            Key::Char(c) if c.is_ascii_alphanumeric() => c.to_ascii_lowercase().to_string(),
+            Key::Named(n) => match n {
+                Named::Return => "Return".into(),
+                Named::Tab => "Tab".into(),
+                Named::Escape => "Escape".into(),
+                Named::BackSpace => "BackSpace".into(),
+                Named::Delete => "Delete".into(),
+                Named::Insert => "Insert".into(),
+                Named::Home => "Home".into(),
+                Named::End => "End".into(),
+                Named::PageUp => "Page_Up".into(),
+                Named::PageDown => "Page_Down".into(),
+                Named::Left => "Left".into(),
+                Named::Right => "Right".into(),
+                Named::Up => "Up".into(),
+                Named::Down => "Down".into(),
+                Named::Space => "space".into(),
+                Named::Menu => "Menu".into(),
+                Named::CapsLock => "Caps_Lock".into(),
+                Named::Print => "Print".into(),
+                Named::Pause => "Pause".into(),
+                Named::F(i) => format!("F{i}"),
+            },
+            Key::Char(c) => return Err(format!("on Wayland, a letter, a digit or a named key, not {c:?}")),
+        });
+    }
+    if !combo.iter().any(|k| !matches!(k, Key::Modifier(_))) {
+        return Err("name a key besides the modifiers".into());
+    }
+    Ok(parts.join("+"))
+}
+
+/// The keys of what the desktop says a trigger is: KDE writes "Ctrl+Alt+Shift+S", GNOME "Press <ctrl><alt><shift>s"
+/// (in the person's language). The first, when it gives more than one ("Ctrl+Alt+S, Meta+S").
+fn combo_of_trigger(desc: &str) -> Option<Combo> {
+    let first = desc
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .find(|w| w.contains('+') || w.starts_with('<'))
+        .or_else(|| Some(desc.trim()).filter(|d| !d.contains(char::is_whitespace)))?;
+    let plain = first.replace('<', "").replace('>', "+");
+    let names: Vec<String> = plain
+        .split('+')
+        .filter(|p| !p.is_empty())
+        .map(|p| match p.to_ascii_lowercase().as_str() {
+            "control" | "primary" => "ctrl".to_string(),
+            "logo" | "meta" | "super" => "super".to_string(),
+            "page_up" | "pgup" => "pageup".to_string(),
+            "page_down" | "pgdown" => "pagedown".to_string(),
+            "caps_lock" => "capslock".to_string(),
+            "esc" => "escape".to_string(),
+            other => other.to_string(),
+        })
+        .collect();
+    let combo = keys::parse_combo(&names.join("+")).ok()?;
+    combo.iter().any(|k| !matches!(k, Key::Modifier(_))).then_some(combo)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stop_key_is_asked_as_the_shortcuts_specification_writes_it() {
+        let c = |k: &str| keys::parse_combo(k).unwrap();
+        assert_eq!(trigger_of(&c("ctrl+alt+shift+s")).unwrap(), "CTRL+ALT+SHIFT+s");
+        assert_eq!(trigger_of(&c("super+F12")).unwrap(), "LOGO+F12");
+        assert_eq!(trigger_of(&c("ctrl+Page_Down")).unwrap(), "CTRL+Page_Down");
+        assert!(trigger_of(&c("ctrl+alt")).is_err());
+        assert!(trigger_of(&c("ctrl+/")).is_err());
+    }
+
+    #[test]
+    fn without_the_global_shortcuts_portal_there_is_no_stop_key_and_the_record_says_why() {
+        let asked = keys::parse_combo("ctrl+alt+shift+s").unwrap();
+        let (combo, said) = stop_key_given(
+            &asked,
+            "CTRL+ALT+SHIFT+s",
+            Err("this desktop has no GlobalShortcuts portal"),
+        );
+        assert_eq!(combo, None);
+        assert!(said.contains("this desktop has no GlobalShortcuts portal"), "{said}");
+        assert!(said.contains("ending the desktop's sharing"), "{said}");
+
+        let (combo, said) = stop_key_given(&asked, "CTRL+ALT+SHIFT+s", Ok("Ctrl+Alt+Shift+S"));
+        assert!(keys::same_keys(&combo.unwrap(), &asked));
+        assert_eq!(said, "the stop key is Ctrl+Alt+Shift+S");
+        // The person chose other keys: those are the stop key, and the record says so.
+        let (combo, said) = stop_key_given(&asked, "CTRL+ALT+SHIFT+s", Ok("Ctrl+Alt+G"));
+        assert!(keys::same_keys(
+            &combo.unwrap(),
+            &keys::parse_combo("ctrl+alt+g").unwrap()
+        ));
+        assert!(said.contains("not CTRL+ALT+SHIFT+s as asked"), "{said}");
+    }
+
+    #[test]
+    fn what_the_desktop_says_the_stop_key_is_is_read() {
+        let c = |k: &str| keys::parse_combo(k).unwrap();
+        let asked = c("ctrl+alt+shift+s");
+        // KDE's way, GNOME's way, and in another order: the same keys.
+        for said in [
+            "Ctrl+Alt+Shift+S",
+            "<Control><Alt><Shift>s",
+            "Shift+Ctrl+Alt+S",
+            "CTRL+ALT+SHIFT+s",
+        ] {
+            let got = combo_of_trigger(said).unwrap_or_else(|| panic!("{said}"));
+            assert!(keys::same_keys(&got, &asked), "{said}");
+        }
+        assert!(keys::same_keys(
+            &combo_of_trigger("Meta+F5, Ctrl+F5").unwrap(),
+            &c("super+F5")
+        ));
+        // Something else the person chose.
+        assert!(!keys::same_keys(&combo_of_trigger("Ctrl+Alt+G").unwrap(), &asked));
+        // What it cannot read.
+        assert_eq!(combo_of_trigger(""), None);
+        assert_eq!(combo_of_trigger("Ctrl+Alt"), None);
+    }
 
     #[test]
     fn screens_are_in_the_order_of_where_they_are_with_their_scale() {

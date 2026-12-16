@@ -349,6 +349,23 @@ fn the_desktop_tells_that_the_person_stopped_it() {
 }
 
 #[test]
+fn what_the_desktop_says_for_the_record_is_recorded() {
+    let (s, d, dir) = start();
+    emit(
+        &d,
+        Event::Note("the stop key is Ctrl+Alt+Shift+G (the desktop's)".into()),
+    );
+    assert!(!s.is_stopped());
+    let text = std::fs::read_to_string(dir.path().join("senju.jsonl")).unwrap();
+    let line: serde_json::Value = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .find(|l: &serde_json::Value| l["event"] == "desktop")
+        .expect("the note is recorded");
+    assert_eq!(line["detail"], "the stop key is Ctrl+Alt+Shift+G (the desktop's)");
+}
+
+#[test]
 fn the_persons_touch_stops_a_command_on_its_way() {
     let (s, d, _dir) = start();
     *d.per_char.lock().unwrap() = Duration::from_millis(10);

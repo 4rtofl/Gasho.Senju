@@ -8,7 +8,7 @@ SPDX-License-Identifier: MPL-2.0
 
 [Gasho](https://github.com/4rtofl/Gasho.Epic) の gasho-senju です。GUI の機械に常駐して Gasho サーバー（gasho-hub）につながり、エージェントの求めに応じて、画面を撮り、マウスとキーボードの入力を送ります。Windows・macOS・Linux（X11 と Wayland）で動かします。
 
-**作り始めたところです。** 今は Linux（X11 と Wayland）・Windows・macOS で動きます。設計と進め方は [4rtofl/Gasho.Epic#782](https://github.com/4rtofl/Gasho.Epic/issues/782) にあります。
+**作り始めたところです。** 今は Linux（X11 と Wayland）・Windows・macOS で動きます。設計と進め方は [4rtofl/Gasho.Epic#782](https://github.com/4rtofl/Gasho.Epic/issues/782) にあります。入れ方は下の「[入れ方](#入れ方)」に、配り方は「[リリース](#リリース)」にあります。
 
 ## しくみ
 
@@ -17,14 +17,92 @@ SPDX-License-Identifier: MPL-2.0
 - gasho-senju は手元には口を開けず、命令は Gasho サーバーからだけ受けます。止めるスイッチで、いつでも止められます
 - OS の許可の問い（macOS の TCC、Windows の UAC、Wayland のポータルの同意など）は越えません。そこに来たら止まって、人を呼びます
 
+## 入れ方
+
+[GitHub Releases](https://github.com/4rtofl/Gasho.Senju/releases) から、機械の OS のものを取ってきます。
+
+| OS | ファイル | 中身 |
+|---|---|---|
+| macOS 14 以降（Apple シリコン） | `gasho-senju-darwin-arm64.zip` | `Gasho Senju.app`（Developer ID で署名し、Apple の公証を受けたもの） |
+| Linux（x86_64。glibc 2.35 以降） | `gasho-senju-linux-x64.tar.gz` | `gasho-senju` |
+| Windows 10 1703 以降・11（x64） | `gasho-senju-windows-x64.zip` | `gasho-senju.exe` |
+
+`manifest.json` に、ファイルごとの SHA-256 と大きさがあります。どのファイルも、GitHub Actions で組んだことを `gh attestation verify <ファイル> -R 4rtofl/Gasho.Senju` で確かめられます。
+
+### 使う前に：Gasho の側
+
+1. **Beta 機能 `senju` を On にします。** gasho-senju は Beta 機能「Senju で画面を見て操作する」（ID `senju`）で、Gasho サーバーは、チャネルが Beta で、この機能が On のときだけ、gasho-senju の接続を受けます。Gasho の設定の「Beta を有効にする」を On にし、サイドバーの「Beta 機能」で「Senju で画面を見て操作する」が On になっていることを確かめます（既定で On）。Off のときや Stable のときは、登録も接続も断られ、画面の道具も出ません
+2. **登録のコードを作ります。** Gasho の「端末」の画面の「＋」（「端末を登録」）で、コードを発行します
+
+### macOS
+
+1. `gasho-senju-darwin-arm64.zip` を Finder で開き（ダブルクリック）、出てきた `Gasho Senju.app` を `/Applications` に移します。版を上げるときも、同じ場所に置き換えます。公証を受けているので、Gatekeeper は止めません（初めて開くときに、インターネットから取ってきたアプリを開いてよいかを一度だけ聞くので、「開く」を押します）
+2. ターミナルで、Gasho サーバーに登録します（登録には、macOS の許可は要りません）
+
+   ```sh
+   "/Applications/Gasho Senju.app/Contents/MacOS/gasho-senju" register --server http://<Gasho サーバー>:7740 --code <コード>
+   ```
+
+3. Finder で `Gasho Senju.app` を開くか、`open -a "Gasho Senju"` で起動します（LaunchServices から開く）。**gasho-daemon からも、ターミナルからも起動しません**（下の「[使い方（macOS）](#使い方macos)」）
+4. 初めて開くと、macOS が画面収録とアクセシビリティの許可を聞きます。人が「[macOS の許可](#macos-の許可)」のとおりに許し、gasho-senju を終わらせて（メニューバーの印 →「gasho-senju を終わる」）、もう一度開きます。版を上げても、許可は残ります
+
+### Windows
+
+1. `gasho-senju-windows-x64.zip` を展開し、`gasho-senju.exe` を、自分だけが書ける場所（例：`%LOCALAPPDATA%\Programs\gasho-senju\`）に置きます。Visual C++ の再頒布可能パッケージは要りません（C のランタイムを中に入れて組んでいる）
+2. `gasho-senju.exe` は、コードの署名をしていません（Gasho.GPUI と同じ）。そのため、初めて開くときに、Microsoft Defender SmartScreen が「Windows によって PC が保護されました」と出すことがあります。出たら「詳細情報」→「実行」で開きます。この注意は、ブラウザーが付けるダウンロードの印（Mark of the Web）があるときに出るので、PowerShell の `Unblock-File <gasho-senju.exe のパス>` で印を外しても出なくなります。どちらも、取ってきたファイルが本物か（上の `gh attestation verify` と `manifest.json` の SHA-256）を確かめてからにします
+3. 登録し、動かします。**管理者として動かしません。** 管理者として（UAC で昇格して）起動すると、gasho-senju は動かずに終わります。ログオンのたびに動かすには、下の「[使い方（Windows）](#使い方windows)」のとおり、タスク スケジューラに普通の権限で登録します
+
+   ```powershell
+   & "$env:LOCALAPPDATA\Programs\gasho-senju\gasho-senju.exe" register --server http://<Gasho サーバー>:7740 --code <コード>
+   & "$env:LOCALAPPDATA\Programs\gasho-senju\gasho-senju.exe" run
+   ```
+
+### Linux
+
+glibc 2.35 以降の x86_64 で動きます（Ubuntu 22.04 で組んでいる）。Ubuntu 22.04 以降、Debian 12 以降、Fedora 36 以降、Arch Linux などです。これより古い glibc の機械（Ubuntu 20.04、Debian 11 など）では動きません。
+
+```sh
+mkdir -p ~/.local/bin
+tar -xzf gasho-senju-linux-x64.tar.gz -C ~/.local/bin
+~/.local/bin/gasho-senju register --server http://<Gasho サーバー>:7740 --code <コード>
+# デスクトップのセッションの中で動かす（Ctrl+C で終わる）
+~/.local/bin/gasho-senju run
+```
+
+要るライブラリは、glibc のほかに PipeWire のライブラリ（`libpipewire-0.3.so.0`）だけです。Wayland で画面を撮るのに使いますが、X11 で動かすときも、起動に要ります。
+
+| ディストリビューション | 入れる package |
+|---|---|
+| Ubuntu 22.04・Debian 12 | `libpipewire-0.3-0`（`sudo apt-get install libpipewire-0.3-0`） |
+| Ubuntu 24.04 以降・Debian 13 以降 | `libpipewire-0.3-0t64`（`sudo apt-get install libpipewire-0.3-0t64`） |
+| Fedora | `pipewire-libs`（`sudo dnf install pipewire-libs`） |
+| Arch Linux | `libpipewire`（`sudo pacman -S libpipewire`） |
+
+- GNOME や KDE Plasma のデスクトップには、たいてい初めから入っています
+- X11 だけの機械や、Xvfb のコンテナーでも、ライブラリだけを入れれば動きます。PipeWire のデーモン（`pipewire` のサービス）は要りません。X11 では PipeWire を使わないからです
+- 入っていないと、gasho-senju は始まる前に、OS のローダーの次のエラーで終わります。上の表の package を入れると直ります
+
+  ```text
+  gasho-senju: error while loading shared libraries: libpipewire-0.3.so.0: cannot open shared object file: No such file or directory
+  ```
+
+X11 と Wayland のどちらで動くかは、起動したセッションで決まります。違いは次のとおりです（詳しくは、下の「[使い方（Linux・X11）](#使い方linuxx11)」と「[使い方（Linux・Wayland）](#使い方linuxwayland)」）。
+
+| | X11 | Wayland（GNOME 45 以降・KDE Plasma 6.1 以降） |
+|---|---|---|
+| 画面と入力 | X サーバーから直に撮り、XTest で送る | xdg-desktop-portal の RemoteDesktop と ScreenCast で、PipeWire から撮る |
+| 初めての起動 | 問いは出ない | デスクトップが、画面を見せて操作させてよいかを人に聞く |
+| 人が触れたら止まる・止めるキー | ある | 無い（デスクトップの共有の表示で、人が共有を止める） |
+| 印 | 主な画面の右上に出す | 出さない（デスクトップが共有中であることを出す） |
+| 日本語を打つ | 空いたキーに割り当てて打つ | クリップボードに置いて `Ctrl+V` で貼る |
+
 ## 使い方（Linux・X11）
 
 ```sh
-cargo build --release --locked
-# Gasho の設定画面で作った登録のコードで、Gasho サーバーに登録する
-target/release/gasho-senju register --server http://<Gasho サーバー>:7740 --code <コード>
+# Gasho の「端末」の画面で作った登録のコードで、Gasho サーバーに登録する
+gasho-senju register --server http://<Gasho サーバー>:7740 --code <コード>
 # デスクトップの中で動かす（Ctrl+C で終わる）
-target/release/gasho-senju run
+gasho-senju run
 ```
 
 - 登録は `~/.config/gasho/senju.json`（`GASHO_SENJU_CONFIG`）に、受けた命令と答えの記録は `~/.local/state/gasho/senju.jsonl`（`GASHO_SENJU_LOG`）に残します。記録に画像は残しません
@@ -37,12 +115,9 @@ target/release/gasho-senju run
 GNOME 45 以降（mutter と xdg-desktop-portal-gnome）と、KDE Plasma 6.1 以降（kwin と xdg-desktop-portal-kde）で動きます。画面は xdg-desktop-portal の ScreenCast と PipeWire で撮り、入力は RemoteDesktop のポータルで送ります。wlroots の系統（Sway など）は、RemoteDesktop のポータルが無いので対象外です（起動すると、理由を出して終わります）。
 
 ```sh
-# 組み立てには、PipeWire の C ライブラリと clang が要る（Debian・Ubuntu なら）
-sudo apt-get install libpipewire-0.3-dev clang libclang-dev
-cargo build --release --locked
-target/release/gasho-senju register --server http://<Gasho サーバー>:7740 --code <コード>
+gasho-senju register --server http://<Gasho サーバー>:7740 --code <コード>
 # デスクトップのセッションの中で動かす（Ctrl+C で終わる）
-target/release/gasho-senju run
+gasho-senju run
 ```
 
 - X11 と Wayland は、起動したセッションで決まります。`XDG_SESSION_TYPE` が `wayland` で `WAYLAND_DISPLAY` があれば Wayland、`x11` で `DISPLAY` があれば X11 です。`XDG_SESSION_TYPE` が無いとき（それを持たないシェルから起動したとき）は、`WAYLAND_DISPLAY` があれば Wayland、無くて `DISPLAY` があれば X11 です。`--desktop x11|wayland` か `--display` で、ほかを選べます。Wayland のセッションの `DISPLAY`（Xwayland）を X11 で使うと、Xwayland の窓しか見えず、押せません
@@ -70,11 +145,10 @@ ASCII の字（と改行・タブ）は、キーとして送ります。日本�
 Windows 10 1703 以降・Windows 11 で動きます。サービスにはせず、人がログオンしたセッションのプロセスとして動かします（入力はそのセッションの画面に届き、人がトレイの印を見て止めるキーを押せるように）。
 
 ```powershell
-cargo build --release --locked
-# Gasho の設定画面で作った登録のコードで、Gasho サーバーに登録する
-target\release\gasho-senju.exe register --server http://<Gasho サーバー>:7740 --code <コード>
+# Gasho の「端末」の画面で作った登録のコードで、Gasho サーバーに登録する
+gasho-senju.exe register --server http://<Gasho サーバー>:7740 --code <コード>
 # ログオンしたまま動かす（Ctrl+C か、トレイの印の右クリックの「gasho-senju を終わる」で終わる）
-target\release\gasho-senju.exe run
+gasho-senju.exe run
 ```
 
 - ログオンのたびに動かすには、タスク スケジューラに、ログオン時に普通の権限で動くタスクとして登録します（`/rl limited`。管理者として動かさない）。gasho-senju は、管理者として（UAC で昇格して）起動されると、動かずに終わります
@@ -99,12 +173,12 @@ Windows には、macOS の画面収録のような許可の問いはありませ
 
 ## 使い方（macOS）
 
-macOS 14 以降で動きます（画面は ScreenCaptureKit で撮る）。`Gasho Senju.app` という .app にし、識別子 `org.4rtofl.gasho-senju` で署名します。リリースのものは Developer ID で署名し、Apple の公証を受けます（[4rtofl/Gasho.Senju#5](https://github.com/4rtofl/Gasho.Senju/issues/5)）。
+macOS 14 以降で動きます（画面は ScreenCaptureKit で撮る）。`Gasho Senju.app` という .app にし、識別子 `org.4rtofl.gasho-senju` で署名します。リリースのものは Developer ID で署名し、Apple の公証を受けます（下の「[リリース](#リリース)」）。
 
-### 入れ方
+### 入れて起動する
 
 1. `Gasho Senju.app` を `/Applications` に置きます。版を上げるときも、同じ場所に置き換えます
-2. ターミナルで、Gasho の設定画面で作った登録のコードで、Gasho サーバーに登録します（登録には許可は要りません）
+2. ターミナルで、Gasho の「端末」の画面で作った登録のコードで、Gasho サーバーに登録します（登録には許可は要りません）
 
    ```sh
    "/Applications/Gasho Senju.app/Contents/MacOS/gasho-senju" register --server http://<Gasho サーバー>:7740 --code <コード>
@@ -140,6 +214,8 @@ gasho-senju は、システム設定の「プライバシーとセキュリテ�
 
 ### 組み立てと署名
 
+手元で組んで試すときの手順です。リリースでは、`scripts/native.ts` が同じことをします（下の「[リリース](#リリース)」）。
+
 ```sh
 cargo build --release --locked
 macos/scripts/bundle.sh target/release/gasho-senju dist          # dist/Gasho Senju.app
@@ -150,6 +226,72 @@ macos/scripts/notarize.sh "dist/Gasho Senju.app" dist/gasho-senju-macos.zip   # 
 - `sign.sh` は、`APPLE_DEVELOPER_ID_P12`（Developer ID Application の証明書と秘密鍵の .p12 を base64 にしたもの）と `APPLE_DEVELOPER_ID_PASSWORD`（そのパスワード）があれば Developer ID で、hardened runtime と時刻印を付けて署名します。`APPLE_TEAM_ID` があれば、署名のチームがそれであることも確かめます。無いときは、`GASHO_SENJU_SIGNING_P12`・`GASHO_SENJU_SIGNING_PASSWORD`（`macos/scripts/sign.sh key <dir>` で作る、自分で署名した証明書）で署名します。この署名は、その証明書でだけ許可が残り、Gatekeeper は通りません（試すとき用）
 - `notarize.sh` は、`APPLE_NOTARY_KEY`（App Store Connect API の鍵 .p8 の中身）・`APPLE_NOTARY_KEY_ID`・`APPLE_NOTARY_ISSUER_ID` で `notarytool` に出し、受けた公証を `stapler` で .app に付けます。`APPLE_NOTARY_KEY` が無いときは、何もせずに終わります
 
+## 組み立て（ソースから）
+
+リリースを使わずに、ソースから組むこともできます。
+
+```sh
+# Linux では、Wayland の部品のために、PipeWire の C ライブラリと clang が要る（Debian・Ubuntu なら）
+sudo apt-get install libpipewire-0.3-dev clang libclang-dev
+cargo build --release --locked
+target/release/gasho-senju version
+```
+
+macOS では、できた `target/release/gasho-senju` を `.app` にして署名してから使います（上の「[組み立てと署名](#組み立てと署名)」）。
+
+## リリース
+
+4rtofl/Gasho.GPUI と同じ形で、4rtofl/Gasho.Epic の main の submodule `Gasho.Senju` が指すコミット（gitlink）から GitHub Releases に公開します（4rtofl/Gasho.Epic#232）。main に PR が入っても、Gasho.Epic の PR がマージされて gitlink が進むまでは公開しません。
+
+- `.github/workflows/release.yml` は `workflow_dispatch` で起動します（4rtofl/Gasho.Epic の `infra/release-trigger` の Worker が 15 分ごとに起動する。Actions の画面から手でも起動できる）。`scripts/release.ts` が gitlink を読み、版を決めます。gitlink が読めないときは止まります
+- 版は main にコミットしません。gitlink のコミットにそのままタグ `senju-v<版>` を付け、タグだけを push します。版はビルドの前に、`Cargo.toml` の `[workspace.package]` と、`Cargo.lock` の `gasho-senju`・`gasho-senju-*` に書き込むだけなので、main のソースの版は古いまま（`0.1.0`）です（タグが優先）。PR でも版を変えません
+- 版の `x.y` は、4rtofl/Gasho.Epic の `versions.json` の系列に、最初のリリースから揃えます。最初のリリースと、系列が上がったときは `<系列>.0`。系列が同じなら、前のタグから gitlink のコミットまでに、プログラムに入るもの（`core/`・`senju/`・`x11/`・`wayland/`・`windows/`・`macos/` のソースと `macos/scripts/`、`Cargo.toml`・`Cargo.lock`・`rust-toolchain.toml`、`scripts/` の組み立てと詰めのスクリプト）が変わったときだけ `z` を 1 上げます。試験だけの変更（`wayland/tests/` など）では上げません。系列が前のタグより古いときや、`versions.json` が読めないときは止まります
+- 前のタグが gitlink のコミットの祖先でないとき、gitlink のコミットがこの仕組みより前のとき（その `scripts/release.ts` が無いか、`GASHO_GITLINK_URL` を読まないとき）は、何も公開せずに成功で終わります
+- リリースの本文には、前のタグからの PR と、わかれば gitlink を進めた Gasho.Epic の PR とその Issue を書きます。タグを push したのに公開できなかった版は、次の起動でその版だけを公開します
+- マシンごとに、その OS のランナーで `scripts/native.ts` が `cargo build --release --locked -p gasho-senju` します
+  - darwin-arm64（macos-15）：`macos/scripts/bundle.sh` で `Gasho Senju.app` にし、`sign.sh` で Developer ID の署名をし、`notarize.sh` で公証して ticket を staple し、`ditto` で zip にします。zip を開き直して、`codesign --verify`・`stapler validate`・`spctl --assess` で確かめます
+  - linux-x64：ランナー（ubuntu-latest）の上の `ubuntu:22.04` のコンテナーで組みます（`scripts/linux-deps.sh`）。ランナーの Ubuntu で組むと、その glibc より古い機械で動かないからです。組んだあと、要る glibc が 2.35 以下で、要るライブラリが glibc・libgcc・`libpipewire-0.3.so.0` だけであることを `objdump -T`・`readelf -d` で確かめます
+  - windows-x64（windows-latest）：C のランタイムを中に入れて（`crt-static`）組みます。署名はしません（Gasho.GPUI と同じ）
+- `scripts/pack.ts` が `dist/release/` に、上の「[入れ方](#入れ方)」の 3 つのアーカイブと `manifest.json`（版と、ファイルごとの名前・SHA-256・大きさ）を作り、`scripts/check-release.ts` が大きさ・SHA-256・中身（.app の識別子・版・署名・staple した ticket）を確かめます
+- アーカイブには provenance（artifact attestations）を付けます
+
+### macOS の署名と公証の secret
+
+本当のリリースでは、`Gasho Senju.app` を必ず Developer ID で署名し、公証を受けます。次の Actions の secret が 1 つでも無いと、macOS の job が落ち、リリースは出ません。自分で署名した証明書のものは出しません。最初のリリースを別の署名で出すと、designated requirement が違うものになり、あとで Developer ID に移ったときに、人が許した画面収録とアクセシビリティの許可が消えるからです。
+
+| secret | 中身 |
+|---|---|
+| `APPLE_DEVELOPER_ID_P12` | Developer ID Application の証明書と秘密鍵の .p12 を base64 にしたもの |
+| `APPLE_DEVELOPER_ID_PASSWORD` | その .p12 のパスワード |
+| `APPLE_TEAM_ID` | Apple の開発者のチームの ID（10 文字）。署名のチームがこれであることを確かめる |
+| `APPLE_NOTARY_KEY` | App Store Connect API の鍵（.p8）の中身 |
+| `APPLE_NOTARY_KEY_ID` | その鍵の ID |
+| `APPLE_NOTARY_ISSUER_ID` | その鍵の Issuer ID |
+
+`com.apple.developer.persistent-content-capture`（画面収録の定期的な確かめを止める権限）は、申請していないので使いません。
+
+ほかに要る設定は、Actions の変数 `SENJU_PRERELEASE` だけです（`true` の間は pre-release として公開する。無ければ普通のリリース）。タグは `GITHUB_TOKEN` で push するので、deploy key は要りません。
+
+### PR での試し
+
+`workflow_dispatch` の workflow は、既定のブランチに入るまで手で流せません。そのため、`release.yml`・`scripts/`・`macos/scripts/` を変えた PR では、`release.yml` が試しとして流れます。
+
+- plan は `scripts/release.ts trial` です。PR のコミットを、ソースの版（`0.1.0`）のまま組みます。gitlink・`versions.json`・GitHub の API は読みません
+- 3 つの OS で組み、詰めて、本当のリリースと同じ確かめをします。できたファイルは Artifact `release` に入ります（`gh run download <run> -R 4rtofl/Gasho.Senju -n release`）
+- 権限は読むだけです。タグ・リリース・attestation を作らず、secret も使いません。`Gasho Senju.app` は、その run で作って捨てる証明書で署名し、公証しません（staple した ticket が無いことだけが、本当のリリースと違います）
+
+また、`build.yml` が、すべての PR で、linux-x64 をリリースと同じ形（`ubuntu:22.04` のコンテナー）で組み（`build (linux-x64)`）、できたものを Ubuntu 22.04・24.04、Debian 12・13、Fedora、Arch Linux のコンテナーで、PipeWire のライブラリだけを入れて起動します（`run (linux-x64, <image>)`）。CI（`ci.yml`）はランナーの Ubuntu で組むので、古い glibc や PipeWire 0.3.48 のヘッダーで組めない変更が、リリースで初めて落ちないようにするためです。
+
+スクリプトは Node.js 24 だけで動きます（npm のパッケージは使いません）。
+
+```sh
+node --test scripts/*.test.ts     # スクリプトの試験（CI の scripts）
+node scripts/native.ts <machine>  # native/<machine>/ に組む（darwin-arm64・linux-x64・windows-x64。その OS の上で）
+node scripts/pack.ts              # native/ の分から dist/release/ を作る
+node scripts/check-release.ts     # dist/release/ を確かめる（3 つのマシンの分が要る）
+node scripts/release.ts plan      # 次に公開する版を見る（gh が要る。GASHO_GITLINK_URL で gitlink を、GASHO_VERSIONS_URL で versions.json を差し替えられる）
+```
+
 ## 作り
 
 - `core/`：どの OS でも同じところ。Gasho サーバーとのつなぎ（登録・WebSocket・つなぎ直し）、命令、止めるスイッチ、「人の操作が要る」の状態、座標の換算、画像、記録
@@ -159,3 +301,4 @@ macos/scripts/notarize.sh "dist/Gasho Senju.app" dist/gasho-senju-macos.zip   # 
 - `macos/`：macOS の部品。ScreenCaptureKit で撮り、CGEventPost で送り、event tap で人の入力と止めるキーを見分ける。印はメニューバー。`macos/scripts/` に .app の組み立て・署名・公証、`macos/ci/` に CI の試験の準備
 - `senju/`：実行ファイル `gasho-senju`
 - `testhub/`：試験のための仮の Gasho サーバー
+- `scripts/`：リリースの組み立て・詰め・公開（Node.js）

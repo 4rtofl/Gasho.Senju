@@ -25,6 +25,13 @@ main のルールセットは、PR に次のチェックを求めます。すべ
   - 判定と付け方は、[Gasho.Epic の README の「sub PR の自動マージ」](https://github.com/4rtofl/Gasho.Epic/blob/main/README.md#承認の要る-epic-の-sub-prepic-approved)にあります
   - Gasho.Senju には、Gasho Triage の App がまだ入っていません。そのため今は、承認の要らない PR にも success が付かず、`epic-approved` で止まります。App が入るまで、ルールセットはこのチェックの出どころ（GitHub App）を限っていません
 
+ほかに、次のチェックが PR で流れます。今は必須ではありません。ルールセットに足すかは、積んだ sub PR が main に入ったあとで決めます。
+
+- `scripts`（`ci.yml`。リリースのスクリプト `scripts/*.ts` の試験。`node --test scripts/*.test.ts`）
+- `build (linux-x64)`（`build.yml`。すべての PR で、linux-x64 をリリースと同じ形で組む。下の「バイナリを受け取る」）
+- `run (linux-x64, <image>)`（`build.yml`。組んだものを、Ubuntu 22.04・24.04、Debian 12・13、Fedora、Arch Linux のコンテナーで、PipeWire のライブラリだけを入れて起動する）
+- `native (darwin-arm64)`・`native (linux-x64)`・`native (windows-x64)`・`pack`（`release.yml` の試し。`release.yml`・`scripts/`・`macos/scripts/` を変えた PR だけ。下の「リリース」）
+
 必須のチェックや、下の「手元で確かめる」のコマンドを変えたときは、このファイルを同じ PR で直します。[Gasho.Epic の CONTRIBUTING.md](https://github.com/4rtofl/Gasho.Epic/blob/main/CONTRIBUTING.md) の必須のチェックの表も、同じ親の Issue の中で直します（[この決まりを変えるとき](https://github.com/4rtofl/Gasho.Epic/blob/main/CONTRIBUTING.md#この決まりを変えるとき)）。
 
 ## 手元で確かめる
@@ -34,6 +41,7 @@ PR を出す前に、次を流します。
 ```sh
 cargo fmt --all --check
 pipx run reuse==6.3.0 lint
+node --test scripts/*.test.ts      # リリースのスクリプトを変えたとき（Node.js 24）
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 ```
@@ -41,6 +49,28 @@ cargo test --locked
 ほかの重い作業と同じ機械で流すときは、`cargo clippy` と `cargo test` に `--jobs 2` を付けると、メモリーを抑えられます。
 
 Linux で組むには、Wayland の部品のために、PipeWire の C ライブラリと clang が要ります（Debian・Ubuntu なら `sudo apt-get install libpipewire-0.3-dev clang libclang-dev`）。入れられない機械では、下の「Wayland の試験」のコンテナーの中で流します。
+
+### バイナリを受け取る
+
+できたバイナリが要るとき（画面を撮る、動きを確かめる）は、手元でビルドせず、GitHub Actions の `build.yml`（`Build`）にブランチの linux-x64 の release ビルドを作らせ、Artifact `build-linux-x64` を受け取ります（[4rtofl/Gasho.Epic#860](https://github.com/4rtofl/Gasho.Epic/issues/860)）。
+
+| ビルドの workflow | Artifact | 中身 |
+|---|---|---|
+| `build.yml`（`Build`） | `build-linux-x64` | `gasho-senju`（linux-x64 の release ビルド。リリースと同じく `ubuntu:22.04` のコンテナーで組み、glibc 2.35 以降と `libpipewire-0.3.so.0` で動く） |
+
+Artifact には `gasho-senju` だけが入り、7 日で消えます。linux-x64 だけで、ほかの OS は選べません（macOS と Windows のものは、下の「リリース」の試しの Artifact `release` にあります）。ブランチは push してから流します。PR を出したブランチなら、PR の `build (linux-x64)` の run の Artifact も同じものです。
+
+```sh
+branch=feat/123-example
+gh workflow run build.yml -R 4rtofl/Gasho.Senju --ref "$branch"
+# run が一覧に出るまで数秒かかる。空なら、おいてから流し直す
+run=$(gh run list -R 4rtofl/Gasho.Senju --workflow build.yml --branch "$branch" --event workflow_dispatch --limit 1 --json databaseId -q '.[0].databaseId')
+gh run watch "$run" -R 4rtofl/Gasho.Senju --exit-status
+gh run download "$run" -R 4rtofl/Gasho.Senju -n build-linux-x64 -D build-linux-x64
+chmod +x build-linux-x64/gasho-senju   # Artifact では実行の権限が落ちる
+```
+
+`workflow_dispatch` は、`build.yml` が main に入るまで使えません。それまでは、PR の run の Artifact を受け取ります（`gh run download <run> -R 4rtofl/Gasho.Senju -n build-linux-x64 -D build-linux-x64`）。
 
 ### X11 の試験
 
@@ -117,6 +147,23 @@ GASHO_SENJU_REQUIRE_MACOS=1 cargo test --locked --test macos
 GitHub の macOS の arm64 のランナーが足りないと、job が取り消されます（"not acquired by Runner"）。そのときはコードを変えず、流し直します。
 
 Linux から macOS の target の型だけを確かめるときは、`rustup target add aarch64-apple-darwin` のあとで `cargo clippy --target aarch64-apple-darwin` を流します。Windows と同じく、TLS の依存（aws-lc-sys）は Linux の上では組めないので、TLS の feature を外した写しで流します。.app を作る・署名する・試すのは、CI の macOS で行います。
+
+## リリース
+
+リリースの決まり（Gasho.Epic の main の gitlink からだけ出すこと、版の系列）は [Gasho.Epic の CONTRIBUTING.md](https://github.com/4rtofl/Gasho.Epic/blob/main/CONTRIBUTING.md) に、動きの細かいところは [README の「リリース」](README.md#リリース)にあります。ここには、このリポジトリで要るものを書きます。
+
+- タグ：`senju-v<版>`（例：`senju-v1.93.0`）。`scripts/release.ts` が gitlink のコミットに打ち、タグだけを push します。手で打たず、版も手で上げません
+- 成果物：`gasho-senju-darwin-arm64.zip`（`Gasho Senju.app`）・`gasho-senju-linux-x64.tar.gz`（`gasho-senju`）・`gasho-senju-windows-x64.zip`（`gasho-senju.exe`）・`manifest.json`、それぞれの attestation
+- 起動：4rtofl/Gasho.Epic の Worker（`infra/release-trigger`）が、15 分ごとに `release.yml` を `workflow_dispatch` で起動します。手でも起動できます
+- Actions の secret（macOS の署名と公証。1 つでも無いと macOS の job が落ち、リリースは出ない。自分で署名したものは出さない）：`APPLE_DEVELOPER_ID_P12`・`APPLE_DEVELOPER_ID_PASSWORD`・`APPLE_TEAM_ID`・`APPLE_NOTARY_KEY`・`APPLE_NOTARY_KEY_ID`・`APPLE_NOTARY_ISSUER_ID`。中身は [README の「macOS の署名と公証の secret」](README.md#macos-の署名と公証の-secret)にあります
+- Actions の変数：`SENJU_PRERELEASE`（`true` の間は pre-release として公開する）
+- Windows のものは署名しません（Gasho.GPUI と同じ）
+
+`release.yml` は main に入るまで手で流せないので、`release.yml`・`scripts/`・`macos/scripts/` を変えた PR では、試しとして流れます。3 つの OS で組んで詰め、本当のリリースと同じ確かめをして、Artifact `release` に置きます。権限は読むだけで、タグ・リリース・attestation を作らず、secret も使いません（`Gasho Senju.app` は使い捨ての証明書で署名し、公証しない）。リリースのスクリプトを変えたら、この試しが通ることを PR で確かめます。
+
+```sh
+gh run download <run> -R 4rtofl/Gasho.Senju -n release -D release   # 試しの成果物
+```
 
 ## 著作権とライセンスの表示
 

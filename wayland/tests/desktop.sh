@@ -100,5 +100,7 @@ export GASHO_SENJU_TEST_WAYLAND="$WAYLAND_DISPLAY" GASHO_SENJU_TEST_DESKTOP="$de
     status=$?
     echo "desktop.sh: the command failed ($status); the end of $log:" >&2
     tail -80 "$log" >&2
+    echo "desktop.sh: what the desktop said of its rendering:" >&2
+    grep -iE "egl|gbm|drm|opengl|composit|render|dri|mesa|libGL" "$log" | head -80 >&2 || true
     exit $status
 }

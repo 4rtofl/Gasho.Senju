@@ -91,6 +91,7 @@ jobs:
             sudo apt-get update && sudo apt-get install -y "linux-modules-extra-$(uname -r)" && sudo modprobe vgem
           }
           ls -l /dev/dri
+          for d in /sys/class/drm/card*; do echo "$d: $(cat "$d/device/uevent" | tr '\n' ' ')"; done
       - run: docker build -t gasho-senju-wayland-test wayland/tests
       # The Wayland test fails without its desktop here (GASHO_SENJU_REQUIRE_WAYLAND): it is not skipped in CI.
       - name: cargo test (on the container's desktop)
@@ -100,6 +101,8 @@ jobs:
           [ -d /dev/dri ] && devices="--device /dev/dri"
           docker run --rm --init $devices -v "$PWD:/work" -w /work -v "$RUNNER_TEMP/shots:/shots" \
             -e GASHO_SENJU_REQUIRE_WAYLAND=1 -e GASHO_SENJU_SHOT_DIR=/shots -e CARGO_TARGET_DIR=/work/target \
+            -e GASHO_SENJU_KWIN_LOG="kwin_core.debug=true;kwin_scene_opengl.debug=true;kwin_wayland_backend.debug=true" \
+            -e EGL_LOG_LEVEL=debug -e LIBGL_DEBUG=verbose \
             gasho-senju-wayland-test \
             wayland/tests/desktop.sh ${{ matrix.desktop }} cargo test --locked -p gasho-senju --test wayland
       # The test's screenshots, for the pull request (gh run download).

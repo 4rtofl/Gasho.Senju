@@ -11,9 +11,11 @@ on:
   # Every merge to main can make open pull requests conflict, or break them without a conflict.
   push:
     branches: [main]
-  # A branch made from an old main may conflict as soon as it is opened or pushed to.
+  # A branch made from an old main may conflict as soon as it is opened or pushed to. `edited` covers a stacked sub PR
+  # whose base GitHub moves to main once the sub PR below it is merged (4rtofl/Gasho.Epic#894): Chusai only handles
+  # pull requests based on main.
   pull_request:
-    types: [opened, reopened, synchronize, ready_for_review]
+    types: [opened, reopened, synchronize, ready_for_review, edited]
 
 permissions:
   contents: read

@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: 2026 4rtofl
+#
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "gasho-senju-windows"
+description = "gasho-senju's part for Windows: captures with DXGI Desktop Duplication, sends input with SendInput, tells the person's input by low-level hooks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Nothing on other systems: the crate is empty there.
+[target.'cfg(windows)'.dependencies]
+gasho-senju-core = { path = "../core" }
+windows.workspace = true

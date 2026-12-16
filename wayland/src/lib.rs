@@ -15,6 +15,7 @@
 //! What X11's part has and this does not: Wayland lets no client see the person's input or take a key for itself, so
 //! there is no stop key and no stop on the person's touch. The person stops gasho-senju by ending the sharing where the
 //! desktop shows it (GNOME's top bar, KDE's notification), and the desktop's own mark says that the screen is shared.
+#![cfg(target_os = "linux")]
 pub mod capture;
 pub mod clipboard;
 pub mod portal;

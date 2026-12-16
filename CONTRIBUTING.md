@@ -15,6 +15,8 @@ main のルールセットは、PR に次のチェックを求めます。すべ
 - `fmt`（`reuse lint` も流す。下の「著作権とライセンスの表示」）
 - `clippy (linux-x64)`
 - `test (linux-x64)`（Xvfb の上の X11 の試験も流す。下の「X11 の試験」）
+- `clippy (windows-x64)`
+- `test (windows-x64)`（Windows のランナーの画面で、Windows の試験も流す。下の「Windows の試験」）
 - `epic-approved`（承認の要る Epic の sub PR を、その Epic の PR が承認されるまで main に入れない。[4rtofl/Gasho.Epic#894](https://github.com/4rtofl/Gasho.Epic/issues/894)）
   - 承認の要る Epic（Epic の bot が、その Epic の PR に承認を求めるもの）の sub PR では、Epic の PR が承認されるまで pending のままです。承認されると、Epic の bot が success にします
   - ほかの PR（承認の要らない Epic の sub PR、sub PR でない PR）には、Gasho.Epic の sub PR の bot（Gasho Triage の App。`.github/workflows/sub-pr-auto-merge.yml`）が、すぐ success を付けます
@@ -51,6 +53,44 @@ GASHO_SENJU_TEST_DISPLAY=:99 GASHO_SENJU_REQUIRE_X11=1 cargo test --locked
 ```
 
 Xvfb を入れられない機械では、Xvfb の入ったコンテナー（`ubuntu:24.04` に `xvfb` を入れたもの）の中で、同じコマンドを流します。`GASHO_SENJU_SHOT_DIR` にフォルダーを渡すと、試験で撮った画面を PNG で残します。
+
+### Windows の試験
+
+`senju/tests/windows.rs` は、Windows の画面で gasho-senju を実際に動かし、最前面の試験の窓を撮り、押し、edit の欄に日本語（と、BMP の外の字）を打ちます。止めるスイッチ（人がマウスに触れたとき・止めるキー）で命令が断られることも確かめます。X11 の試験と同じく、Gasho サーバーは仮のもの（`testhub/`）です。
+
+この試験は、その機械の画面に入力を送るので、`GASHO_SENJU_TEST_WINDOWS=1` のときだけ動き、無いときは飛ばします。CI の `test (windows-x64)` は、GitHub の Windows のランナーの画面で流します。手元の Windows で流すときは、試験のあいだ（30 秒ほど）マウスとキーボードに触れないでください。触れると、gasho-senju が人の操作とみなして止まり、試験が落ちます。
+
+```powershell
+$env:GASHO_SENJU_TEST_WINDOWS = "1"
+cargo test --locked
+```
+
+`GASHO_SENJU_SHOT_DIR` にフォルダーを渡すと、試験で撮った画面を PNG で残します。CI では、artifact `windows-shots` に置きます（`gh run download <run の番号> -n windows-shots`）。
+
+Linux から Windows の target の型だけを確かめるときは、`rustup target add x86_64-pc-windows-msvc` のあとで `cargo clippy --target x86_64-pc-windows-msvc --all-targets` を流します。ただし、TLS の依存（rustls の aws-lc-sys）は Linux の上では Windows 向けに組めないので、通すには、TLS の feature を外した写しで流します。試験は CI で流します。
+
+### macOS の試験
+
+`senju/tests/macos.rs` は、署名した `Gasho Senju.app` を `open` で開き（LaunchServices から開いたときだけ動くため）、試験の窓（`senju/tests/macos/TestWindow.swift` を別の .app にしたもの）を撮り、押し、テキスト欄に日本語を打ちます。メニューバーに印があること、ターミナルから起動すると断ること、止めるスイッチ（人がマウスに触れたとき・止めるキー）で命令が断られ、止めるキーが窓に届かないことも確かめます。人の入力は、試験の窓が送ります。Gasho サーバーは仮のもの（`testhub/`）です。
+
+試験の前に、`macos/ci/prepare-test.sh <dir>` が、`target/debug/gasho-senju` から 2 つの .app を作って署名し（`APPLE_DEVELOPER_ID_P12` も `GASHO_SENJU_SIGNING_P12` も無いときは、その場で作った証明書で）、置き場を `GASHO_SENJU_MACOS_APP=…`・`GASHO_SENJU_MACOS_WINDOW=…` の行で出します。この 2 つが無いときは試験を飛ばし、CI の `test (darwin-arm64)` は `GASHO_SENJU_REQUIRE_MACOS=1` で、飛ばさずに落とします。
+
+2 つの .app には、画面収録とアクセシビリティの許可が要ります。CI では、`macos/ci/grant-tcc.sh` が、試験の準備としてだけ、macOS の許可の記録（TCC.db）に書きます（GitHub の macOS のランナーで、`GITHUB_ACTIONS=true` のときだけ動く）。手元の Mac では、このスクリプトは使わず、人がシステム設定で 2 つの .app を許します。試験のあいだ（1 分ほど）は、マウスとキーボードに触れないでください。
+
+```sh
+cargo build --all-targets --locked
+macos/ci/prepare-test.sh /tmp/senju-apps
+export GASHO_SENJU_MACOS_APP="/tmp/senju-apps/Gasho Senju.app"
+export GASHO_SENJU_MACOS_WINDOW="/tmp/senju-apps/Gasho Senju Test Window.app"
+# 初めては、2 つの .app を一度 open で開き、システム設定の「プライバシーとセキュリティ」の画面収録とアクセシビリティで許す
+GASHO_SENJU_REQUIRE_MACOS=1 cargo test --locked --test macos
+```
+
+`GASHO_SENJU_SHOT_DIR` にフォルダーを渡すと、試験で撮った画面を PNG で残します。CI では、artifact `macos-shots` に置きます（`gh run download <run の番号> -n macos-shots`）。
+
+GitHub の macOS の arm64 のランナーが足りないと、job が取り消されます（"not acquired by Runner"）。そのときはコードを変えず、流し直します。
+
+Linux から macOS の target の型だけを確かめるときは、`rustup target add aarch64-apple-darwin` のあとで `cargo clippy --target aarch64-apple-darwin` を流します。Windows と同じく、TLS の依存（aws-lc-sys）は Linux の上では組めないので、TLS の feature を外した写しで流します。.app を作る・署名する・試すのは、CI の macOS で行います。
 
 ## 著作権とライセンスの表示
 

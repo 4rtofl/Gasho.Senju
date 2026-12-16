@@ -11,9 +11,13 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+gasho-senju-core = { path = "../core" }
+
+# PipeWire's library (libpipewire-0.3, with its headers to build: libpipewire-0.3-dev and clang) is the only C one:
+# the portals are D-Bus (zbus), the clipboard is Wayland's protocol (wayland-client, in Rust).
+[target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.14", default-features = false, features = ["tokio", "remote_desktop", "screencast"] }
 futures-util.workspace = true
-gasho-senju-core = { path = "../core" }
 # Its keysyms (X11's, which Wayland's keyboards use too).
 gasho-senju-x11 = { path = "../x11" }
 pipewire = "0.10"

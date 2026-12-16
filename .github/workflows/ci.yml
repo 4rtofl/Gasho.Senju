@@ -3,9 +3,10 @@
 # SPDX-License-Identifier: MPL-2.0
 
 # Checks every pull request and every push to main: the format and the license notices once, then the lints and the
-# tests on Linux, each a check of its own. The tests run gasho-senju on an X display of its own (Xvfb, from apt): a test
-# window is captured, clicked and typed into, with a fake Gasho server (senju/tests/x11.rs). Windows, macOS and Wayland
-# come with their parts (4rtofl/Gasho.Epic#782).
+# tests on Linux, on Windows and on macOS, each a check of its own. The tests run gasho-senju on a desktop with a test
+# window, which is captured, clicked and typed into, with a fake Gasho server: on an X display of its own (Xvfb, from
+# apt; senju/tests/x11.rs), on the desktop of the Windows runner (senju/tests/windows.rs), and on the screen of the
+# macOS runner, as Gasho Senju.app (senju/tests/macos.rs). Wayland comes with its part (4rtofl/Gasho.Epic#782).
 #
 # The jobs keep their target/ with Swatinem/rust-cache: only a run on main saves it, and a pull request reads main's.
 name: CI
@@ -67,3 +68,99 @@ jobs:
           Xvfb :99 -screen 0 1440x900x24 -nolisten tcp &
           for _ in $(seq 1 50); do [ -e /tmp/.X11-unix/X99 ] && break; sleep 0.1; done
           cargo test --locked
+
+  clippy-windows:
+    name: clippy (windows-x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: clippy
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy --all-targets --locked -- -D warnings
+
+  test-windows:
+    name: test (windows-x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build --all-targets --locked
+      # What the runner's desktop is like, for whoever reads a failure: its screens, and the integrity level and UAC
+      # gasho-senju runs with.
+      - name: the desktop
+        shell: pwsh
+        run: |
+          whoami /groups | Select-String "Mandatory Label"
+          Get-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System | Select-Object EnableLUA, ConsentPromptBehaviorAdmin, PromptOnSecureDesktop
+          Add-Type -AssemblyName System.Windows.Forms
+          [System.Windows.Forms.Screen]::AllScreens | Format-Table DeviceName, Primary, Bounds
+      # The Windows test sends input to the runner's desktop, and runs only with GASHO_SENJU_TEST_WINDOWS.
+      - name: cargo test (on the desktop)
+        env:
+          GASHO_SENJU_TEST_WINDOWS: "1"
+          GASHO_SENJU_SHOT_DIR: ${{ runner.temp }}/shots
+        run: cargo test --locked
+      # The test's screenshots, for the pull request (gh run download).
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-shots
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: ignore
+
+  clippy-macos:
+    name: clippy (darwin-arm64)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: clippy
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      # The scripts of the app (bundle, sign, notarize) and of the test's preparation.
+      - run: for f in macos/scripts/*.sh macos/ci/*.sh; do bash -n "$f"; done
+
+  test-macos:
+    name: test (darwin-arm64)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build --all-targets --locked
+      # Gasho Senju.app and the test's window as an app, signed: with Developer ID when the repository has its secret
+      # (APPLE_DEVELOPER_ID_P12), otherwise with a certificate made here. Not notarized: releases do that
+      # (4rtofl/Gasho.Senju#5).
+      - name: the apps
+        env:
+          APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+          APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: macos/ci/prepare-test.sh "$RUNNER_TEMP/apps" >> "$GITHUB_ENV"
+      # The test's preparation, in CI only: the apps may record the screen and send input, as the person would allow
+      # them in System Settings (gasho-senju itself never goes past macOS's questions).
+      - name: the permissions (CI only)
+        run: macos/ci/grant-tcc.sh "$GASHO_SENJU_MACOS_APP" "$GASHO_SENJU_MACOS_WINDOW"
+      - name: the screen
+        run: system_profiler SPDisplaysDataType | sed -n '/Displays:/,$p'
+      # The macOS test sends input to the runner's screen, and fails without the apps here (GASHO_SENJU_REQUIRE_MACOS).
+      - name: cargo test (on the screen)
+        env:
+          GASHO_SENJU_REQUIRE_MACOS: "1"
+          GASHO_SENJU_SHOT_DIR: ${{ runner.temp }}/shots
+        run: cargo test --locked
+      # The test's screenshots, for the pull request (gh run download), and what gasho-senju said.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-shots
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: ignore

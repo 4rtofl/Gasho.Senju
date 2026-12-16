@@ -1,0 +1,415 @@
+// SPDX-FileCopyrightText: 2026 4rtofl
+//
+// SPDX-License-Identifier: MPL-2.0
+
+//! gasho-senju as a Mac runs it (Gasho Senju.app, opened by LaunchServices), with a fake Gasho server: it registers,
+//! connects, and a test window (senju/tests/macos/TestWindow.swift, an app of its own) is captured, clicked and typed
+//! into (Japanese too); the person's touch and the stop key stop it, and its mark is in the menu bar.
+//!
+//! It sends input to the Mac's screen, so it runs only with the apps macos/ci/prepare-test.sh makes
+//! (GASHO_SENJU_MACOS_APP and GASHO_SENJU_MACOS_WINDOW), allowed to record the screen and send input (macos/ci/
+//! grant-tcc.sh in CI). Without them, it is skipped; with GASHO_SENJU_REQUIRE_MACOS=1 (CI), it fails instead.
+#![cfg(target_os = "macos")]
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use gasho_senju_core::image::Frame;
+use gasho_senju_testhub::{Answer, CODE, DEVICE_ID, TestHub};
+use serde_json::{Value, json};
+
+fn apps() -> Option<(PathBuf, PathBuf)> {
+    match (
+        std::env::var_os("GASHO_SENJU_MACOS_APP"),
+        std::env::var_os("GASHO_SENJU_MACOS_WINDOW"),
+    ) {
+        (Some(a), Some(w)) if !a.is_empty() && !w.is_empty() => Some((a.into(), w.into())),
+        _ => {
+            assert!(
+                std::env::var("GASHO_SENJU_REQUIRE_MACOS").as_deref() != Ok("1"),
+                "GASHO_SENJU_REQUIRE_MACOS is set, but GASHO_SENJU_MACOS_APP and GASHO_SENJU_MACOS_WINDOW name no apps"
+            );
+            eprintln!(
+                "skipped: GASHO_SENJU_MACOS_APP and GASHO_SENJU_MACOS_WINDOW name no apps (macos/ci/prepare-test.sh)"
+            );
+            None
+        }
+    }
+}
+
+/// Ends a program an `open` started, found by an argument only it has.
+struct Opened(String);
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        let _ = Command::new("pkill").args(["-f", "--", &self.0]).status();
+    }
+}
+
+/// The test window: what it writes, and where it is told what to do.
+struct TestWindow {
+    out: PathBuf,
+    commands: std::fs::File,
+    read: usize,
+    _opened: Opened,
+    /// The main screen, in points.
+    screen: (f64, f64),
+}
+
+impl TestWindow {
+    fn open(app: &Path, dir: &Path) -> TestWindow {
+        let out = dir.join("window.jsonl");
+        let fifo = dir.join("window-commands");
+        assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let status = Command::new("open")
+            .arg("-n")
+            .arg(app)
+            .arg("--args")
+            .arg("--out")
+            .arg(&out)
+            .arg("--commands")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "the test window opens");
+        let opened = Opened(out.display().to_string());
+        // Opening the FIFO waits for the window to open it too.
+        let (tx, rx) = mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(std::fs::OpenOptions::new().write(true).open(path));
+        });
+        let commands = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the test window reads its commands")
+            .unwrap();
+        let mut w = TestWindow {
+            out,
+            commands,
+            read: 0,
+            _opened: opened,
+            screen: (0.0, 0.0),
+        };
+        let ready = w.until("the test window", |l| l.get("ready").is_some());
+        w.screen = (
+            ready["screen"][0].as_f64().unwrap(),
+            ready["screen"][1].as_f64().unwrap(),
+        );
+        w
+    }
+
+    fn lines(&self) -> Vec<Value> {
+        std::fs::read_to_string(&self.out)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect()
+    }
+
+    /// The first line after those read that `f` takes.
+    fn until(&mut self, what: &str, f: impl Fn(&Value) -> bool) -> Value {
+        let end = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < end {
+            let lines = self.lines();
+            if let Some(i) = lines.iter().skip(self.read).position(&f) {
+                self.read += i + 1;
+                return lines[self.read - 1].clone();
+            }
+            sleep(Duration::from_millis(20));
+        }
+        panic!("timed out waiting for {what}: {:?}", self.lines());
+    }
+
+    fn text(&self) -> String {
+        self.lines()
+            .iter()
+            .rev()
+            .find_map(|l| l["text"].as_str().map(str::to_string))
+            .unwrap_or_default()
+    }
+
+    fn clicks(&self) -> Vec<Value> {
+        self.lines()
+            .into_iter()
+            .filter_map(|l| l.get("click").cloned())
+            .collect()
+    }
+
+    fn text_until(&self, want: &str) {
+        let end = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < end {
+            if self.text() == want {
+                return;
+            }
+            sleep(Duration::from_millis(20));
+        }
+        panic!("timed out waiting for the text {want:?}: {:?}", self.text());
+    }
+
+    /// Has the window do something as the person.
+    fn person(&mut self, command: &str) -> Value {
+        writeln!(self.commands, "{command}").unwrap();
+        self.commands.flush().unwrap();
+        let word = command.split(' ').next().unwrap().to_string();
+        self.until(command, |l| l["done"] == word.as_str() || l.get(&word).is_some())
+    }
+}
+
+fn picture(r: &Value) -> Frame {
+    let data = r["image"]["data"].as_str().expect("an image");
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data).unwrap();
+    Frame::from_png(&bytes).unwrap()
+}
+
+/// Colors as the screen shows them (sRGB, but for the display's own color): near enough.
+fn reddish(p: [u8; 3]) -> bool {
+    p[0] > 150 && p[1] < 90 && p[2] < 90
+}
+fn greenish(p: [u8; 3]) -> bool {
+    p[1] > 110 && p[0] < 90 && p[2] < 90
+}
+fn whitish(p: [u8; 3]) -> bool {
+    p.iter().all(|c| *c > 220)
+}
+
+/// Keeps a screenshot for whoever wants to look (GASHO_SENJU_SHOT_DIR).
+fn keep(name: &str, f: &Frame) {
+    if let Ok(dir) = std::env::var("GASHO_SENJU_SHOT_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(format!("{dir}/{name}.png"), f.png()).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn on_a_mac_it_captures_clicks_and_types_japanese_and_the_person_stops_it() {
+    let Some((app, window_app)) = apps() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("senju.json");
+    let log = dir.path().join("senju.jsonl");
+    let stderr = dir.path().join("senju.stderr");
+    let bin = app.join("Contents/MacOS/gasho-senju");
+    let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
+
+    // Registered with a code from the Gasho server, from a shell (it needs no permission).
+    let out = Command::new(&bin)
+        .args(["register", "--server", &hub.url, "--code", CODE, "--name", "mac"])
+        .env("GASHO_SENJU_CONFIG", &config)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        hub.pairs(),
+        vec![json!({ "code": CODE, "kind": "senju", "name": "mac" })]
+    );
+
+    // Run from a shell, it does not start: macOS would give its permissions to the shell.
+    let out = Command::new(&bin)
+        .arg("run")
+        .env("GASHO_SENJU_CONFIG", &config)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("open gasho-senju as an app"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut window = TestWindow::open(&window_app, dir.path());
+    let status = Command::new("open")
+        .arg("-n")
+        .arg("--env")
+        .arg(format!("GASHO_SENJU_CONFIG={}", config.display()))
+        .arg("--stderr")
+        .arg(&stderr)
+        .arg(&app)
+        .arg("--args")
+        .arg("run")
+        .arg("--log")
+        .arg(&log)
+        .status()
+        .unwrap();
+    assert!(status.success(), "Gasho Senju.app opens");
+    let _senju = Opened(format!("--log {}", log.display()));
+    let mut conn = tokio::time::timeout(Duration::from_secs(30), hub.next())
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "gasho-senju connects: {}",
+                std::fs::read_to_string(&stderr).unwrap_or_default()
+            )
+        });
+    assert_eq!(conn.hello["deviceId"], DEVICE_ID);
+    assert_eq!(conn.hello["platform"], "macos");
+    assert_eq!(conn.hello["senjuVersion"], gasho_senju_core::VERSION);
+    let status = conn.status().await;
+    assert_eq!(status["stopped"], false, "{status}");
+    let screen = status["screens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["primary"] == true)
+        .expect("a main screen")
+        .clone();
+    let (sw, sh) = (screen["width"].as_f64().unwrap(), screen["height"].as_f64().unwrap());
+    // A point of the window on the screenshot.
+    let points = window.screen;
+    let px = |x: f64, y: f64| ((x * sw / points.0) as i64, (y * sh / points.1) as i64);
+
+    // Captured as it is (the first command also tells whether macOS waits for the person).
+    let r = conn.request("shot", json!({ "type": "screenshot" })).await;
+    assert!(r.get("refused").is_none(), "{r}");
+    let f = picture(&r);
+    keep("1-screenshot", &f);
+    assert_eq!((f64::from(f.width), f64::from(f.height)), (sw, sh));
+    let (cx, cy) = px(250.0, 200.0);
+    assert!(
+        reddish(f.pixel(cx as u32, cy as u32)),
+        "{:?}",
+        f.pixel(cx as u32, cy as u32)
+    );
+    let (wx, wy) = px(100.0, 100.0);
+    assert!(
+        whitish(f.pixel(wx as u32, wy as u32)),
+        "{:?}",
+        f.pixel(wx as u32, wy as u32)
+    );
+
+    // Its mark is in the menu bar.
+    let marks = window.person("marks");
+    assert!(
+        marks["marks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o == "Gasho Senju" || o == "gasho-senju"),
+        "{marks}"
+    );
+
+    // Clicked where the screenshot says; the answer shows what the click did.
+    let r = conn
+        .request("click", json!({ "type": "click", "x": cx, "y": cy }))
+        .await;
+    assert!(r.get("refused").is_none(), "{r}");
+    window.until("the click", |l| l.get("click").is_some());
+    let clicks = window.clicks();
+    assert_eq!(clicks.len(), 1, "{clicks:?}");
+    let (x, y) = (clicks[0][0].as_f64().unwrap(), clicks[0][1].as_f64().unwrap());
+    assert!((x - 250.0).abs() <= 2.0 && (y - 200.0).abs() <= 2.0, "{clicks:?}");
+    assert_eq!((clicks[0][2].as_i64(), clicks[0][3].as_i64()), (Some(0), Some(1)));
+    let f = picture(&r);
+    keep("2-clicked", &f);
+    assert!(
+        greenish(f.pixel(cx as u32, cy as u32)),
+        "{:?}",
+        f.pixel(cx as u32, cy as u32)
+    );
+
+    // A double click is read as one.
+    // Below the text view, on the window itself.
+    let (tx, ty) = px(150.0, 600.0);
+    let r = conn
+        .request(
+            "double",
+            json!({ "type": "click", "x": tx, "y": ty, "count": 2, "screenshot": false }),
+        )
+        .await;
+    assert!(r.get("refused").is_none(), "{r}");
+    window.until("the double click", |l| l["click"][3] == 2);
+
+    // Typed: ASCII and Japanese, as Unicode (into the text view the click gave the focus to).
+    let text = "Hello, 1+1=2! こんにちは、世界。ｶﾀｶﾅ と 漢字";
+    let r = conn
+        .request(
+            "type",
+            json!({ "type": "type_text", "text": text, "screenshot": false }),
+        )
+        .await;
+    assert!(r.get("refused").is_none(), "{r}");
+    assert!(r.get("image").is_none());
+    window.text_until(text);
+    let r = conn
+        .request("key", json!({ "type": "key", "keys": "BackSpace", "count": 2 }))
+        .await;
+    assert!(r.get("refused").is_none(), "{r}");
+    window.text_until("Hello, 1+1=2! こんにちは、世界。ｶﾀｶﾅ と ");
+    keep("3-typed", &picture(&r));
+
+    // The mark, near: the right of the menu bar.
+    let bar = (sh * 0.04).ceil().max(24.0) as i64;
+    let r = conn
+        .request(
+            "bar",
+            json!({ "type": "zoom", "x": (sw as i64) * 2 / 3, "y": 0, "width": (sw as i64) / 3, "height": bar }),
+        )
+        .await;
+    assert!(r.get("refused").is_none(), "{r}");
+    keep("4-menu-bar", &picture(&r));
+
+    // A command may not press the stop key; one it cannot read is answered by its requestId.
+    let r = conn
+        .request("stopkey", json!({ "type": "key", "keys": "ctrl+alt+shift+s" }))
+        .await;
+    assert_eq!(r["refused"]["kind"], "failed", "{r}");
+    conn.send(json!({
+        "type": "screen.request",
+        "requestId": "unknown-field",
+        "session": { "machine": "m1", "sessionId": "s1" },
+        "command": { "type": "click", "x": cx, "y": cy, "force": 3 },
+    }))
+    .await;
+    assert_eq!(conn.result("unknown-field").await["refused"]["kind"], "unsupported");
+    let clicks_before = window.clicks().len();
+
+    // The person moves the mouse: gasho-senju stops, tells the Gasho server, and refuses everything.
+    sleep(Duration::from_millis(800));
+    window.person("move 700 500");
+    conn.status_until(|s| s["stopped"] == true).await;
+    let r = conn.request("stopped", json!({ "type": "screenshot" })).await;
+    assert_eq!(r["refused"]["kind"], "stopped", "{r}");
+    let r = conn
+        .request("stopped2", json!({ "type": "click", "x": cx, "y": cy }))
+        .await;
+    assert_eq!(r["refused"]["kind"], "stopped", "{r}");
+    assert_eq!(window.clicks().len(), clicks_before);
+
+    // The person presses the stop key: gasho-senju starts again, and the key does not reach the window.
+    sleep(Duration::from_millis(1200));
+    window.person("stopkey");
+    conn.status_until(|s| s["stopped"] == false).await;
+    let r = conn.request("again", json!({ "type": "screenshot" })).await;
+    assert!(r.get("refused").is_none(), "{r}");
+    keep("5-started-again", &picture(&r));
+    assert!(
+        !window.text().ends_with('s') && !window.text().ends_with('S'),
+        "{:?}",
+        window.text()
+    );
+
+    // And presses it again: it stops.
+    window.person("stopkey");
+    conn.status_until(|s| s["stopped"] == true).await;
+    let r = conn
+        .request("typed-stopped", json!({ "type": "type_text", "text": "x" }))
+        .await;
+    assert_eq!(r["refused"]["kind"], "stopped", "{r}");
+
+    // The record has the commands and their answers, not the images.
+    let text = std::fs::read_to_string(&log).unwrap();
+    let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let ids: Vec<_> = lines
+        .iter()
+        .filter(|l| l["kind"] == "command")
+        .map(|l| l["requestId"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        ids.contains(&"shot".to_string()) && ids.contains(&"stopped".to_string()),
+        "{ids:?}"
+    );
+    assert!(lines.iter().all(|l| l["result"]["image"].get("data").is_none()));
+}

@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: 2026 4rtofl
+#
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "gasho-senju-macos"
+description = "gasho-senju's part for macOS: captures with ScreenCaptureKit, sends input with CGEventPost, a mark in the menu bar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gasho-senju-core = { path = "../core" }
+
+# The bindings of Apple's frameworks, in Rust (objc2: no C or Objective-C to build).
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSControl", "NSView", "NSMenu", "NSMenuItem", "NSRunningApplication", "NSAlert", "NSWindow", "NSGraphics", "objc2-core-foundation"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFRunLoop", "CFMachPort", "CFDictionary", "CFString", "CFNumber", "CFArray", "CFData"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGDirectDisplay", "CGDisplayConfiguration", "CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation", "CGImage", "CGContext", "CGBitmapContext", "CGColorSpace", "CGGeometry", "CGWindow", "CGError", "CGSession", "CGDataProvider", "objc2"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSArray", "NSError", "NSThread", "NSObject", "NSValue", "NSDictionary", "NSEnumerator"] }
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = ["std", "block2", "SCShareableContent", "SCScreenshotManager", "SCStream", "SCError", "objc2-core-graphics", "objc2-core-foundation"] }

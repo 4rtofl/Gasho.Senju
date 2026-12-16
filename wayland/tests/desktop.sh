@@ -9,17 +9,16 @@
 #
 #   wayland/tests/desktop.sh kde|gnome <command>...
 #
-# The first consent (the RemoteDesktop portal's question) is a person's on a real machine. Here, for the test only, it
-# is given beforehand: KDE reads it from the permission store (kde-authorized / remote-desktop, Plasma 6.1 and later).
+# The first consent (the RemoteDesktop portal's question) is a person's on a real machine. The test gives it itself,
+# in this desktop only (senju/tests/wayland.rs).
 set -eu
 desktop=$1
 shift
-here=$(cd "$(dirname "$0")" && pwd)
 
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$(mktemp -d /tmp/gasho-senju-wayland.XXXXXX)}"
 chmod 0700 "$XDG_RUNTIME_DIR"
 export HOME="${GASHO_SENJU_TEST_HOME:-$XDG_RUNTIME_DIR/home}"
-mkdir -p "$HOME/.local/share/applications"
+mkdir -p "$HOME"
 export XDG_DATA_HOME="$HOME/.local/share" XDG_CONFIG_HOME="$HOME/.config" XDG_STATE_HOME="$HOME/.local/state"
 export WAYLAND_DISPLAY=gasho-senju-test
 export LIBGL_ALWAYS_SOFTWARE=1 LANG=C.UTF-8 XDG_SESSION_TYPE=wayland
@@ -35,9 +34,6 @@ esac
 unset DISPLAY
 log="$XDG_RUNTIME_DIR/desktop.log"
 : >"$log"
-
-# The app ID the portals know gasho-senju by.
-cp "$here/../local.gasho.senju.desktop" "$XDG_DATA_HOME/applications/"
 
 wait_for() {
     i=0
@@ -69,11 +65,6 @@ kde)
     env -u WAYLAND_DISPLAY "$XDG_RUNTIME_DIR/kwin_wayland" --virtual --width 1440 --height 900 --no-lockscreen --socket "$WAYLAND_DISPLAY" >>"$log" 2>&1 &
     started $!
     wait_for "$WAYLAND_DISPLAY"
-    # The consent, given beforehand (for the test only).
-    gdbus call --session --dest org.freedesktop.impl.portal.PermissionStore \
-        --object-path /org/freedesktop/impl/portal/PermissionStore \
-        --method org.freedesktop.impl.portal.PermissionStore.SetPermission \
-        kde-authorized true remote-desktop local.gasho.senju "['yes']" >>"$log" 2>&1
     /usr/lib/x86_64-linux-gnu/libexec/xdg-desktop-portal-kde >>"$log" 2>&1 & started $!
     ;;
 gnome)

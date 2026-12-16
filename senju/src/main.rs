@@ -6,7 +6,7 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use gasho_senju_core::credentials::{credentials_path, load_credentials, register, save_credentials};
+use gasho_senju_core::credentials::{Credentials, credentials_path, load_credentials, register, save_credentials};
 use gasho_senju_core::hub::{self, Backoff, Connect, End};
 use gasho_senju_core::record::{self, Record};
 use gasho_senju_core::senju::{Options, Senju};
@@ -17,27 +17,53 @@ usage:
       Registers this desktop with the Gasho server (a code from Gasho's settings).
   gasho-senju [run] [--desktop x11|wayland] [--display <:0>] [--stop-key <keys>] [--max-image <px>] [--no-mark]
                     [--no-guard] [--log <file> | --no-log]
-      Runs, connected to the Gasho server, until stopped (Ctrl+C).
+      Runs, connected to the Gasho server, until stopped (Ctrl+C, or from its mark in the menu bar on macOS).
+      --desktop and --display are Linux's only. On macOS, it is opened as an app (open -a \"Gasho Senju\" --args run
+      ...), not started from a shell or another program: macOS gives its permissions to the program that starts it.
   gasho-senju version
 
-The desktop: Wayland in a Wayland session (XDG_SESSION_TYPE, else WAYLAND_DISPLAY), else X11 (DISPLAY); --desktop
-or --display says otherwise.
+On Linux, the desktop is Wayland in a Wayland session (XDG_SESSION_TYPE, else WAYLAND_DISPLAY), else X11 (DISPLAY);
+--desktop or --display says otherwise.
 
-On X11, the stop key (ctrl+alt+shift+s unless --stop-key says otherwise) stops gasho-senju: every command is refused
-until the person presses it again. Touching the mouse or the keyboard stops it too. On Wayland, the desktop asks the
-person the first time whether gasho-senju may see and use the screen; ending the sharing where the desktop shows it
-stops gasho-senju.
+The stop key (ctrl+alt+shift+s unless --stop-key says otherwise; Control+Option+Shift+S on a Mac) stops gasho-senju:
+every command is refused until the person presses it again. Touching the mouse or the keyboard stops it too.
+--no-mark shows no mark of its state (a square in a corner on X11, an icon in the notification area on Windows, in the
+menu bar on macOS). Wayland has neither: the desktop asks the person the first time whether gasho-senju may see and
+use the screen, shows that it is shared, and ending the sharing there stops gasho-senju.
 
-Files: GASHO_SENJU_CONFIG (~/.config/gasho/senju.json) keeps the registration, GASHO_SENJU_LOG
-($XDG_STATE_HOME/gasho/senju.jsonl) the record of commands and answers (without images), and on Wayland
-$XDG_STATE_HOME/gasho/senju-wayland.token the desktop's restore token (its consent, kept).";
+Files: GASHO_SENJU_CONFIG (~/.config/gasho/senju.json; %APPDATA%\\gasho\\senju.json on Windows) keeps the
+registration, GASHO_SENJU_LOG ($XDG_STATE_HOME/gasho/senju.jsonl; %LOCALAPPDATA%\\gasho\\senju.jsonl on Windows) the
+record of commands and answers (without images), and on Wayland $XDG_STATE_HOME/gasho/senju-wayland.token the
+desktop's restore token (its consent, kept).";
 
 fn hostname() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/hostname")
+    // The name the person gave the Mac (System Settings > General > About), rather than its host name.
+    #[cfg(target_os = "macos")]
+    let name = std::process::Command::new("scutil")
+        .args(["--get", "ComputerName"])
+        .output()
         .ok()
-        .map(|h| h.trim().to_string())
+        .and_then(|o| String::from_utf8(o.stdout).ok());
+    #[cfg(windows)]
+    let name = std::env::var("COMPUTERNAME").ok();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname").ok();
+    name.map(|h| h.trim().to_string())
         .filter(|h| !h.is_empty())
         .unwrap_or_else(|| "senju".into())
+}
+
+/// `--stop-key`: keys that name a key besides the modifiers.
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+fn stop_key(keys: &str) -> Result<gasho_senju_core::keys::Combo, String> {
+    let combo = gasho_senju_core::keys::parse_combo(keys).map_err(|e| format!("--stop-key: {e}"))?;
+    if !combo
+        .iter()
+        .any(|k| !matches!(k, gasho_senju_core::keys::Key::Modifier(_)))
+    {
+        return Err("--stop-key: name a key besides the modifiers (ctrl+alt+shift+s)".into());
+    }
+    Ok(combo)
 }
 
 /// The value after `--flag`.
@@ -115,6 +141,7 @@ fn run_args(args: &[String]) -> Result<RunArgs, String> {
 }
 
 /// The desktops of Linux gasho-senju has a part for.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Desktop {
     X11,
@@ -123,6 +150,7 @@ enum Desktop {
 
 /// Which desktop to run on: as --desktop says, X11 with --display, else the session's (XDG_SESSION_TYPE, then
 /// WAYLAND_DISPLAY and DISPLAY). A Wayland session has DISPLAY too (Xwayland), which shows its X11 windows only.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn desktop(flag: Option<&str>, display: bool, env: impl Fn(&str) -> Option<String>) -> Result<Desktop, String> {
     let set = |k: &str| env(k).is_some_and(|v| !v.is_empty());
     match flag {
@@ -181,22 +209,56 @@ fn start_x11(a: &RunArgs, record: Record) -> Result<Arc<Senju>, String> {
         ..X11Options::default()
     };
     if let Some(k) = &a.stop_key {
-        o.stop_key = gasho_senju_core::keys::parse_combo(k).map_err(|e| format!("--stop-key: {e}"))?;
-        if !o
-            .stop_key
-            .iter()
-            .any(|k| !matches!(k, gasho_senju_core::keys::Key::Modifier(_)))
-        {
-            return Err("--stop-key: name a key besides the modifiers (ctrl+alt+shift+s)".into());
-        }
+        o.stop_key = stop_key(k)?;
     }
     Senju::start(|events| X11::open(o, events), a.options.clone(), record)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn start(a: &RunArgs, record: Record) -> Result<Arc<Senju>, String> {
+    use gasho_senju_windows::{Options as WindowsOptions, Windows};
+    if a.display.is_some() {
+        return Err("--display is for X11: on Windows, gasho-senju shows every screen of the desktop".into());
+    }
+    let mut o = WindowsOptions {
+        mark: a.mark,
+        ..WindowsOptions::default()
+    };
+    if let Some(k) = &a.stop_key {
+        o.stop_key = stop_key(k)?;
+    }
+    Senju::start(|events| Windows::open(o, events), a.options.clone(), record)
+}
+
+#[cfg(target_os = "macos")]
+fn start(a: &RunArgs, record: Record) -> Result<Arc<Senju>, String> {
+    use gasho_senju_macos::{Macos, Options as MacOptions};
+    if a.display.is_some() {
+        return Err("--display is X11's: macOS has no X display".into());
+    }
+    // Opened by LaunchServices, gasho-senju is its own responsible process: macOS asks for it and keeps what the
+    // person allows it. Started from a shell or another program (gasho-daemon), macOS would ask for that program,
+    // and give the permissions to it and to everything it starts (the agents).
+    if std::os::unix::process::parent_id() != 1 {
+        return Err(
+            "open gasho-senju as an app (open -a \"Gasho Senju\" --args run), not from a shell or another program: \
+             macOS gives the screen recording's and the accessibility's permissions to the program that starts it"
+                .into(),
+        );
+    }
+    let mut o = MacOptions {
+        mark: a.mark,
+        ..MacOptions::default()
+    };
+    if let Some(k) = &a.stop_key {
+        o.stop_key = stop_key(k)?;
+    }
+    Senju::start(|events| Macos::open(o, events), a.options.clone(), record)
+}
+
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 fn start(_: &RunArgs, _: Record) -> Result<Arc<Senju>, String> {
-    let _ = (desktop, Desktop::X11, Desktop::Wayland);
-    Err("gasho-senju runs on Linux (X11 and Wayland) only, for now".into())
+    Err("gasho-senju runs on Linux (X11 and Wayland), Windows and macOS only, for now".into())
 }
 
 fn run(args: &[String]) -> Result<ExitCode, String> {
@@ -215,6 +277,14 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         credentials.device_id,
         credentials.server
     );
+    #[cfg(target_os = "macos")]
+    gasho_senju_macos::app::run(move || serve(senju, credentials, file));
+    #[cfg(not(target_os = "macos"))]
+    serve(senju, credentials, file).map(|_| ExitCode::SUCCESS)
+}
+
+/// Stays connected to the Gasho server until stopped (Ctrl+C).
+fn serve(senju: Arc<Senju>, credentials: Credentials, file: std::path::PathBuf) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -235,9 +305,19 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                     "another gasho-senju with this registration connected ({why}): run only one of them"
                 )),
             },
-            _ = tokio::signal::ctrl_c() => Ok(ExitCode::SUCCESS),
+            _ = tokio::signal::ctrl_c() => Ok(()),
         }
     })
+}
+
+/// Whether the standard error goes nowhere (/dev/null): the app was opened from the Finder or at login.
+#[cfg(target_os = "macos")]
+fn stderr_is_nowhere() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata("/dev/fd/2"), std::fs::metadata("/dev/null")) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
 }
 
 fn main() -> ExitCode {
@@ -260,6 +340,11 @@ fn main() -> ExitCode {
     };
     result.unwrap_or_else(|e| {
         eprintln!("gasho-senju: {e}");
+        // Opened from the Finder, nothing shows the standard error.
+        #[cfg(target_os = "macos")]
+        if command == "run" && stderr_is_nowhere() {
+            gasho_senju_macos::app::alert(&e);
+        }
         ExitCode::FAILURE
     })
 }

@@ -17,7 +17,10 @@ func argument(_ name: String) -> String? {
   guard let i = arguments.firstIndex(of: name), i + 1 < arguments.count else { return nil }
   return arguments[i + 1]
 }
-guard let outPath = argument("--out"), let commandsPath = argument("--commands") else {
+// Globals (not bound by a guard), which the classes below may use.
+let outPath = argument("--out") ?? ""
+let commandsPath = argument("--commands") ?? ""
+if outPath.isEmpty || commandsPath.isEmpty {
   FileHandle.standardError.write("usage: testwindow --out <file> --commands <fifo>\n".data(using: .utf8)!)
   exit(2)
 }

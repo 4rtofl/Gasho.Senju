@@ -2,10 +2,10 @@
 #
 # SPDX-License-Identifier: MPL-2.0
 
-# gasho-senju: the common core (core/), the parts of each desktop (x11/; Windows, macOS and Wayland come later), the
+# gasho-senju: the common core (core/), the parts of each desktop (x11/, macos/; Windows and Wayland come later), the
 # program (senju/), and a fake Gasho server for the tests (testhub/).
 [workspace]
-members = ["core", "senju", "testhub", "x11"]
+members = ["core", "macos", "senju", "testhub", "x11"]
 resolver = "3"
 
 [workspace.package]

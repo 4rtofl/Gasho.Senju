@@ -18,15 +18,18 @@ usage:
   gasho-senju [run] [--display <:0>] [--stop-key <keys>] [--max-image <px>] [--no-mark] [--no-guard]
                     [--log <file> | --no-log]
       Runs, connected to the Gasho server, until stopped (Ctrl+C, or from its mark in the menu bar on macOS).
-      On macOS, it is opened as an app (open -a \"Gasho Senju\" --args run ...), not started from a shell or another
-      program: macOS gives its permissions to the program that starts it. --display is X11's only.
+      --display is X11's only. On macOS, it is opened as an app (open -a \"Gasho Senju\" --args run ...), not
+      started from a shell or another program: macOS gives its permissions to the program that starts it.
   gasho-senju version
 
 The stop key (ctrl+alt+shift+s unless --stop-key says otherwise; Control+Option+Shift+S on a Mac) stops gasho-senju:
 every command is refused until the person presses it again. Touching the mouse or the keyboard stops it too.
+--no-mark shows no mark of its state (a square in a corner on X11, an icon in the notification area on Windows, in the
+menu bar on macOS).
 
-Files: GASHO_SENJU_CONFIG (~/.config/gasho/senju.json) keeps the registration, GASHO_SENJU_LOG
-($XDG_STATE_HOME/gasho/senju.jsonl) the record of commands and answers (without images).";
+Files: GASHO_SENJU_CONFIG (~/.config/gasho/senju.json; %APPDATA%\\gasho\\senju.json on Windows) keeps the
+registration, GASHO_SENJU_LOG ($XDG_STATE_HOME/gasho/senju.jsonl; %LOCALAPPDATA%\\gasho\\senju.jsonl on Windows) the
+record of commands and answers (without images).";
 
 fn hostname() -> String {
     // The name the person gave the Mac (System Settings > General > About), rather than its host name.
@@ -36,11 +39,26 @@ fn hostname() -> String {
         .output()
         .ok()
         .and_then(|o| String::from_utf8(o.stdout).ok());
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    let name = std::env::var("COMPUTERNAME").ok();
+    #[cfg(not(any(windows, target_os = "macos")))]
     let name = std::fs::read_to_string("/proc/sys/kernel/hostname").ok();
     name.map(|h| h.trim().to_string())
         .filter(|h| !h.is_empty())
         .unwrap_or_else(|| "senju".into())
+}
+
+/// `--stop-key`: keys that name a key besides the modifiers.
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+fn stop_key(keys: &str) -> Result<gasho_senju_core::keys::Combo, String> {
+    let combo = gasho_senju_core::keys::parse_combo(keys).map_err(|e| format!("--stop-key: {e}"))?;
+    if !combo
+        .iter()
+        .any(|k| !matches!(k, gasho_senju_core::keys::Key::Modifier(_)))
+    {
+        return Err("--stop-key: name a key besides the modifiers (ctrl+alt+shift+s)".into());
+    }
+    Ok(combo)
 }
 
 /// The value after `--flag`.
@@ -114,18 +132,6 @@ fn run_args(args: &[String]) -> Result<RunArgs, String> {
     Ok(a)
 }
 
-/// The stop key `--stop-key` names, which has a key besides the modifiers.
-fn stop_key(text: &str) -> Result<gasho_senju_core::keys::Combo, String> {
-    let combo = gasho_senju_core::keys::parse_combo(text).map_err(|e| format!("--stop-key: {e}"))?;
-    if !combo
-        .iter()
-        .any(|k| !matches!(k, gasho_senju_core::keys::Key::Modifier(_)))
-    {
-        return Err("--stop-key: name a key besides the modifiers (ctrl+alt+shift+s)".into());
-    }
-    Ok(combo)
-}
-
 #[cfg(target_os = "linux")]
 fn start(a: &RunArgs, record: Record) -> Result<Arc<Senju>, String> {
     use gasho_senju_x11::{Options as X11Options, X11};
@@ -145,6 +151,22 @@ fn start(a: &RunArgs, record: Record) -> Result<Arc<Senju>, String> {
         o.stop_key = stop_key(k)?;
     }
     Senju::start(|events| X11::open(o, events), a.options.clone(), record)
+}
+
+#[cfg(windows)]
+fn start(a: &RunArgs, record: Record) -> Result<Arc<Senju>, String> {
+    use gasho_senju_windows::{Options as WindowsOptions, Windows};
+    if a.display.is_some() {
+        return Err("--display is for X11: on Windows, gasho-senju shows every screen of the desktop".into());
+    }
+    let mut o = WindowsOptions {
+        mark: a.mark,
+        ..WindowsOptions::default()
+    };
+    if let Some(k) = &a.stop_key {
+        o.stop_key = stop_key(k)?;
+    }
+    Senju::start(|events| Windows::open(o, events), a.options.clone(), record)
 }
 
 #[cfg(target_os = "macos")]
@@ -173,9 +195,9 @@ fn start(a: &RunArgs, record: Record) -> Result<Arc<Senju>, String> {
     Senju::start(|events| Macos::open(o, events), a.options.clone(), record)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 fn start(_: &RunArgs, _: Record) -> Result<Arc<Senju>, String> {
-    Err("gasho-senju runs on Linux (X11) and macOS only, for now".into())
+    Err("gasho-senju runs on Linux (X11), Windows and macOS only, for now".into())
 }
 
 fn run(args: &[String]) -> Result<ExitCode, String> {

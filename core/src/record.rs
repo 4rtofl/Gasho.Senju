@@ -6,6 +6,7 @@
 //! stop switch, the person). One JSON object a line. Images are not kept: an answer's image is recorded by its size.
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -22,10 +23,15 @@ pub struct Record {
     file: Mutex<Option<File>>,
 }
 
-/// Where the record is kept: GASHO_SENJU_LOG, else $XDG_STATE_HOME/gasho/senju.jsonl (~/.local/state).
+/// Where the record is kept: GASHO_SENJU_LOG, else $XDG_STATE_HOME/gasho/senju.jsonl (~/.local/state), and
+/// %LOCALAPPDATA%\gasho\senju.jsonl on Windows.
 pub fn default_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("GASHO_SENJU_LOG") {
         return Some(PathBuf::from(p));
+    }
+    if cfg!(windows) {
+        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+        return Some(local.join("gasho").join("senju.jsonl"));
     }
     let state = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
@@ -43,9 +49,17 @@ fn now_ms() -> u64 {
 
 fn open(path: &Path) -> std::io::Result<File> {
     if let Some(dir) = path.parent() {
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        let mut d = fs::DirBuilder::new();
+        d.recursive(true);
+        #[cfg(unix)]
+        d.mode(0o700);
+        d.create(dir)?;
     }
-    OpenOptions::new().create(true).append(true).mode(0o600).open(path)
+    let mut o = OpenOptions::new();
+    o.create(true).append(true);
+    #[cfg(unix)]
+    o.mode(0o600);
+    o.open(path)
 }
 
 /// `result` as recorded: its image by its size, not its data.
@@ -177,7 +191,10 @@ mod tests {
         assert!(lines[0]["result"]["image"].get("data").is_none());
         assert!(!text.contains("AAAA"));
         assert_eq!(lines[1]["event"], "stopped");
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
     }
 }

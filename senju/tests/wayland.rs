@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use gasho_senju_core::image::Frame;
-use gasho_senju_testhub::{Answer, CODE, DEVICE_ID, TestHub};
+use gasho_senju_testhub::{Answer, CODE, DEVICE_ID, Senju, TestHub};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde_json::{Value, json};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
@@ -588,6 +588,28 @@ fn picture(r: &Value) -> Frame {
     Frame::from_png(&bytes).unwrap()
 }
 
+/// The session is up: the screens are there, and no one is waited for.
+fn ready(s: &Value) -> bool {
+    s.get("needsHuman").is_none() && !s["screens"].as_array().unwrap().is_empty()
+}
+
+/// The status `f` holds of, within 30 s; else the test fails with the last status (gasho-senju sends one as its
+/// state changes, and may wait for the person for ever).
+async fn status_within(conn: &mut Senju, what: &str, f: impl Fn(&Value) -> bool) -> Value {
+    let mut last = Value::Null;
+    let found = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let s = conn.status().await;
+            if f(&s) {
+                return s;
+            }
+            last = s;
+        }
+    })
+    .await;
+    found.unwrap_or_else(|_| panic!("timed out waiting for {what}; the last status: {last}"))
+}
+
 /// Keeps a screenshot for whoever wants to look (GASHO_SENJU_SHOT_DIR).
 fn keep(name: &str, f: &Frame) {
     if let Ok(dir) = std::env::var("GASHO_SENJU_SHOT_DIR") {
@@ -702,7 +724,7 @@ async fn on_a_wayland_desktop_it_waits_for_the_consent_captures_clicks_and_paste
         let _senju = senju(bin, &display, &config, &log, &state);
         let mut conn = hub.next().await;
         assert_eq!(conn.hello["platform"], "wayland");
-        let status = conn.status_until(|s| s.get("needsHuman").is_some()).await;
+        let status = status_within(&mut conn, "the question", |s| s.get("needsHuman").is_some()).await;
         assert!(
             status["needsHuman"].as_str().unwrap().contains("問いに答えて"),
             "{status}"
@@ -719,9 +741,7 @@ async fn on_a_wayland_desktop_it_waits_for_the_consent_captures_clicks_and_paste
     let senju_ = senju(bin, &display, &config, &log, &state);
     let mut conn = hub.next().await;
     assert_eq!(conn.hello["deviceId"], DEVICE_ID);
-    let status = conn
-        .status_until(|s| s.get("needsHuman").is_none() && !s["screens"].as_array().unwrap().is_empty())
-        .await;
+    let status = status_within(&mut conn, "the session", ready).await;
     let size = window.seen.lock().unwrap().size.unwrap();
     let screen = &status["screens"][0];
     assert_eq!(screen["primary"], true);
@@ -822,8 +842,7 @@ async fn on_a_wayland_desktop_it_waits_for_the_consent_captures_clicks_and_paste
     sleep(Duration::from_secs(1));
     let _senju = senju(bin, &display, &config, &log, &state);
     let mut conn = hub.next().await;
-    conn.status_until(|s| s.get("needsHuman").is_none() && !s["screens"].as_array().unwrap().is_empty())
-        .await;
+    status_within(&mut conn, "the restored session", ready).await;
     let r = conn.request("restored", json!({ "type": "screenshot" })).await;
     assert!(r.get("refused").is_none(), "{r}");
     assert_eq!(picture(&r).pixel(210, 160), GREEN);

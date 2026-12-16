@@ -23,6 +23,8 @@ struct Raw {
     stride: usize,
     format: VideoFormat,
     data: Vec<u8>,
+    /// When it came.
+    came: Instant,
 }
 
 #[derive(Default)]
@@ -150,11 +152,21 @@ impl Capture {
 
     /// The last frame of `node`, waiting up to `wait` for the first one.
     pub fn frame(&self, node: u32, wait: Duration) -> Result<Frame, String> {
+        self.frame_after(node, None, wait)
+    }
+
+    /// The last frame of `node`, waiting up to `wait` for one. With `after`, a frame that came before it is taken
+    /// only once `wait` has gone: the stream sends a frame when the screen changes, and one that shows what an input
+    /// did may come a while after it (later with a desktop that renders in software).
+    pub fn frame_after(&self, node: u32, after: Option<Instant>, wait: Duration) -> Result<Frame, String> {
         let (lock, cv) = &*self.frames;
         let end = Instant::now() + wait;
         let mut f = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(raw) = f.raw.get(&node) {
+            let over = Instant::now() >= end;
+            if let Some(raw) = f.raw.get(&node)
+                && (over || after.is_none_or(|a| raw.came > a))
+            {
                 return raw.rgb();
             }
             if let Some(why) = f.failed.get(&node) {
@@ -251,6 +263,7 @@ fn run(
                     stride,
                     format: info.format(),
                     data: bytes[offset..end].to_vec(),
+                    came: Instant::now(),
                 };
                 let (lock, cv) = &*to;
                 let mut f = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -294,6 +307,7 @@ mod tests {
                 1, 2, 3, 0, 4, 5, 6, 0, 9, 9, 9, 9, //
                 7, 8, 9, 0, 10, 11, 12, 0,
             ],
+            came: Instant::now(),
         };
         let f = bgrx.rgb().unwrap();
         assert_eq!(f.pixel(0, 0), [3, 2, 1]);
@@ -304,6 +318,7 @@ mod tests {
             stride: 4,
             format: VideoFormat::xRGB,
             data: vec![0, 10, 20, 30],
+            came: Instant::now(),
         };
         assert_eq!(xrgb.rgb().unwrap().pixel(0, 0), [10, 20, 30]);
         let short = Raw {
@@ -312,6 +327,7 @@ mod tests {
             stride: 16,
             format: VideoFormat::RGBA,
             data: vec![0; 20],
+            came: Instant::now(),
         };
         assert!(short.rgb().is_err());
     }

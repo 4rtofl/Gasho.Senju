@@ -83,11 +83,17 @@ jobs:
         include:
           - desktop: gnome
             runner: ubuntu-latest
+          # KDE's on ubuntu-22.04: kwin's screencast renders with OpenGL on a DRM device, vgem's here, and from Linux
+          # 6.15 (ubuntu-24.04's and later runners) vgem is on the faux bus, which Debian trixie's libdrm and kwin 6.3
+          # do not find. When ubuntu-22.04's runners go, this job checks only what needs no screencast (the consent
+          # waited for, needsHuman), and KDE's screencast and input are checked on a machine with a DRM device
+          # (CONTRIBUTING.md): a required check on a runner that is gone would stop every pull request.
           - desktop: kde
             runner: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-      # kwin's screencast renders with OpenGL on a DRM device: vgem's, a virtual one (Mesa renders in software).
+      # kwin's screencast renders with OpenGL on a DRM device: vgem's, a virtual one (Mesa renders in software). It is
+      # in linux-modules-extra on ubuntu-22.04's runners.
       - name: a DRM device (KDE)
         if: matrix.desktop == 'kde'
         run: |

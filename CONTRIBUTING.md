@@ -76,6 +76,8 @@ docker run --rm --init --device /dev/dri -v "$PWD:/work" -w /work -e GASHO_SENJU
   gasho-senju-wayland-test wayland/tests/desktop.sh kde cargo test --locked -p gasho-senju --test wayland
 ```
 
+CI の `test (linux-wayland-kde)` は、`ubuntu-22.04` のランナーで流します。kwin の画面の配信は OpenGL で描くので DRM の装置が要り、CI では vgem（仮の装置）を使います。ところが Linux 6.15 から、vgem は faux のバスに載り、Debian trixie の libdrm と kwin 6.3 はそれを見つけません。`ubuntu-24.04` 以降のランナーのカーネルは、それより新しい版です。`ubuntu-22.04` のランナーが無くなったら、この job は、画面の配信の要らない所（同意を待つ・`needsHuman`）だけを確かめる形に移し、KDE で撮る・押す・貼るのは、DRM の装置のある機械のコンテナーで確かめます。必須のチェックのまま、ランナーが無くなると、すべての PR が止まるからです。
+
 `GASHO_SENJU_SHOT_DIR` にフォルダーを渡すと、試験で撮った画面を PNG で残します。CI では、artifact `wayland-gnome-shots`・`wayland-kde-shots` に置きます。試験が落ちると、`desktop.sh` が画面の記録（コンポジターとポータルの出力）の末尾を出します。
 
 ### Windows の試験

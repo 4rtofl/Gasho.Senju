@@ -23,7 +23,7 @@ pub mod portal;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ashpd::desktop::remote_desktop::Axis;
 use futures_util::StreamExt;
@@ -82,6 +82,8 @@ const ASKING: &str = "デスクトップが、gasho-senju に画面を見せて�
 const DENIED: &str = "デスクトップの問いで、gasho-senju に画面を見せて操作させることが許されませんでした。許すときは、人が gasho-senju を起動し直して、問いに答えてください。";
 const ENDED: &str =
     "人がデスクトップで画面の共有を止めました。また使わせるときは、人が gasho-senju を起動し直してください。";
+/// How long the first screenshot after an input waits for a frame newer than it.
+const FRESH_FRAME: Duration = Duration::from_millis(500);
 const LOCKED: &str = "画面がロックされています。人が画面のロックを解いてください。";
 
 struct Inner {
@@ -98,6 +100,8 @@ struct Inner {
     options: Options,
     /// KDE's portal takes a wheel's turn as a distance, not as notches.
     kde: bool,
+    /// The last input not yet seen in a screenshot: the next screenshot waits a while for a frame newer than it.
+    input_at: Mutex<Option<Instant>>,
 }
 
 /// The Wayland part.
@@ -226,6 +230,7 @@ impl Wayland {
             events,
             options,
             kde,
+            input_at: Mutex::new(None),
         });
         let me = s.clone();
         s.rt.spawn(async move { me.start().await });
@@ -359,6 +364,7 @@ impl Inner {
 
     fn input(&self, f: impl AsyncFnOnce(&Live) -> ashpd::Result<()>) -> Result<()> {
         let live = self.live()?;
+        *self.input_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         self.rt
             .block_on(f(live))
             .map_err(|e| Failure::Failed(format!("the RemoteDesktop portal: {e}")))
@@ -437,12 +443,16 @@ impl Platform for Wayland {
             .find(|(d, _)| d.id == display.id)
             .map(|(_, n)| *n)
             .ok_or_else(|| Failure::Failed(format!("画面 {} はもうありません。", display.id)))?;
-        self.s
-            .capture
-            .get()
-            .ok_or_else(|| Failure::NeedsHuman(ASKING.into()))?
-            .frame(node, Duration::from_secs(2))
-            .map_err(Failure::Failed)
+        let capture = self.s.capture.get().ok_or_else(|| Failure::NeedsHuman(ASKING.into()))?;
+        // After an input, the first screenshot waits a while for a frame that may show it; the next ones take the
+        // last frame (when the input changed nothing, no frame comes).
+        let after = self.s.input_at.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let wait = if after.is_some() {
+            FRESH_FRAME
+        } else {
+            Duration::from_secs(2)
+        };
+        capture.frame_after(node, after, wait).map_err(Failure::Failed)
     }
 
     fn move_to(&self, x: i32, y: i32) -> Result<()> {

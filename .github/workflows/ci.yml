@@ -2,8 +2,9 @@
 #
 # SPDX-License-Identifier: MPL-2.0
 
-# Checks every pull request and every push to main: the format and the license notices once, then the lints and the
-# tests on Linux, on Windows and on macOS, each a check of its own. The tests run gasho-senju on a desktop with a test
+# Checks every pull request and every push to main: the format and the license notices once, the release's scripts
+# (scripts/*.ts: release.yml and build.yml build the program as a release), then the lints and the tests on Linux, on
+# Windows and on macOS, each a check of its own. The tests run gasho-senju on a desktop with a test
 # window, which is captured, clicked and typed into, with a fake Gasho server: on an X display of its own (Xvfb, from
 # apt; senju/tests/x11.rs), on the desktop of the Windows runner (senju/tests/windows.rs), and on the screen of the
 # macOS runner, as Gasho Senju.app (senju/tests/macos.rs). Wayland's test runs on a desktop of its own in a container
@@ -36,6 +37,18 @@ jobs:
       # Every file says its copyright and license (REUSE: https://reuse.software/; REUSE.toml for the files that cannot
       # hold a comment). In this required check, so that no ruleset changes.
       - run: pipx run reuse==6.3.0 lint
+
+  # The release's scripts (scripts/*.ts), with Node.js's own test runner: no build of the program.
+  scripts:
+    name: scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node --test scripts/*.test.ts
+      - run: sh -n scripts/linux-deps.sh
 
   clippy:
     name: clippy (linux-x64)

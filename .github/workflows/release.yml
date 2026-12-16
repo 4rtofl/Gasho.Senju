@@ -1,0 +1,224 @@
+# SPDX-FileCopyrightText: 2026 4rtofl
+#
+# SPDX-License-Identifier: MPL-2.0
+
+# Publishes gasho-senju to the GitHub Releases of this repository from the commit 4rtofl/Gasho.Epic's main points to
+# (its gitlink of the submodule Gasho.Senju), when what goes into it changed since its last release or the series of
+# 4rtofl/Gasho.Epic's versions.json went up: a pull request merged into main is released only once the pull request of
+# Gasho.Epic that moves the gitlink is merged (4rtofl/Gasho.Epic#232). scripts/release.ts decides the version, tags the
+# gitlink's commit senju-v<version> as it is (only the tag is pushed: nothing is committed to main) and makes the
+# release; the version is written into Cargo.toml and Cargo.lock only to build it. It runs when started
+# (workflow_dispatch): by the Worker of 4rtofl/Gasho.Epic (infra/release-trigger) every 15 minutes, or by hand. A run
+# with nothing to release (the gitlink did not move, is behind the last tag, or is a commit from before this way of
+# releasing) does nothing and succeeds. As Gasho.GPUI's release.yml.
+#
+# A release has gasho-senju-darwin-arm64.zip (Gasho Senju.app), gasho-senju-linux-x64.tar.gz,
+# gasho-senju-windows-x64.zip and manifest.json with the SHA-256 and size of each (scripts/pack.ts), and the
+# provenance of each archive (artifact attestations: gh attestation verify <archive> -R 4rtofl/Gasho.Senju). While the
+# Actions variable SENJU_PRERELEASE is true, it is a pre-release.
+#
+# Gasho Senju.app is signed with Developer ID and notarized, with the ticket stapled to it (scripts/native.ts): with the
+# Actions secrets APPLE_DEVELOPER_ID_P12, APPLE_DEVELOPER_ID_PASSWORD, APPLE_TEAM_ID, APPLE_NOTARY_KEY,
+# APPLE_NOTARY_KEY_ID and APPLE_NOTARY_ISSUER_ID. Without any of them the macOS job fails, and nothing is released: an
+# app signed otherwise would have another designated requirement, and lose the permissions the person gave it once
+# the releases moved to Developer ID. linux-x64 is built in the container ubuntu:22.04 (glibc 2.35), not on the
+# runner's Ubuntu, so that it runs on Ubuntu 22.04, Debian 12 and later. windows-x64 is not signed, as Gasho.GPUI's.
+#
+# The plan job decides what to release, the native job builds the program on a runner of each machine (it carries the
+# version, so after it is written), the pack job packs them and checks them, and the publish job tags and publishes.
+# All build from the commit the plan chose (ref): the gitlink, or a tag of an earlier run still to publish.
+#
+# A pull request that changes this file or the scripts runs it as a trial, since a workflow_dispatch workflow can be
+# started only once it is on the default branch: the plan is release.ts trial (the commit of the pull request, with
+# the version of its source), the three machines are built and packed and checked as a release's, and the files are
+# in the Artifact release (gh run download <run> -n release). A trial reads only: no tag, no release, no attestation,
+# no secret (Gasho Senju.app is signed with a certificate made for the run, and not notarized). build.yml builds
+# linux-x64 the same way on every pull request.
+name: Release
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/**
+      - macos/scripts/**
+
+# Each job says what it may do: only publish (never in a trial) writes.
+permissions: {}
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('release-trial-{0}', github.ref) || 'release' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read # the titles of the merged pull requests
+    outputs:
+      plan: ${{ steps.plan.outputs.plan }}
+      ref: ${{ steps.plan.outputs.ref }}
+      release: ${{ steps.plan.outputs.release }}
+      todo: ${{ steps.plan.outputs.todo }}
+      pending: ${{ steps.plan.outputs.pending }}
+    steps:
+      # A release: all of main and the tags (the gitlink is a commit of main, and the last tag must be in its history).
+      # A trial: the commit of the pull request.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'main' || '' }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # Reads the gitlink from Gasho.Epic (public; the token raises the rate limit) and fetches it when main has moved on.
+      - id: plan
+        run: node scripts/release.ts ${{ github.event_name == 'workflow_dispatch' && 'plan' || 'trial' }}
+        env:
+          GH_TOKEN: ${{ github.event_name == 'workflow_dispatch' && secrets.GITHUB_TOKEN || '' }}
+
+  native:
+    name: native (${{ matrix.platform }})
+    needs: plan
+    if: needs.plan.outputs.todo == 'true'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: darwin-arm64
+            runner: macos-15
+          # On an Ubuntu older than the runner's: glibc runs only what was built against it or an older one.
+          - platform: linux-x64
+            runner: ubuntu-latest
+            container: ubuntu:22.04
+          - platform: windows-x64
+            runner: windows-latest
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    env:
+      PLAN: ${{ needs.plan.outputs.plan }}
+      # A release signs Gasho Senju.app with Developer ID and notarizes it, and stops without the secrets; a trial reads
+      # none of them (scripts/native.ts).
+      GASHO_SENJU_RELEASE: ${{ github.event_name == 'workflow_dispatch' && '1' || '' }}
+      APPLE_DEVELOPER_ID_P12: ${{ github.event_name == 'workflow_dispatch' && matrix.platform == 'darwin-arm64' && secrets.APPLE_DEVELOPER_ID_P12 || '' }}
+      APPLE_DEVELOPER_ID_PASSWORD: ${{ github.event_name == 'workflow_dispatch' && matrix.platform == 'darwin-arm64' && secrets.APPLE_DEVELOPER_ID_PASSWORD || '' }}
+      APPLE_TEAM_ID: ${{ github.event_name == 'workflow_dispatch' && matrix.platform == 'darwin-arm64' && secrets.APPLE_TEAM_ID || '' }}
+      APPLE_NOTARY_KEY: ${{ github.event_name == 'workflow_dispatch' && matrix.platform == 'darwin-arm64' && secrets.APPLE_NOTARY_KEY || '' }}
+      APPLE_NOTARY_KEY_ID: ${{ github.event_name == 'workflow_dispatch' && matrix.platform == 'darwin-arm64' && secrets.APPLE_NOTARY_KEY_ID || '' }}
+      APPLE_NOTARY_ISSUER_ID: ${{ github.event_name == 'workflow_dispatch' && matrix.platform == 'darwin-arm64' && secrets.APPLE_NOTARY_ISSUER_ID || '' }}
+    steps:
+      # git in the container, for checkout to make a repository there.
+      - if: matrix.container
+        run: apt-get update && apt-get install -y --no-install-recommends ca-certificates git
+      # The files as they are in git on every runner (Windows would check them out with CRLF): native.ts stamps the
+      # program with a hash of the source, which pack.ts compares on Linux.
+      - if: matrix.platform == 'windows-x64'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # The version to build (new, or of the tag still to publish: the source of a tag says an older one).
+      - run: node scripts/release.ts apply
+      - if: matrix.platform == 'linux-x64'
+        run: scripts/linux-deps.sh
+      - run: node scripts/native.ts ${{ matrix.platform }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.platform }}
+          path: native/
+          if-no-files-found: error
+          retention-days: 7
+          # A re-run of the job uploads it again under the same name.
+          overwrite: true
+
+  pack:
+    needs: [plan, native]
+    if: ${{ !cancelled() && needs.plan.outputs.todo == 'true' && needs.native.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      PLAN: ${{ needs.plan.outputs.plan }}
+      # The release is not built without the program of each machine (scripts/pack.ts).
+      GASHO_NATIVE_REQUIRED: "1"
+      # A release's app has the ticket of its notarization (scripts/check-release.ts).
+      GASHO_SENJU_RELEASE: ${{ github.event_name == 'workflow_dispatch' && '1' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: native
+          merge-multiple: true
+      # As in the native job, so that pack.ts finds the hash of the source the programs were built from.
+      - run: node scripts/release.ts apply
+      # The archives and manifest.json in dist/release, checked as what downloads them reads them.
+      - run: node scripts/release.ts pack
+      - run: node scripts/check-release.ts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: dist/release/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  publish:
+    needs: [plan, pack]
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.pack.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # the tag and the release
+      pull-requests: read # the titles of the merged pull requests
+      id-token: write # the attestations
+      attestations: write
+    env:
+      PLAN: ${{ needs.plan.outputs.plan }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      GASHO_SENJU_RELEASE: "1"
+    steps:
+      # Every tag, so that a re-run finds the tag an earlier try pushed. Only the tag is pushed, with GITHUB_TOKEN.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist/release
+      # The version the files were built with, for check-release.ts and for tag (only it may differ from the commit).
+      - run: node scripts/release.ts apply
+      - run: node scripts/check-release.ts
+      - id: newtag
+        if: needs.plan.outputs.release == 'true'
+        run: node scripts/release.ts tag
+      # The new tag, or the tag of an earlier run whose release is not published yet (a run publishes one of them).
+      - id: tag
+        run: echo "tag=${{ steps.newtag.outputs.tag || needs.plan.outputs.pending }}" >> "$GITHUB_OUTPUT"
+      - if: steps.tag.outputs.tag != ''
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/release/*.tar.gz
+            dist/release/*.zip
+      - if: steps.tag.outputs.tag != ''
+        run: node scripts/release.ts publish
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          SENJU_PRERELEASE: ${{ vars.SENJU_PRERELEASE }}

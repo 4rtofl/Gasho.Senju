@@ -3,9 +3,10 @@
 # SPDX-License-Identifier: MPL-2.0
 
 # Checks every pull request and every push to main: the format and the license notices once, then the lints and the
-# tests on Linux, each a check of its own. The tests run gasho-senju on an X display of its own (Xvfb, from apt): a test
-# window is captured, clicked and typed into, with a fake Gasho server (senju/tests/x11.rs). Windows, macOS and Wayland
-# come with their parts (4rtofl/Gasho.Epic#782).
+# tests on Linux and on Windows, each a check of its own. The tests run gasho-senju on a desktop with a test window,
+# which is captured, clicked and typed into, with a fake Gasho server: on an X display of its own (Xvfb, from apt;
+# senju/tests/x11.rs), and on the desktop of the Windows runner (senju/tests/windows.rs). macOS and Wayland come with
+# their parts (4rtofl/Gasho.Epic#782).
 #
 # The jobs keep their target/ with Swatinem/rust-cache: only a run on main saves it, and a pull request reads main's.
 name: CI
@@ -67,3 +68,47 @@ jobs:
           Xvfb :99 -screen 0 1440x900x24 -nolisten tcp &
           for _ in $(seq 1 50); do [ -e /tmp/.X11-unix/X99 ] && break; sleep 0.1; done
           cargo test --locked
+
+  clippy-windows:
+    name: clippy (windows-x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: clippy
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy --all-targets --locked -- -D warnings
+
+  test-windows:
+    name: test (windows-x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build --all-targets --locked
+      # What the runner's desktop is like, for whoever reads a failure: its screens, and the integrity level and UAC
+      # gasho-senju runs with.
+      - name: the desktop
+        shell: pwsh
+        run: |
+          whoami /groups | Select-String "Mandatory Label"
+          Get-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System | Select-Object EnableLUA, ConsentPromptBehaviorAdmin, PromptOnSecureDesktop
+          Add-Type -AssemblyName System.Windows.Forms
+          [System.Windows.Forms.Screen]::AllScreens | Format-Table DeviceName, Primary, Bounds
+      # The Windows test sends input to the runner's desktop, and runs only with GASHO_SENJU_TEST_WINDOWS.
+      - name: cargo test (on the desktop)
+        env:
+          GASHO_SENJU_TEST_WINDOWS: "1"
+          GASHO_SENJU_SHOT_DIR: ${{ runner.temp }}/shots
+        run: cargo test --locked
+      # The test's screenshots, for the pull request (gh run download).
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-shots
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: ignore

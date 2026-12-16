@@ -1,0 +1,289 @@
+// SPDX-FileCopyrightText: 2026 4rtofl
+//
+// SPDX-License-Identifier: MPL-2.0
+
+//! Input with SendInput, marked as gasho-senju's own (dwExtraInfo): the pointer in absolute coordinates of the virtual
+//! desktop, the buttons as the person set them (left-handed too), the wheel, keys as virtual keys, and text as
+//! KEYEVENTF_UNICODE (VK_PACKET), whatever the keyboard's layout or the IME.
+use std::thread::sleep;
+use std::time::Duration;
+
+use gasho_senju_core::keys::{Key, Modifier, Named};
+use gasho_senju_core::platform::{Button, Failure, Result};
+use windows::Win32::Foundation::POINT;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyboardLayout, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_APPS, VK_BACK, VK_CAPITAL, VK_DELETE,
+    VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_NEXT,
+    VK_PAUSE, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_UP, VkKeyScanExW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos,
+};
+
+use crate::{OWN_INPUT, Shared};
+
+const WHEEL_DELTA: i32 = 120;
+
+fn send(inputs: &[INPUT]) -> Result<()> {
+    let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
+    if sent as usize == inputs.len() {
+        Ok(())
+    } else {
+        Err(Failure::Failed(format!(
+            "入力を送れませんでした（SendInput: {}）。",
+            windows::core::Error::from_thread()
+        )))
+    }
+}
+
+fn mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: i32) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: data as u32,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: OWN_INPUT,
+            },
+        },
+    }
+}
+
+fn keyboard(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: OWN_INPUT,
+            },
+        },
+    }
+}
+
+/// Where `v` of the virtual desktop (`origin`, `size`) is in SendInput's absolute coordinates (0 to 65535): the least
+/// one that Windows turns back into `v`.
+fn normalized(v: i32, origin: i32, size: i32) -> i32 {
+    let size = i64::from(size.max(1));
+    let n = (i64::from(v - origin) * 65536 + size - 1) / size;
+    n.clamp(0, 65535) as i32
+}
+
+pub(crate) fn move_to(s: &Shared, x: i32, y: i32) -> Result<()> {
+    let (vx, vy, vw, vh) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    send(&[mouse(
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        normalized(x, vx, vw),
+        normalized(y, vy, vh),
+        0,
+    )])?;
+    // Off by a pixel (the rounding of another Windows): put where it is to be.
+    let mut at = POINT::default();
+    if unsafe { GetCursorPos(&mut at) }.is_ok() && (at.x, at.y) != (x, y) {
+        s.own_for_a_while();
+        unsafe { SetCursorPos(x, y) }
+            .map_err(|e| Failure::Failed(format!("ポインターを動かせませんでした（SetCursorPos: {e}）。")))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn button(b: Button, down: bool) -> Result<()> {
+    // The buttons are sent as the mouse's: left-handed, the main one is the right.
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    let b = match (b, swapped) {
+        (Button::Left, true) => Button::Right,
+        (Button::Right, true) => Button::Left,
+        (b, _) => b,
+    };
+    let flags = match (b, down) {
+        (Button::Left, true) => MOUSEEVENTF_LEFTDOWN,
+        (Button::Left, false) => MOUSEEVENTF_LEFTUP,
+        (Button::Right, true) => MOUSEEVENTF_RIGHTDOWN,
+        (Button::Right, false) => MOUSEEVENTF_RIGHTUP,
+        (Button::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
+        (Button::Middle, false) => MOUSEEVENTF_MIDDLEUP,
+    };
+    send(&[mouse(flags, 0, 0, 0)])
+}
+
+pub(crate) fn wheel(dx: i32, dy: i32) -> Result<()> {
+    // The wheel turned forward (up) is positive on Windows; down is positive in commands. Right is positive on both.
+    for (n, flags, sign) in [(dy, MOUSEEVENTF_WHEEL, -1), (dx, MOUSEEVENTF_HWHEEL, 1)] {
+        for _ in 0..n.unsigned_abs() {
+            send(&[mouse(flags, 0, 0, sign * n.signum() * WHEEL_DELTA)])?;
+            sleep(Duration::from_millis(15));
+        }
+    }
+    Ok(())
+}
+
+/// A virtual key, and whether it is one of the extended keys (on the keyboard's own block, not the numeric pad's).
+fn virtual_key(k: &Key) -> Result<(VIRTUAL_KEY, bool)> {
+    Ok(match k {
+        Key::Modifier(Modifier::Shift) => (VK_LSHIFT, false),
+        Key::Modifier(Modifier::Ctrl) => (VK_LCONTROL, false),
+        Key::Modifier(Modifier::Alt) => (VK_LMENU, false),
+        Key::Modifier(Modifier::Super) => (VK_LWIN, true),
+        Key::Named(n) => match n {
+            Named::Return => (VK_RETURN, false),
+            Named::Tab => (VK_TAB, false),
+            Named::Escape => (VK_ESCAPE, false),
+            Named::BackSpace => (VK_BACK, false),
+            Named::Delete => (VK_DELETE, true),
+            Named::Insert => (VK_INSERT, true),
+            Named::Home => (VK_HOME, true),
+            Named::End => (VK_END, true),
+            Named::PageUp => (VK_PRIOR, true),
+            Named::PageDown => (VK_NEXT, true),
+            Named::Left => (VK_LEFT, true),
+            Named::Right => (VK_RIGHT, true),
+            Named::Up => (VK_UP, true),
+            Named::Down => (VK_DOWN, true),
+            Named::Space => (VK_SPACE, false),
+            Named::Menu => (VK_APPS, true),
+            Named::CapsLock => (VK_CAPITAL, false),
+            Named::Print => (VK_SNAPSHOT, true),
+            Named::Pause => (VK_PAUSE, false),
+            Named::F(n) => (VIRTUAL_KEY(VK_F1.0 + u16::from(*n) - 1), false),
+        },
+        Key::Char(c) => (char_key(*c)?.0, false),
+    })
+}
+
+/// The key of a character on the keyboard's layout of the window in front, and whether Shift is needed for it.
+fn char_key(c: char) -> Result<(VIRTUAL_KEY, bool)> {
+    let mut units = [0u16; 2];
+    let units = c.encode_utf16(&mut units);
+    let layout = unsafe {
+        let thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        GetKeyboardLayout(thread)
+    };
+    let scan = if units.len() == 1 {
+        unsafe { VkKeyScanExW(units[0], layout) }
+    } else {
+        -1
+    };
+    if scan == -1 {
+        return Err(Failure::Unsupported(format!(
+            "キーボードに「{c}」のキーがありません。字は type_text で打ってください。"
+        )));
+    }
+    let (vk, state) = ((scan as u16) & 0xff, ((scan as u16) >> 8) & 0xff);
+    // Ctrl or Alt with it: a character of AltGr.
+    if state & 0b110 != 0 {
+        return Err(Failure::Unsupported(format!(
+            "「{c}」は、このキーボードでは AltGr で打つ字なので、キーとしては押せません。type_text で打ってください。"
+        )));
+    }
+    Ok((VIRTUAL_KEY(vk), state & 1 != 0))
+}
+
+pub(crate) fn key_input(vk: VIRTUAL_KEY, extended: bool, down: bool) -> INPUT {
+    let scan = unsafe { MapVirtualKeyW(u32::from(vk.0), MAPVK_VK_TO_VSC) } as u16;
+    let mut flags = KEYBD_EVENT_FLAGS(0);
+    if extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if !down {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    keyboard(vk, scan, flags)
+}
+
+/// Presses or lets go a key: a character's with Shift when the layout needs it for it ("+" on a US keyboard).
+pub(crate) fn key(k: &Key, down: bool) -> Result<()> {
+    let (vk, extended) = virtual_key(k)?;
+    let shift = match k {
+        Key::Char(c) => char_key(*c)?.1,
+        _ => false,
+    };
+    let it = key_input(vk, extended, down);
+    if !shift {
+        return send(&[it]);
+    }
+    let sh = key_input(VK_LSHIFT, false, down);
+    if down { send(&[sh, it]) } else { send(&[it, sh]) }
+}
+
+/// The key of the stop key's combo, for RegisterHotKey.
+pub(crate) fn hot_key(k: &Key) -> Result<VIRTUAL_KEY> {
+    match k {
+        Key::Char(c) => char_key(*c).map(|(vk, _)| vk),
+        other => virtual_key(other).map(|(vk, _)| vk),
+    }
+}
+
+fn unicode(unit: u16, down: bool) -> INPUT {
+    let mut flags = KEYEVENTF_UNICODE;
+    if !down {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    keyboard(VIRTUAL_KEY(0), unit, flags)
+}
+
+pub(crate) fn type_text(text: &str, interval: Duration, stopped: &dyn Fn() -> bool) -> Result<()> {
+    for c in text.chars() {
+        if c == '\r' {
+            continue;
+        }
+        if stopped() {
+            return Err(Failure::Stopped);
+        }
+        match c {
+            // As the keys, as the person types them: an edit box takes Enter as a new line.
+            '\n' => send(&[key_input(VK_RETURN, false, true), key_input(VK_RETURN, false, false)])?,
+            '\t' => send(&[key_input(VK_TAB, false, true), key_input(VK_TAB, false, false)])?,
+            _ => {
+                let mut buf = [0u16; 2];
+                let units = c.encode_utf16(&mut buf);
+                // A character beyond the BMP goes as its two halves (a surrogate pair), each down and up.
+                let inputs: Vec<INPUT> = units
+                    .iter()
+                    .map(|u| unicode(*u, true))
+                    .chain(units.iter().map(|u| unicode(*u, false)))
+                    .collect();
+                send(&inputs)?;
+            }
+        }
+        sleep(interval);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absolute_coordinates_come_back_as_the_same_pixel() {
+        for (origin, size) in [(0, 1024), (0, 1440), (-1920, 4480), (0, 3840), (-1080, 2160)] {
+            for v in [origin, origin + 1, origin + 250, origin + size / 2, origin + size - 1] {
+                let n = i64::from(normalized(v, origin, size));
+                // As Windows turns them back: n × size / 65536 from the origin.
+                assert_eq!(
+                    i64::from(origin) + n * i64::from(size) / 65536,
+                    i64::from(v),
+                    "{v} in {origin}+{size}"
+                );
+            }
+        }
+    }
+}

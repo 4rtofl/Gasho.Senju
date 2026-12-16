@@ -158,6 +158,11 @@ Linux から macOS の target の型だけを確かめるときは、`rustup tar
 - Actions の secret（macOS の署名と公証。1 つでも無いと macOS の job が落ち、リリースは出ない。自分で署名したものは出さない）：`APPLE_DEVELOPER_ID_P12`・`APPLE_DEVELOPER_ID_PASSWORD`・`APPLE_TEAM_ID`・`APPLE_NOTARY_KEY`・`APPLE_NOTARY_KEY_ID`・`APPLE_NOTARY_ISSUER_ID`。中身は [README の「macOS の署名と公証の secret」](README.md#macos-の署名と公証の-secret)にあります
 - Actions の変数：`SENJU_PRERELEASE`（`true` の間は pre-release として公開する）
 - Windows のものは署名しません（Gasho.GPUI と同じ）
+- linux-x64 は `ubuntu:22.04` のコンテナーで組み（glibc 2.35）、そこで SPA のヘッダーだけを差し替えます（`scripts/linux-deps.sh`）
+  - なぜ：クレート libspa 0.10.1 が、Ubuntu 22.04 の SPA のヘッダー（PipeWire 0.3.48）に無いもの（`spa_meta_first`・`spa_meta_region_is_valid`、`spa_video_info_raw` の `flags`）を、feature で切らずに使い、組めないため。SPA はヘッダーだけなので、動かすときに要るもの（`libpipewire-0.3.so.0` 0.3.48 以降）は変わらない
+  - どの版：Ubuntu 24.04（noble のリリースの pocket）の `libspa-0.2-dev` 1.0.5-1。deb の SHA-256 をスクリプトに書いて確かめる。`libpipewire` のライブラリとヘッダーは 22.04 の 0.3.48 のまま
+  - いつ外せるか：libspa のクレートが 0.3.48 のヘッダーで組めるように直ったとき、またはリリースが Ubuntu 22.04 を外すとき（そのときは Ubuntu 24.04 か Debian 13 で、差し替えずに組む）。外すときは、`scripts/linux-deps.sh` と、README とこのファイルの、この件の行を消す
+  - 確かめ：`build.yml` の `run (linux-x64, <image>)` が、22.04 の素の libpipewire 0.3.48 と、PipeWire 1.x の Ubuntu 24.04・Debian 13 などで起動する。撮る所は CI では確かめられない（CI の Wayland の試験は、コンテナーで別に組んだものを使う）ので、リリースの形のものを Wayland のデスクトップで動かして確かめる
 
 `release.yml` は main に入るまで手で流せないので、`release.yml`・`scripts/`・`macos/scripts/` を変えた PR では、試しとして流れます。3 つの OS で組んで詰め、本当のリリースと同じ確かめをして、Artifact `release` に置きます。権限は読むだけで、タグ・リリース・attestation を作らず、secret も使いません（`Gasho Senju.app` は使い捨ての証明書で署名し、公証しない）。リリースのスクリプトを変えたら、この試しが通ることを PR で確かめます。
 

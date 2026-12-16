@@ -12,7 +12,7 @@ import path from "node:path";
 import { after, test } from "node:test";
 import { readCargoVersion, ROOT, senjuVersion, writeCargoVersion, writeLockVersion, writeVersion } from "./cargo.ts";
 import { appProblems, check, plistString } from "./check-release.ts";
-import { APP, glibcVersions, linuxProblems, MAC_RELEASE_SECRETS, macSigning, nativeFile, neededLibraries, RELEASE_TARGETS, SOURCE_FILE, SOURCES, sourceHash } from "./native.ts";
+import { APP, bindNow, glibcVersions, linuxProblems, MAC_RELEASE_SECRETS, macSigning, nativeFile, neededLibraries, RELEASE_TARGETS, SOURCE_FILE, SOURCES, sourceHash } from "./native.ts";
 import { archiveName, MANIFEST, outDir, pack, readManifest, readZip, sha256, zip } from "./pack.ts";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "senju-pack-"));
@@ -215,6 +215,8 @@ test("the program of linux-x64 needs no glibc newer than Ubuntu 22.04's, and no 
  0x0000000000000001 (NEEDED)             Shared library: [libgcc_s.so.1]
  0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]
  0x0000000000000001 (NEEDED)             Shared library: [ld-linux-x86-64.so.2]
+ 0x000000000000001e (FLAGS)              BIND_NOW
+ 0x000000006ffffffb (FLAGS_1)            Flags: NOW PIE
 `;
   assert.deepEqual(glibcVersions(objdump), ["2.2.5", "2.14", "2.34"]);
   assert.deepEqual(neededLibraries(readelf), ["libpipewire-0.3.so.0", "libgcc_s.so.1", "libc.so.6", "ld-linux-x86-64.so.2"]);
@@ -222,4 +224,8 @@ test("the program of linux-x64 needs no glibc newer than Ubuntu 22.04's, and no 
   assert.deepEqual(linuxProblems(`${objdump}0 DF *UND* 0 (GLIBC_2.39) pidfd_spawn\n`, readelf), ["it needs glibc 2.39, newer than 2.35"]);
   assert.match(linuxProblems(objdump, `${readelf} 0x1 (NEEDED) Shared library: [libssl.so.3]\n`).join(""), /needs libssl\.so\.3/);
   assert.deepEqual(linuxProblems("", readelf), ["objdump -T shows no symbol of glibc"]);
+  assert.ok(bindNow(readelf));
+  assert.ok(bindNow(" 0x000000006ffffffb (FLAGS_1)            Flags: NOW PIE\n"));
+  assert.ok(!bindNow(" 0x000000006ffffffb (FLAGS_1)            Flags: PIE\n"));
+  assert.deepEqual(linuxProblems(objdump, readelf.replace(/.*FLAGS.*\n/g, "")), ["it is not linked with BIND_NOW"]);
 });

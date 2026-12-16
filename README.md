@@ -69,7 +69,7 @@ tar -xzf gasho-senju-linux-x64.tar.gz -C ~/.local/bin
 ~/.local/bin/gasho-senju run
 ```
 
-要るライブラリは、glibc のほかに PipeWire のライブラリ（`libpipewire-0.3.so.0`）だけです。Wayland で画面を撮るのに使いますが、X11 で動かすときも、起動に要ります。
+要るライブラリは、glibc のほかに PipeWire のライブラリ（`libpipewire-0.3.so.0`。0.3.48 以降）だけです。Wayland で画面を撮るのに使いますが、X11 で動かすときも、起動に要ります。
 
 | ディストリビューション | 入れる package |
 |---|---|
@@ -250,7 +250,8 @@ macOS では、できた `target/release/gasho-senju` を `.app` にして署名
 - リリースの本文には、前のタグからの PR と、わかれば gitlink を進めた Gasho.Epic の PR とその Issue を書きます。タグを push したのに公開できなかった版は、次の起動でその版だけを公開します
 - マシンごとに、その OS のランナーで `scripts/native.ts` が `cargo build --release --locked -p gasho-senju` します
   - darwin-arm64（macos-15）：`macos/scripts/bundle.sh` で `Gasho Senju.app` にし、`sign.sh` で Developer ID の署名をし、`notarize.sh` で公証して ticket を staple し、`ditto` で zip にします。zip を開き直して、`codesign --verify`・`stapler validate`・`spctl --assess` で確かめます
-  - linux-x64：ランナー（ubuntu-latest）の上の `ubuntu:22.04` のコンテナーで組みます（`scripts/linux-deps.sh`）。ランナーの Ubuntu で組むと、その glibc より古い機械で動かないからです。組んだあと、要る glibc が 2.35 以下で、要るライブラリが glibc・libgcc・`libpipewire-0.3.so.0` だけであることを `objdump -T`・`readelf -d` で確かめます
+  - linux-x64：ランナー（ubuntu-latest）の上の `ubuntu:22.04` のコンテナーで組みます（`scripts/linux-deps.sh`）。ランナーの Ubuntu で組むと、その glibc より古い機械で動かないからです。組んだあと、要る glibc が 2.35 以下で、要るライブラリが glibc・libgcc・`libpipewire-0.3.so.0` だけで、BIND_NOW で結ばれている（足りない関数があれば起動の時点で落ちる）ことを `objdump -T`・`readelf -d` で確かめます
+  - そのコンテナーでは、SPA のヘッダーだけを、Ubuntu 24.04 の `libspa-0.2-dev` 1.0.5-1 のものに差し替えます（deb の SHA-256 を確かめる）。クレート libspa 0.10.1 が、Ubuntu 22.04 の SPA（PipeWire 0.3.48）に無いもの（`spa_meta_first`・`spa_meta_region_is_valid`、`spa_video_info_raw` の `flags`）を feature で切らずに使い、組めないからです。SPA はヘッダーだけ（関数はインラインで、プログラムに組み込まれる）なので、動かすときに要るものは変わりません。`libpipewire` のライブラリとヘッダーは 0.3.48 のままです。libspa のクレートが 0.3.48 で組めるように直ったとき、またはリリースが Ubuntu 22.04 を外すときに、この差し替えを外します
   - windows-x64（windows-latest）：C のランタイムを中に入れて（`crt-static`）組みます。署名はしません（Gasho.GPUI と同じ）
 - `scripts/pack.ts` が `dist/release/` に、上の「[入れ方](#入れ方)」の 3 つのアーカイブと `manifest.json`（版と、ファイルごとの名前・SHA-256・大きさ）を作り、`scripts/check-release.ts` が大きさ・SHA-256・中身（.app の識別子・版・署名・staple した ticket）を確かめます
 - アーカイブには provenance（artifact attestations）を付けます

@@ -11,8 +11,9 @@
 //
 // What each machine gets:
 //   - linux-x64: native/linux-x64/gasho-senju, linked with glibc and libpipewire-0.3 (the Wayland part's screen
-//     capture). It is checked to need no glibc newer than GLIBC_MAX and no other library than LINUX_LIBRARIES: the
-//     release builds it on Ubuntu 22.04 (a container), so that it runs on Ubuntu 22.04, Debian 12 and later.
+//     capture). It is checked to need no glibc newer than GLIBC_MAX and no other library than LINUX_LIBRARIES, and to
+//     be linked with BIND_NOW: the release builds it on Ubuntu 22.04 (a container: scripts/linux-deps.sh), so that it
+//     runs on Ubuntu 22.04, Debian 12 and later.
 //   - windows-x64: native/windows-x64/gasho-senju.exe, with the C runtime linked in (crt-static), so that it needs no
 //     Visual C++ Redistributable. Not signed (as Gasho.GPUI's): SmartScreen may warn when it is first run.
 //   - darwin-arm64: native/darwin-arm64/app.zip, Gasho Senju.app (macos/scripts/bundle.sh) signed
@@ -138,6 +139,11 @@ export function neededLibraries(readelf: string): string[] {
   return [...readelf.matchAll(/\(NEEDED\)\s+Shared library: \[([^\]]+)\]/g)].map((m) => m[1]);
 }
 
+/** Whether `readelf -d`'s output says every symbol is bound as the program starts (BIND_NOW, or the flag NOW). */
+export function bindNow(readelf: string): boolean {
+  return /\(FLAGS\)\s+.*\bBIND_NOW\b/.test(readelf) || /\(FLAGS_1\)\s+Flags:.*\bNOW\b/.test(readelf);
+}
+
 export function compareDotted(a: string, b: string): number {
   const pa = a.split(".").map(Number);
   const pb = b.split(".").map(Number);
@@ -156,6 +162,8 @@ export function linuxProblems(objdump: string, readelf: string): string[] {
   else if (compareDotted(newest, GLIBC_MAX) > 0) problems.push(`it needs glibc ${newest}, newer than ${GLIBC_MAX}`);
   const others = neededLibraries(readelf).filter((l) => !LINUX_LIBRARIES.includes(l));
   if (others.length > 0) problems.push(`it needs ${others.join(", ")}, not only ${LINUX_LIBRARIES.join(", ")}`);
+  // A symbol missing in the machine's libpipewire then stops it as it starts, not later in the middle of a capture.
+  if (!bindNow(readelf)) problems.push("it is not linked with BIND_NOW");
   return problems;
 }
 

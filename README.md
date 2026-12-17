@@ -64,10 +64,64 @@ Windows には、macOS の画面収録のような許可の問いはありませ
 - UAC の確認と Ctrl+Alt+Del の画面（安全なデスクトップ）
 - 管理者の権限で動く窓（gasho-senju より高い整合性レベルのプロセスの窓）が前にあるとき、または押す所にあるとき。Windows も、この窓への入力を通しません（UIPI）。gasho-senju は uiAccess を使わず、この窓を操作しません
 
+## 使い方（macOS）
+
+macOS 14 以降で動きます（画面は ScreenCaptureKit で撮る）。`Gasho Senju.app` という .app にし、識別子 `org.4rtofl.gasho-senju` で署名します。リリースのものは Developer ID で署名し、Apple の公証を受けます（[4rtofl/Gasho.Senju#5](https://github.com/4rtofl/Gasho.Senju/issues/5)）。
+
+### 入れ方
+
+1. `Gasho Senju.app` を `/Applications` に置きます。版を上げるときも、同じ場所に置き換えます
+2. ターミナルで、Gasho の設定画面で作った登録のコードで、Gasho サーバーに登録します（登録には許可は要りません）
+
+   ```sh
+   "/Applications/Gasho Senju.app/Contents/MacOS/gasho-senju" register --server http://<Gasho サーバー>:7740 --code <コード>
+   ```
+
+3. Finder で `Gasho Senju.app` を開くか、`open -a "Gasho Senju"` で起動します。オプションを渡すときは `open -a "Gasho Senju" --args run --stop-key ctrl+alt+shift+g` のようにします。ログインのたびに動かすには、システム設定の「一般」→「ログイン項目と機能拡張」の「ログイン時に開く」に `Gasho Senju` を足します
+4. 初めて起動すると、macOS が画面収録とアクセシビリティの許可を聞きます。下の「macOS の許可」のとおりに許し、gasho-senju を終わらせて（メニューバーの印 →「gasho-senju を終わる」）、もう一度開きます
+
+**gasho-daemon からも、ターミナルからも起動しないでください。** macOS は、画面収録とアクセシビリティの許可を、起動した側のプログラム（責任のあるプロセス）に与えます。gasho-daemon から起動すると、許可は gasho-daemon に付き、gasho-daemon が起動するエージェントのすべてが、Gasho の許可を通らずに画面を撮り、入力を送れるようになります。そのため gasho-senju は、LaunchServices（Finder・`open`・ログイン項目）から開かれたとき（親が launchd のとき）だけ動き、それ以外の起動では、理由を出して終わります。
+
+- 登録は `~/.config/gasho/senju.json`（`GASHO_SENJU_CONFIG`）に、記録は `~/.local/state/gasho/senju.jsonl`（`GASHO_SENJU_LOG`）に残します
+- 人がマウスかキーボードに触れると、止まります。止めるキー（`⌃⌥⇧S`、つまり Control+Option+Shift+S。`--stop-key` で変えられる）でも止まり、止まっているときに人が押すと、また動きます。止めるキーは、どのアプリにも届きません。止まっているあいだ、命令はすべて断ります
+- メニューバーに、gasho-senju の印を出します。🟢 は命令を待っている、🔵 は命令をこなしている、🔴 は止まっている、🟠 は人の操作を待っている、⚪ は Gasho サーバーにつながっていない、です。印を押すと、今の状態と止めるキーが出て、「gasho-senju を終わる」で終われます（`--no-mark` で出さない）。Dock には出ません
+- 入力は CGEventPost で送ります。字は Unicode のまま送る（CGEventKeyboardSetUnicodeString）ので、日本語もそのまま打てます。日本語の入力ソース（かな入力など）が選ばれていると、字が入力ソースを通って変わることがあるので、「ABC」などの英字の入力ソースにしておきます
+- 座標は、画面の「ポイント」（Retina では画素の半分）で送り、スクリーンショットは画面の画素で撮ってから小さくします。拡大率は `SenjuScreen.scale` で知らせます
+
+### macOS の許可
+
+gasho-senju は、システム設定の「プライバシーとセキュリティ」で、次の 2 つを許されて動きます。どちらも、人が許します。gasho-senju は許可の問いを越えません。
+
+- **画面収録**：画面を撮る。許したあとは、gasho-senju を開き直します
+- **アクセシビリティ**：入力を送り、人の入力と止めるキーを見分ける（event tap）
+
+次のところに来ると、gasho-senju は「人の操作が要る」として止まり、命令を断って、メニューバーの印を 🟠 にし、人を呼びます（`needsHuman`）。人が済ませると、次の命令からまた通ります。
+
+- 画面収録かアクセシビリティの許可が無いとき
+- 画面がロックされているとき、ログイン画面やほかの人の画面に切り替わっているとき
+- macOS の問いの窓が出ているとき：許可やパスワードの問い、macOS 27.3 の System & App Protection Override で「Ask First」にしたアプリの問い、macOS 15 以降の画面収録の定期的な確かめ（画面への直接のアクセスを続けて許すかの問い）など
+
+画面収録の定期的な確かめは、Apple の `com.apple.developer.persistent-content-capture`（申請して許されたアプリだけが使える）で止められますが、gasho-senju はまだ使っていません。確かめが出たら、人が「許可」を押すまで、gasho-senju は止まります。
+
+版を上げても、許可はそのまま残ります。macOS は、許可を、アプリの識別子と署名の designated requirement で覚えるからです。Developer ID の署名の designated requirement は、識別子と Apple の開発者のチーム（Team ID）で決まり、証明書を作り直しても変わりません（`macos/scripts/sign.sh`）。
+
+### 組み立てと署名
+
+```sh
+cargo build --release --locked
+macos/scripts/bundle.sh target/release/gasho-senju dist          # dist/Gasho Senju.app
+macos/scripts/sign.sh "dist/Gasho Senju.app"                      # Developer ID で署名する（下）
+macos/scripts/notarize.sh "dist/Gasho Senju.app" dist/gasho-senju-macos.zip   # 公証し、staple する
+```
+
+- `sign.sh` は、`APPLE_DEVELOPER_ID_P12`（Developer ID Application の証明書と秘密鍵の .p12 を base64 にしたもの）と `APPLE_DEVELOPER_ID_PASSWORD`（そのパスワード）があれば Developer ID で、hardened runtime と時刻印を付けて署名します。`APPLE_TEAM_ID` があれば、署名のチームがそれであることも確かめます。無いときは、`GASHO_SENJU_SIGNING_P12`・`GASHO_SENJU_SIGNING_PASSWORD`（`macos/scripts/sign.sh key <dir>` で作る、自分で署名した証明書）で署名します。この署名は、その証明書でだけ許可が残り、Gatekeeper は通りません（試すとき用）
+- `notarize.sh` は、`APPLE_NOTARY_KEY`（App Store Connect API の鍵 .p8 の中身）・`APPLE_NOTARY_KEY_ID`・`APPLE_NOTARY_ISSUER_ID` で `notarytool` に出し、受けた公証を `stapler` で .app に付けます。`APPLE_NOTARY_KEY` が無いときは、何もせずに終わります
+
 ## 作り
 
 - `core/`：どの OS でも同じところ。Gasho サーバーとのつなぎ（登録・WebSocket・つなぎ直し）、命令、止めるスイッチ、「人の操作が要る」の状態、座標の換算、画像、記録
 - `x11/`：X11 の部品。RandR で画面を、GetImage で撮り、XTest で送り、XInput2 で人の入力を見分ける
 - `windows/`：Windows の部品。DXGI Desktop Duplication で撮り、SendInput で送り、低レベルのフックで人の入力を見分ける。止めるキーはホットキー、印は通知領域のアイコン
+- `macos/`：macOS の部品。ScreenCaptureKit で撮り、CGEventPost で送り、event tap で人の入力と止めるキーを見分ける。印はメニューバー。`macos/scripts/` に .app の組み立て・署名・公証、`macos/ci/` に CI の試験の準備
 - `senju/`：実行ファイル `gasho-senju`
 - `testhub/`：試験のための仮の Gasho サーバー

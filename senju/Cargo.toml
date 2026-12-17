@@ -20,6 +20,9 @@ gasho-senju-x11 = { path = "../x11" }
 [target.'cfg(windows)'.dependencies]
 gasho-senju-windows = { path = "../windows" }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+gasho-senju-macos = { path = "../macos" }
+
 [dev-dependencies]
 base64.workspace = true
 gasho-senju-testhub = { path = "../testhub" }

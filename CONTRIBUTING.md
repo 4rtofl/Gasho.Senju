@@ -15,6 +15,8 @@ main のルールセットは、PR に次のチェックを求めます。すべ
 - `fmt`（`reuse lint` も流す。下の「著作権とライセンスの表示」）
 - `clippy (linux-x64)`
 - `test (linux-x64)`（Xvfb の上の X11 の試験も流す。下の「X11 の試験」）
+- `clippy (windows-x64)`
+- `test (windows-x64)`（Windows のランナーの画面で、Windows の試験も流す。下の「Windows の試験」）
 - `epic-approved`（承認の要る Epic の sub PR を、その Epic の PR が承認されるまで main に入れない。[4rtofl/Gasho.Epic#894](https://github.com/4rtofl/Gasho.Epic/issues/894)）
   - 承認の要る Epic（Epic の bot が、その Epic の PR に承認を求めるもの）の sub PR では、Epic の PR が承認されるまで pending のままです。承認されると、Epic の bot が success にします
   - ほかの PR（承認の要らない Epic の sub PR、sub PR でない PR）には、Gasho.Epic の sub PR の bot（Gasho Triage の App。`.github/workflows/sub-pr-auto-merge.yml`）が、すぐ success を付けます
@@ -51,6 +53,21 @@ GASHO_SENJU_TEST_DISPLAY=:99 GASHO_SENJU_REQUIRE_X11=1 cargo test --locked
 ```
 
 Xvfb を入れられない機械では、Xvfb の入ったコンテナー（`ubuntu:24.04` に `xvfb` を入れたもの）の中で、同じコマンドを流します。`GASHO_SENJU_SHOT_DIR` にフォルダーを渡すと、試験で撮った画面を PNG で残します。
+
+### Windows の試験
+
+`senju/tests/windows.rs` は、Windows の画面で gasho-senju を実際に動かし、最前面の試験の窓を撮り、押し、edit の欄に日本語（と、BMP の外の字）を打ちます。止めるスイッチ（人がマウスに触れたとき・止めるキー）で命令が断られることも確かめます。X11 の試験と同じく、Gasho サーバーは仮のもの（`testhub/`）です。
+
+この試験は、その機械の画面に入力を送るので、`GASHO_SENJU_TEST_WINDOWS=1` のときだけ動き、無いときは飛ばします。CI の `test (windows-x64)` は、GitHub の Windows のランナーの画面で流します。手元の Windows で流すときは、試験のあいだ（30 秒ほど）マウスとキーボードに触れないでください。触れると、gasho-senju が人の操作とみなして止まり、試験が落ちます。
+
+```powershell
+$env:GASHO_SENJU_TEST_WINDOWS = "1"
+cargo test --locked
+```
+
+`GASHO_SENJU_SHOT_DIR` にフォルダーを渡すと、試験で撮った画面を PNG で残します。CI では、artifact `windows-shots` に置きます（`gh run download <run の番号> -n windows-shots`）。
+
+Linux から Windows の target の型だけを確かめるときは、`rustup target add x86_64-pc-windows-msvc` のあとで `cargo clippy --target x86_64-pc-windows-msvc --all-targets` を流します。ただし、TLS の依存（rustls の aws-lc-sys）は Linux の上では Windows 向けに組めないので、通すには、TLS の feature を外した写しで流します。試験は CI で流します。
 
 ## 著作権とライセンスの表示
 

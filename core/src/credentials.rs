@@ -4,9 +4,11 @@
 
 //! gasho-senju's registration with the Gasho server, as gasho-daemon registers a working server (its config.rs): a
 //! registration code is exchanged at `/api/pair` (`kind: "senju"`) for the device's id and token, kept in
-//! ~/.config/gasho/senju.json (mode 0600).
+//! ~/.config/gasho/senju.json (mode 0600; on Windows %APPDATA%\gasho\senju.json, in the profile only its owner, the
+//! administrators and the system can read).
 use std::fs;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -23,17 +25,20 @@ pub struct Credentials {
     pub name: String,
 }
 
-/// GASHO_SENJU_CONFIG, else ~/.config/gasho/senju.json.
+/// GASHO_SENJU_CONFIG, else ~/.config/gasho/senju.json (%APPDATA%\gasho\senju.json on Windows).
 pub fn credentials_path() -> PathBuf {
-    match std::env::var_os("GASHO_SENJU_CONFIG") {
-        Some(p) => PathBuf::from(p),
-        None => std::env::var_os("HOME")
+    if let Some(p) = std::env::var_os("GASHO_SENJU_CONFIG") {
+        return PathBuf::from(p);
+    }
+    let base = if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default()
+    } else {
+        std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_default()
             .join(".config")
-            .join("gasho")
-            .join("senju.json"),
-    }
+    };
+    base.join("gasho").join("senju.json")
 }
 
 pub fn load_credentials(file: &Path) -> Result<Credentials, String> {
@@ -53,18 +58,23 @@ pub fn load_credentials(file: &Path) -> Result<Credentials, String> {
 
 pub fn save_credentials(file: &Path, c: &Credentials) -> std::io::Result<()> {
     if let Some(dir) = file.parent() {
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        let mut d = fs::DirBuilder::new();
+        d.recursive(true);
+        #[cfg(unix)]
+        d.mode(0o700);
+        d.create(dir)?;
     }
     let mut text = serde_json::to_string_pretty(c).map_err(std::io::Error::other)?;
     text.push('\n');
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(file)?;
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    o.mode(0o600);
+    let mut f = o.open(file)?;
     f.write_all(text.as_bytes())?;
-    fs::set_permissions(file, fs::Permissions::from_mode(0o600))
+    #[cfg(unix)]
+    fs::set_permissions(file, fs::Permissions::from_mode(0o600))?;
+    Ok(())
 }
 
 /// `URL.origin`: http(s)://host[:port], without the default port, the path, the query and the fragment.
@@ -208,6 +218,7 @@ mod tests {
         };
         save_credentials(&file, &c).unwrap();
         assert_eq!(load_credentials(&file).unwrap(), c);
+        #[cfg(unix)]
         assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
         let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(v["deviceId"], "d1");

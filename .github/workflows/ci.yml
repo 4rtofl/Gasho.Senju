@@ -1,0 +1,69 @@
+# SPDX-FileCopyrightText: 2026 4rtofl
+#
+# SPDX-License-Identifier: MPL-2.0
+
+# Checks every pull request and every push to main: the format and the license notices once, then the lints and the
+# tests on Linux, each a check of its own. The tests run gasho-senju on an X display of its own (Xvfb, from apt): a test
+# window is captured, clicked and typed into, with a fake Gasho server (senju/tests/x11.rs). Windows, macOS and Wayland
+# come with their parts (4rtofl/Gasho.Epic#782).
+#
+# The jobs keep their target/ with Swatinem/rust-cache: only a run on main saves it, and a pull request reads main's.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A newer push to a pull request makes its older run useless. On main, each commit gets a group of its own, so that a
+# push does not replace another's run still waiting to start.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  fmt:
+    name: fmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo fmt --all --check
+      # Every file says its copyright and license (REUSE: https://reuse.software/; REUSE.toml for the files that cannot
+      # hold a comment). In this required check, so that no ruleset changes.
+      - run: pipx run reuse==6.3.0 lint
+
+  clippy:
+    name: clippy (linux-x64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: clippy
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy --all-targets --locked -- -D warnings
+
+  test:
+    name: test (linux-x64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y xvfb
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build --all-targets --locked
+      # The X11 test sends input to the display GASHO_SENJU_TEST_DISPLAY names, and fails without one here
+      # (GASHO_SENJU_REQUIRE_X11): it is not skipped in CI.
+      - name: cargo test (on Xvfb)
+        env:
+          GASHO_SENJU_TEST_DISPLAY: ":99"
+          GASHO_SENJU_REQUIRE_X11: "1"
+        run: |
+          Xvfb :99 -screen 0 1440x900x24 -nolisten tcp &
+          for _ in $(seq 1 50); do [ -e /tmp/.X11-unix/X99 ] && break; sleep 0.1; done
+          cargo test --locked

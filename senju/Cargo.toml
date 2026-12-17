@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: 2026 4rtofl
+#
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "gasho-senju"
+description = "Shows a desktop's screens to Gasho's sessions and sends them their input, through the Gasho server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gasho-senju-core = { path = "../core" }
+tokio.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gasho-senju-x11 = { path = "../x11" }
+
+[dev-dependencies]
+base64.workspace = true
+gasho-senju-testhub = { path = "../testhub" }
+serde_json.workspace = true
+tempfile = "3"
+x11rb.workspace = true

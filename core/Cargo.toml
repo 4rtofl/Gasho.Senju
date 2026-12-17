@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: 2026 4rtofl
+#
+# SPDX-License-Identifier: MPL-2.0
+
+[package]
+name = "gasho-senju-core"
+description = "What gasho-senju does on every desktop: the connection to the Gasho server, the commands, the stop switch, coordinates, images and the record"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+futures-util.workspace = true
+gasho-protocol.workspace = true
+png.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+gasho-senju-testhub = { path = "../testhub" }
+tempfile = "3"

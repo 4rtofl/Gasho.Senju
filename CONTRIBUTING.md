@@ -15,6 +15,7 @@ main のルールセットは、PR に次のチェックを求めます。すべ
 - `fmt`（`reuse lint` も流す。下の「著作権とライセンスの表示」）
 - `clippy (linux-x64)`
 - `test (linux-x64)`（Xvfb の上の X11 の試験も流す。下の「X11 の試験」）
+- `test (linux-wayland-gnome)`・`test (linux-wayland-kde)`（コンテナーの中の GNOME と KDE の画面で、Wayland の試験を流す。下の「Wayland の試験」）
 - `clippy (windows-x64)`
 - `test (windows-x64)`（Windows のランナーの画面で、Windows の試験も流す。下の「Windows の試験」）
 - `epic-approved`（承認の要る Epic の sub PR を、その Epic の PR が承認されるまで main に入れない。[4rtofl/Gasho.Epic#894](https://github.com/4rtofl/Gasho.Epic/issues/894)）
@@ -39,6 +40,8 @@ cargo test --locked
 
 ほかの重い作業と同じ機械で流すときは、`cargo clippy` と `cargo test` に `--jobs 2` を付けると、メモリーを抑えられます。
 
+Linux で組むには、Wayland の部品のために、PipeWire の C ライブラリと clang が要ります（Debian・Ubuntu なら `sudo apt-get install libpipewire-0.3-dev clang libclang-dev`）。入れられない機械では、下の「Wayland の試験」のコンテナーの中で流します。
+
 ### X11 の試験
 
 `senju/tests/x11.rs` は、gasho-senju を実際に動かし、試験の窓を撮り、押し、日本語を打ちます。止めるスイッチ（人がマウスに触れたとき・止めるキー）で命令が断られることも確かめます。Gasho サーバーは、試験の中に置く仮のもの（`testhub/`）です。
@@ -53,6 +56,37 @@ GASHO_SENJU_TEST_DISPLAY=:99 GASHO_SENJU_REQUIRE_X11=1 cargo test --locked
 ```
 
 Xvfb を入れられない機械では、Xvfb の入ったコンテナー（`ubuntu:24.04` に `xvfb` を入れたもの）の中で、同じコマンドを流します。`GASHO_SENJU_SHOT_DIR` にフォルダーを渡すと、試験で撮った画面を PNG で残します。
+
+### Wayland の試験
+
+`senju/tests/wayland.rs` は、Wayland の画面で gasho-senju を実際に動かし、デスクトップの同意を待つこと（同意の前は `needsHuman` で命令を断る）、全画面の試験の窓を撮り、押し、ASCII の字を打ち、日本語を貼って元のクリップボードに戻すこと、止めるキーをデスクトップに頼めて（記録に `the stop key is ...`）、命令からは押せず、外から押すと止まり、もう一度押すとまた動くこと、restore token で次の起動から聞かれずに戻ることを確かめます。止めるキーは、gasho-senju のセッションではなく、試験が自分で開く RemoteDesktop のセッション（キーボードだけ）から、人のキーボードのように押します。Gasho サーバーは仮のもの（`testhub/`）です。
+
+この試験は画面に入力を送るので、`GASHO_SENJU_TEST_WAYLAND` で名前を挙げた Wayland の画面でだけ動き、`WAYLAND_DISPLAY` の画面では動きません。名前が無いときは飛ばします。CI は `GASHO_SENJU_REQUIRE_WAYLAND=1` を付けるので、飛ばさずに落ちます。
+
+画面は、コンテナーの中にだけ立てます（人の使う機械では立てない）。`wayland/tests/desktop.sh kde|gnome <コマンド>` が、セッションの D-Bus、PipeWire、コンポジター（GNOME は `gnome-shell --headless`、KDE は `kwin_wayland --virtual`）とポータルを立て、`GASHO_SENJU_TEST_WAYLAND` を付けてコマンドを流します。デスクトップの最初の同意は、実機では人が答えますが、この画面の中でだけ、試験が前もって与えます（KDE は permission store の `kde-authorized`、GNOME はポータルが同意のときに残すもの）。
+
+GNOME の画面は、次のように立てます。どれも試験の画面の中だけのもので、gasho-senju のコードには、デスクトップの問いを越える道はありません。
+
+- gnome-shell は、セッションを systemd-logind に問います。そのため、試験の画面に自分の system bus（サービスを起動しない設定）を立て、logind を python3-dbusmock の仮のもの（`--template logind`）にします
+- GNOME の GlobalShortcuts のポータルは、組み合わせを人に聞く窓を GNOME 設定（`org.gnome.Settings.GlobalShortcutsProvider`）に頼みます。試験の画面では、`wayland/tests/shortcuts-provider.py` が GNOME 設定のかわりに答え、頼まれた組み合わせを人が許した形で返します。セッションの bus は、GNOME 設定のかわりにこれを起動します（`$XDG_DATA_HOME/dbus-1/services` の .service）
+- gnome-shell は、立ち上がると overview を開きます。`desktop.sh` が、それが開いてから閉じ（`org.gnome.Shell` の `OverviewActive`）、試験の窓が画面に出るようにします。root で動くので出る知らせの帯は、試験の画面の設定（`GSETTINGS_BACKEND=keyfile`）で出さないようにします
+
+止めるキーの組み合わせを使わせてよいかの、実機での問い（GNOME は GNOME 設定の窓、KDE はシステム設定のショートカットの画面）は、この試験では確かめません。実機で確かめます（PR の「実機での確かめ方」）。KDE の画面には、システム設定が無いので、問いの画面は開きません。
+
+```sh
+docker build -t gasho-senju-wayland-test wayland/tests
+# GNOME
+docker run --rm --init -v "$PWD:/work" -w /work -e GASHO_SENJU_REQUIRE_WAYLAND=1 -e CARGO_TARGET_DIR=/work/target \
+  gasho-senju-wayland-test wayland/tests/desktop.sh gnome cargo test --locked -p gasho-senju --test wayland
+# KDE：kwin の画面の配信は OpenGL で描くので、DRM の装置を渡す（vgem の仮の装置でもよい: sudo modprobe vgem）
+docker run --rm --init --device /dev/dri -v "$PWD:/work" -w /work -e GASHO_SENJU_REQUIRE_WAYLAND=1 \
+  -e CARGO_TARGET_DIR=/work/target \
+  gasho-senju-wayland-test wayland/tests/desktop.sh kde cargo test --locked -p gasho-senju --test wayland
+```
+
+CI の `test (linux-wayland-kde)` は、`ubuntu-22.04` のランナーで流します。kwin の画面の配信は OpenGL で描くので DRM の装置が要り、CI では vgem（仮の装置）を使います。ところが Linux 6.15 から、vgem は faux のバスに載り、Debian trixie の libdrm と kwin 6.3 はそれを見つけません。`ubuntu-24.04` 以降のランナーのカーネルは、それより新しい版です。`ubuntu-22.04` のランナーが無くなったら、この job は、画面の配信の要らない所（同意を待つ・`needsHuman`）だけを確かめる形に移し、KDE で撮る・押す・貼るのは、DRM の装置のある機械のコンテナーで確かめます。必須のチェックのまま、ランナーが無くなると、すべての PR が止まるからです。
+
+`GASHO_SENJU_SHOT_DIR` にフォルダーを渡すと、試験で撮った画面を PNG で残します。CI では、artifact `wayland-gnome-shots`・`wayland-kde-shots` に置きます。試験が落ちると、`desktop.sh` が画面の記録（コンポジターとポータルの出力）の末尾を出します。
 
 ### Windows の試験
 

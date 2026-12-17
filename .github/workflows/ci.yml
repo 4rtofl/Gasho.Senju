@@ -6,7 +6,8 @@
 # tests on Linux, on Windows and on macOS, each a check of its own. The tests run gasho-senju on a desktop with a test
 # window, which is captured, clicked and typed into, with a fake Gasho server: on an X display of its own (Xvfb, from
 # apt; senju/tests/x11.rs), on the desktop of the Windows runner (senju/tests/windows.rs), and on the screen of the
-# macOS runner, as Gasho Senju.app (senju/tests/macos.rs). Wayland comes with its part (4rtofl/Gasho.Epic#782).
+# macOS runner, as Gasho Senju.app (senju/tests/macos.rs). Wayland's test runs on a desktop of its own in a container
+# (wayland/tests/Dockerfile and desktop.sh): GNOME's and KDE's, each a check (senju/tests/wayland.rs).
 #
 # The jobs keep their target/ with Swatinem/rust-cache: only a run on main saves it, and a pull request reads main's.
 name: CI
@@ -41,6 +42,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # The Wayland part reads the screen with PipeWire's C library (its bindings are made with clang).
+      - run: sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev clang libclang-dev
       - uses: Swatinem/rust-cache@v2
         with:
           key: clippy
@@ -52,7 +55,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y xvfb
+      - run: sudo apt-get update && sudo apt-get install -y xvfb libpipewire-0.3-dev clang libclang-dev
       - uses: Swatinem/rust-cache@v2
         with:
           key: test
@@ -68,6 +71,58 @@ jobs:
           Xvfb :99 -screen 0 1440x900x24 -nolisten tcp &
           for _ in $(seq 1 50); do [ -e /tmp/.X11-unix/X99 ] && break; sleep 0.1; done
           cargo test --locked
+
+  # The Wayland test, on GNOME's desktop (mutter --headless) and on KDE's (kwin_wayland --virtual), in a container: the
+  # session bus, PipeWire and the portals are its own. The first consent is given beforehand there, in the test only.
+  test-wayland:
+    name: test (linux-wayland-${{ matrix.desktop }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - desktop: gnome
+            runner: ubuntu-latest
+          # KDE's on ubuntu-22.04: kwin's screencast renders with OpenGL on a DRM device, vgem's here, and from Linux
+          # 6.15 (ubuntu-24.04's and later runners) vgem is on the faux bus, which Debian trixie's libdrm and kwin 6.3
+          # do not find. When ubuntu-22.04's runners go, this job checks only what needs no screencast (the consent
+          # waited for, needsHuman), and KDE's screencast and input are checked on a machine with a DRM device
+          # (CONTRIBUTING.md): a required check on a runner that is gone would stop every pull request.
+          - desktop: kde
+            runner: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      # kwin's screencast renders with OpenGL on a DRM device: vgem's, a virtual one (Mesa renders in software). It is
+      # in linux-modules-extra on ubuntu-22.04's runners.
+      - name: a DRM device (KDE)
+        if: matrix.desktop == 'kde'
+        run: |
+          sudo modprobe vgem || {
+            sudo apt-get update && sudo apt-get install -y "linux-modules-extra-$(uname -r)" && sudo modprobe vgem
+          }
+          uname -r
+          ls -l /dev/dri
+          for d in /sys/class/drm/card*; do echo "$d: $(cat "$d/device/uevent" | tr '\n' ' ')"; done
+      - run: docker build -t gasho-senju-wayland-test wayland/tests
+      # The Wayland test fails without its desktop here (GASHO_SENJU_REQUIRE_WAYLAND): it is not skipped in CI.
+      - name: cargo test (on the container's desktop)
+        run: |
+          mkdir -p "$RUNNER_TEMP/shots"
+          devices=""
+          [ -d /dev/dri ] && devices="--device /dev/dri"
+          docker run --rm --init $devices -v "$PWD:/work" -w /work -v "$RUNNER_TEMP/shots:/shots" \
+            -e GASHO_SENJU_REQUIRE_WAYLAND=1 -e GASHO_SENJU_SHOT_DIR=/shots -e CARGO_TARGET_DIR=/work/target \
+            -e GASHO_SENJU_KWIN_LOG="kwin_core.debug=true;kwin_scene_opengl.debug=true;kwin_wayland_backend.debug=true" \
+            -e EGL_LOG_LEVEL=debug -e LIBGL_DEBUG=verbose \
+            gasho-senju-wayland-test \
+            wayland/tests/desktop.sh ${{ matrix.desktop }} cargo test --locked -p gasho-senju --test wayland
+      # The test's screenshots, for the pull request (gh run download).
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wayland-${{ matrix.desktop }}-shots
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: ignore
 
   clippy-windows:
     name: clippy (windows-x64)

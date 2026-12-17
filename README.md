@@ -8,7 +8,7 @@ SPDX-License-Identifier: MPL-2.0
 
 [Gasho](https://github.com/4rtofl/Gasho.Epic) の gasho-senju です。GUI の機械に常駐して Gasho サーバー（gasho-hub）につながり、エージェントの求めに応じて、画面を撮り、マウスとキーボードの入力を送ります。Windows・macOS・Linux（X11 と Wayland）で動かします。
 
-**作り始めたところです。** 今は Linux（X11）と Windows で動きます。設計と進め方は [4rtofl/Gasho.Epic#782](https://github.com/4rtofl/Gasho.Epic/issues/782) にあります。
+**作り始めたところです。** 今は Linux（X11 と Wayland）・Windows・macOS で動きます。設計と進め方は [4rtofl/Gasho.Epic#782](https://github.com/4rtofl/Gasho.Epic/issues/782) にあります。
 
 ## しくみ
 
@@ -31,6 +31,44 @@ target/release/gasho-senju run
 - 人がマウスかキーボードに触れると、止まります。止めるキー（`Ctrl+Alt+Shift+S`。`--stop-key` で変えられる）でも止まり、止まっているときに人が押すと、また動きます。止まっているあいだ、命令はすべて断ります
 - 主な画面の右上に、gasho-senju の印（小さな四角）を出します。緑は命令を待っている、青は命令をこなしている、赤は止まっている、橙は人の操作を待っている、灰色は Gasho サーバーにつながっていない、です（`--no-mark` で出さない）
 - 日本語など、キーボードに無い字は、空いたキーに一時的に割り当てて、100 ms の間隔で打ちます
+
+## 使い方（Linux・Wayland）
+
+GNOME 45 以降（mutter と xdg-desktop-portal-gnome）と、KDE Plasma 6.1 以降（kwin と xdg-desktop-portal-kde）で動きます。画面は xdg-desktop-portal の ScreenCast と PipeWire で撮り、入力は RemoteDesktop のポータルで送ります。wlroots の系統（Sway など）は、RemoteDesktop のポータルが無いので対象外です（起動すると、理由を出して終わります）。
+
+```sh
+# 組み立てには、PipeWire の C ライブラリと clang が要る（Debian・Ubuntu なら）
+sudo apt-get install libpipewire-0.3-dev clang libclang-dev
+cargo build --release --locked
+target/release/gasho-senju register --server http://<Gasho サーバー>:7740 --code <コード>
+# デスクトップのセッションの中で動かす（Ctrl+C で終わる）
+target/release/gasho-senju run
+```
+
+- X11 と Wayland は、起動したセッションで決まります。`XDG_SESSION_TYPE` が `wayland` で `WAYLAND_DISPLAY` があれば Wayland、`x11` で `DISPLAY` があれば X11 です。`XDG_SESSION_TYPE` が無いとき（それを持たないシェルから起動したとき）は、`WAYLAND_DISPLAY` があれば Wayland、無くて `DISPLAY` があれば X11 です。`--desktop x11|wayland` か `--display` で、ほかを選べます。Wayland のセッションの `DISPLAY`（Xwayland）を X11 で使うと、Xwayland の窓しか見えず、押せません
+- 起動すると、`~/.local/share/applications/local.gasho.senju.desktop`（`$XDG_DATA_HOME`）を置き、ポータルにアプリの ID `local.gasho.senju` で名乗ります。デスクトップの問いと、共有中の表示には、この名前（Gasho Senju）が出ます
+- 登録と記録の置き場は、X11 と同じです。ほかに、デスクトップの同意の restore token を `~/.local/state/gasho/senju-wayland.token`（`$XDG_STATE_HOME`）に残します（その人だけが読める）
+
+### Wayland の同意と、gasho-senju が越えないもの
+
+- 初めて起動すると、デスクトップが、gasho-senju に画面を見せて入力させてよいかを人に聞きます（GNOME は「リモートデスクトップ」の、KDE は「リモート コントロール」の問いの窓）。人が答えるまで、gasho-senju は「人の操作が要る」として命令を断り、人を呼びます（`needsHuman`）。gasho-senju は、この問いを越えません
+- 人が許すと、gasho-senju は restore token を残し、次の起動からは聞かれずに戻ります（ポータルの `persist_mode` 2：人が取り消すまで）。もう一度聞かせるときは、token のファイルを消して起動し直します
+- 人が断ると、命令を断ったままになります。許すときは、人が gasho-senju を起動し直して、問いに答えます
+- 画面がロックされているあいだも、「人の操作が要る」として命令を断ります
+- 止めるキー（`Ctrl+Alt+Shift+S`。`--stop-key` で変えられる）は、デスクトップの GlobalShortcuts のポータルに頼みます（GNOME 48 以降と KDE Plasma 6）。押すと止まり、止まっているあいだ命令をすべて断り、もう一度押すとまた動きます。初めて頼むとき、デスクトップがその組み合わせを使わせてよいかを人に聞きます（GNOME は GNOME 設定の窓、KDE はシステム設定のショートカットの画面）。人は、ほかの組み合わせを選べます。そのときは、選ばれた組み合わせが止めるキーになり、gasho-senju はそれを記録に書きます（`the stop key is ...`）。次からは、デスクトップが覚えた組み合わせを使います
+- GlobalShortcuts のポータルが無いデスクトップ（GNOME 45〜47、古いポータル）や、人が組み合わせを断ったときは、止めるキーはありません。その理由を記録に書き、かわりに、次の「共有を止める」で止めます
+- GNOME 48.0 の xdg-desktop-portal-gnome は、組み合わせを結べたときにも「失敗」と答えることがあります（上流の 27511907 で直りました）。そのときは、結ばれた組み合わせをポータルに問い直して使います
+- デスクトップは、共有中であることを出します（GNOME は上のバーの印、KDE は通知）。人がそこで共有を止めると、gasho-senju は止まり、起動し直すまで、命令をすべて断ります
+- 撮る絵には、矢印（ポインター）を入れないよう、ポータルに頼みます（ScreenCast の cursor mode を Hidden）。ただ、KDE は、頼んでも絵に矢印が入ることがあります。試験の画面（kwin の仮の出力）では入りました。そのときは、エージェントの見る絵に、矢印の形が写ります（X11 の絵には入りません）
+- Wayland には、ほかのプログラムが全体の入力を見る仕組みがありません。そのため、人がマウスやキーボードに触れたら止まる働きはありません。印も出しません
+
+### Wayland で日本語を打つ
+
+ASCII の字（と改行・タブ）は、キーとして送ります。日本語など、キーボードに無い字を含む文は、クリップボードに置いて `Ctrl+V` で貼り、貼ったあとで、元のクリップボードの中身（すべての型）に戻します。キーとして送らないのは、GNOME の RemoteDesktop が、キーボードの配列に無い字（Unicode の keysym）をまだ送れないからです。
+
+- クリップボードには、Wayland の wl_data_device で置きます。Wayland では、フォーカスのある窓しかクリップボードを変えられないので、置くときと戻すときに一瞬だけ、1×1 の透明な窓を出してフォーカスを取ります（`wl-copy` と同じ形）。そのあと、フォーカスは前の窓に戻ります
+- ポータルの Clipboard（RemoteDesktop の上のクリップボード）は使いません。KDE Plasma 6.3 には、まだ無いからです
+- `Ctrl+V` で貼れない所（`Ctrl+Shift+V` で貼る端末など）には、日本語を打てません
 
 ## 使い方（Windows）
 
@@ -121,6 +159,7 @@ macos/scripts/notarize.sh "dist/Gasho Senju.app" dist/gasho-senju-macos.zip   # 
 
 - `core/`：どの OS でも同じところ。Gasho サーバーとのつなぎ（登録・WebSocket・つなぎ直し）、命令、止めるスイッチ、「人の操作が要る」の状態、座標の換算、画像、記録
 - `x11/`：X11 の部品。RandR で画面を、GetImage で撮り、XTest で送り、XInput2 で人の入力を見分ける
+- `wayland/`：Wayland の部品。xdg-desktop-portal の RemoteDesktop と ScreenCast（D-Bus。ashpd）で同意を得て入力を送り、PipeWire で撮り、日本語は wl_data_device のクリップボードから貼る。止めるキーは GlobalShortcuts のポータルに頼む。`wayland/tests/` に試験の画面（コンテナーの中の GNOME と KDE）
 - `windows/`：Windows の部品。DXGI Desktop Duplication で撮り、SendInput で送り、低レベルのフックで人の入力を見分ける。止めるキーはホットキー、印は通知領域のアイコン
 - `macos/`：macOS の部品。ScreenCaptureKit で撮り、CGEventPost で送り、event tap で人の入力と止めるキーを見分ける。印はメニューバー。`macos/scripts/` に .app の組み立て・署名・公証、`macos/ci/` に CI の試験の準備
 - `senju/`：実行ファイル `gasho-senju`

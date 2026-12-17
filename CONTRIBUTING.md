@@ -15,9 +15,6 @@ main のルールセットは、PR に次のチェックを求めます。すべ
 - `fmt`（`reuse lint` も流す。下の「著作権とライセンスの表示」）
 - `clippy (linux-x64)`
 - `test (linux-x64)`（Xvfb の上の X11 の試験も流す。下の「X11 の試験」）
-- `test (linux-wayland-gnome)`・`test (linux-wayland-kde)`（コンテナーの中の GNOME と KDE の画面で、Wayland の試験を流す。下の「Wayland の試験」）
-- `clippy (windows-x64)`
-- `test (windows-x64)`（Windows のランナーの画面で、Windows の試験も流す。下の「Windows の試験」）
 - `epic-approved`（承認の要る Epic の sub PR を、その Epic の PR が承認されるまで main に入れない。[4rtofl/Gasho.Epic#894](https://github.com/4rtofl/Gasho.Epic/issues/894)）
   - 承認の要る Epic（Epic の bot が、その Epic の PR に承認を求めるもの）の sub PR では、Epic の PR が承認されるまで pending のままです。承認されると、Epic の bot が success にします
   - ほかの PR（承認の要らない Epic の sub PR、sub PR でない PR）には、Gasho.Epic の sub PR の bot（Gasho Triage の App。`.github/workflows/sub-pr-auto-merge.yml`）が、すぐ success を付けます
@@ -25,22 +22,62 @@ main のルールセットは、PR に次のチェックを求めます。すべ
   - 判定と付け方は、[Gasho.Epic の README の「sub PR の自動マージ」](https://github.com/4rtofl/Gasho.Epic/blob/main/README.md#承認の要る-epic-の-sub-prepic-approved)にあります
   - Gasho.Senju には、Gasho Triage の App がまだ入っていません。そのため今は、承認の要らない PR にも success が付かず、`epic-approved` で止まります。App が入るまで、ルールセットはこのチェックの出どころ（GitHub App）を限っていません
 
+ほかに、次のチェックが PR で流れます。今は必須ではありません。ルールセットに足すかは、積んだ sub PR が main に入ったあとで決めます。
+
+- `test (linux-wayland-gnome)`・`test (linux-wayland-kde)`（コンテナーの中の GNOME と KDE の画面で、Wayland の試験を流す。下の「Wayland の試験」）
+- `clippy (windows-x64)`
+- `test (windows-x64)`（Windows のランナーの画面で、Windows の試験も流す。下の「Windows の試験」）
+- `clippy (darwin-arm64)`
+- `test (darwin-arm64)`（macOS のランナーの画面で、macOS の試験も流す。下の「macOS の試験」）
+- `scripts`（`ci.yml`。リリースのスクリプト `scripts/*.ts` の試験。`node --test scripts/*.test.ts`）
+- `build (linux-x64)`（`build.yml`。すべての PR で、linux-x64 をリリースと同じ形で組む。下の「バイナリを受け取る」）
+- `run (linux-x64, <image>)`（`build.yml`。組んだものを、Ubuntu 22.04・24.04、Debian 12・13、Fedora、Arch Linux のコンテナーで、PipeWire のライブラリだけを入れて起動する）
+- `native (darwin-arm64)`・`native (linux-x64)`・`native (windows-x64)`・`pack`（`release.yml` の試し。`release.yml`・`scripts/`・`macos/scripts/` を変えた PR だけ。下の「リリース」）
+
 必須のチェックや、下の「手元で確かめる」のコマンドを変えたときは、このファイルを同じ PR で直します。[Gasho.Epic の CONTRIBUTING.md](https://github.com/4rtofl/Gasho.Epic/blob/main/CONTRIBUTING.md) の必須のチェックの表も、同じ親の Issue の中で直します（[この決まりを変えるとき](https://github.com/4rtofl/Gasho.Epic/blob/main/CONTRIBUTING.md#この決まりを変えるとき)）。
 
 ## 手元で確かめる
 
-PR を出す前に、次を流します。
+PR を出す前に、手元で流すのは次の軽い確かめだけです（[Gasho.Epic の CONTRIBUTING.md の「ビルドと試験」](https://github.com/4rtofl/Gasho.Epic/blob/main/CONTRIBUTING.md#ビルドと試験)、[4rtofl/Gasho.Epic#860](https://github.com/4rtofl/Gasho.Epic/issues/860)）。
 
 ```sh
 cargo fmt --all --check
 pipx run reuse==6.3.0 lint
-cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked
+node --test scripts/*.test.ts      # リリースのスクリプトを変えたとき（Node.js 24）
 ```
 
-ほかの重い作業と同じ機械で流すときは、`cargo clippy` と `cargo test` に `--jobs 2` を付けると、メモリーを抑えられます。
+`cargo build`・`cargo clippy`・`cargo test` は手元で流さず、PR の CI（上の「必須のチェック」と、その下の並びのもの）に任せます。下の X11・Wayland・Windows・macOS の試験も、CI が流します。落ちたら、次で読んで直します。
 
-Linux で組むには、Wayland の部品のために、PipeWire の C ライブラリと clang が要ります（Debian・Ubuntu なら `sudo apt-get install libpipewire-0.3-dev clang libclang-dev`）。入れられない機械では、下の「Wayland の試験」のコンテナーの中で流します。
+```sh
+gh pr checks <PR の番号> -R 4rtofl/Gasho.Senju
+gh run view <run の ID> -R 4rtofl/Gasho.Senju --log-failed
+```
+
+試す前にマージされたくないときは、Draft の PR（`gh pr create --draft`）で CI を回します。sub PR の自動マージは Draft を対象にしませんが、CI の `pull_request` は Draft でも走ります。手元でビルドし、試験を流すのは、利用者が頼んだときと、GitHub Actions が使えないときだけです。下の試験の節の流し方は、そのときのためのものです。
+
+そのとき Linux で組むには、Wayland の部品のために、PipeWire の C ライブラリと clang が要ります（Debian・Ubuntu なら `sudo apt-get install libpipewire-0.3-dev clang libclang-dev`）。入れられない機械では、下の「Wayland の試験」のコンテナーの中で流します。
+
+### バイナリを受け取る
+
+できたバイナリが要るとき（画面を撮る、動きを確かめる）は、手元でビルドせず、GitHub Actions の `build.yml`（`Build`）にブランチの linux-x64 の release ビルドを作らせ、Artifact `build-linux-x64` を受け取ります（[4rtofl/Gasho.Epic#860](https://github.com/4rtofl/Gasho.Epic/issues/860)）。
+
+| ビルドの workflow | Artifact | 中身 |
+|---|---|---|
+| `build.yml`（`Build`） | `build-linux-x64` | `gasho-senju`（linux-x64 の release ビルド。リリースと同じく `ubuntu:22.04` のコンテナーで組み、glibc 2.35 以降と `libpipewire-0.3.so.0` で動く） |
+
+Artifact には `gasho-senju` だけが入り、7 日で消えます。linux-x64 だけで、ほかの OS は選べません（macOS と Windows のものは、下の「リリース」の試しの Artifact `release` にあります）。ブランチは push してから流します。PR を出したブランチなら、PR の `build (linux-x64)` の run の Artifact も同じものです。
+
+```sh
+branch=feat/123-example
+gh workflow run build.yml -R 4rtofl/Gasho.Senju --ref "$branch"
+# run が一覧に出るまで数秒かかる。空なら、おいてから流し直す
+run=$(gh run list -R 4rtofl/Gasho.Senju --workflow build.yml --branch "$branch" --event workflow_dispatch --limit 1 --json databaseId -q '.[0].databaseId')
+gh run watch "$run" -R 4rtofl/Gasho.Senju --exit-status
+gh run download "$run" -R 4rtofl/Gasho.Senju -n build-linux-x64 -D build-linux-x64
+chmod +x build-linux-x64/gasho-senju   # Artifact では実行の権限が落ちる
+```
+
+`workflow_dispatch` は、`build.yml` が main に入るまで使えません。それまでは、PR の run の Artifact を受け取ります（`gh run download <run> -R 4rtofl/Gasho.Senju -n build-linux-x64 -D build-linux-x64`）。
 
 ### X11 の試験
 
@@ -48,7 +85,7 @@ Linux で組むには、Wayland の部品のために、PipeWire の C ライブ
 
 この試験は画面に入力を送るので、`GASHO_SENJU_TEST_DISPLAY` で名前を挙げた X の画面（Xvfb）でだけ動き、`DISPLAY` の画面では動きません。名前が無いときは飛ばします。CI は `GASHO_SENJU_REQUIRE_X11=1` を付けるので、飛ばさずに落ちます。
 
-Xvfb のある機械では、次のように流します（Ubuntu なら `sudo apt-get install xvfb`）。
+CI の `test (linux-x64)` が、Xvfb を立ててこの試験を流します。手元で流すのは、利用者が頼んだときと、GitHub Actions が使えないときだけです（上の「手元で確かめる」）。そのとき、Xvfb のある機械では、次のように流します（Ubuntu なら `sudo apt-get install xvfb`）。
 
 ```sh
 Xvfb :99 -screen 0 1440x900x24 -nolisten tcp &
@@ -62,6 +99,8 @@ Xvfb を入れられない機械では、Xvfb の入ったコンテナー（`ubu
 `senju/tests/wayland.rs` は、Wayland の画面で gasho-senju を実際に動かし、デスクトップの同意を待つこと（同意の前は `needsHuman` で命令を断る）、全画面の試験の窓を撮り、押し、ASCII の字を打ち、日本語を貼って元のクリップボードに戻すこと、止めるキーをデスクトップに頼めて（記録に `the stop key is ...`）、命令からは押せず、外から押すと止まり、もう一度押すとまた動くこと、restore token で次の起動から聞かれずに戻ることを確かめます。止めるキーは、gasho-senju のセッションではなく、試験が自分で開く RemoteDesktop のセッション（キーボードだけ）から、人のキーボードのように押します。Gasho サーバーは仮のもの（`testhub/`）です。
 
 この試験は画面に入力を送るので、`GASHO_SENJU_TEST_WAYLAND` で名前を挙げた Wayland の画面でだけ動き、`WAYLAND_DISPLAY` の画面では動きません。名前が無いときは飛ばします。CI は `GASHO_SENJU_REQUIRE_WAYLAND=1` を付けるので、飛ばさずに落ちます。
+
+CI の `test (linux-wayland-gnome)`・`test (linux-wayland-kde)` が、下のコンテナーの画面でこの試験を流します。手元で流すのは、利用者が頼んだときと、GitHub Actions が使えないときだけです（上の「手元で確かめる」）。
 
 画面は、コンテナーの中にだけ立てます（人の使う機械では立てない）。`wayland/tests/desktop.sh kde|gnome <コマンド>` が、セッションの D-Bus、PipeWire、コンポジター（GNOME は `gnome-shell --headless`、KDE は `kwin_wayland --virtual`）とポータルを立て、`GASHO_SENJU_TEST_WAYLAND` を付けてコマンドを流します。デスクトップの最初の同意は、実機では人が答えますが、この画面の中でだけ、試験が前もって与えます（KDE は permission store の `kde-authorized`、GNOME はポータルが同意のときに残すもの）。
 
@@ -92,7 +131,7 @@ CI の `test (linux-wayland-kde)` は、`ubuntu-22.04` のランナーで流し�
 
 `senju/tests/windows.rs` は、Windows の画面で gasho-senju を実際に動かし、最前面の試験の窓を撮り、押し、edit の欄に日本語（と、BMP の外の字）を打ちます。止めるスイッチ（人がマウスに触れたとき・止めるキー）で命令が断られることも確かめます。X11 の試験と同じく、Gasho サーバーは仮のもの（`testhub/`）です。
 
-この試験は、その機械の画面に入力を送るので、`GASHO_SENJU_TEST_WINDOWS=1` のときだけ動き、無いときは飛ばします。CI の `test (windows-x64)` は、GitHub の Windows のランナーの画面で流します。手元の Windows で流すときは、試験のあいだ（30 秒ほど）マウスとキーボードに触れないでください。触れると、gasho-senju が人の操作とみなして止まり、試験が落ちます。
+この試験は、その機械の画面に入力を送るので、`GASHO_SENJU_TEST_WINDOWS=1` のときだけ動き、無いときは飛ばします。CI の `test (windows-x64)` は、GitHub の Windows のランナーの画面で流します。手元で流すのは、利用者が頼んだときと、GitHub Actions が使えないときだけです（上の「手元で確かめる」）。手元の Windows で流すときは、試験のあいだ（30 秒ほど）マウスとキーボードに触れないでください。触れると、gasho-senju が人の操作とみなして止まり、試験が落ちます。
 
 ```powershell
 $env:GASHO_SENJU_TEST_WINDOWS = "1"
@@ -109,7 +148,7 @@ Linux から Windows の target の型だけを確かめるときは、`rustup t
 
 試験の前に、`macos/ci/prepare-test.sh <dir>` が、`target/debug/gasho-senju` から 2 つの .app を作って署名し（`APPLE_DEVELOPER_ID_P12` も `GASHO_SENJU_SIGNING_P12` も無いときは、その場で作った証明書で）、置き場を `GASHO_SENJU_MACOS_APP=…`・`GASHO_SENJU_MACOS_WINDOW=…` の行で出します。この 2 つが無いときは試験を飛ばし、CI の `test (darwin-arm64)` は `GASHO_SENJU_REQUIRE_MACOS=1` で、飛ばさずに落とします。
 
-2 つの .app には、画面収録とアクセシビリティの許可が要ります。CI では、`macos/ci/grant-tcc.sh` が、試験の準備としてだけ、macOS の許可の記録（TCC.db）に書きます（GitHub の macOS のランナーで、`GITHUB_ACTIONS=true` のときだけ動く）。手元の Mac では、このスクリプトは使わず、人がシステム設定で 2 つの .app を許します。試験のあいだ（1 分ほど）は、マウスとキーボードに触れないでください。
+2 つの .app には、画面収録とアクセシビリティの許可が要ります。CI では、`macos/ci/grant-tcc.sh` が、試験の準備としてだけ、macOS の許可の記録（TCC.db）に書きます（GitHub の macOS のランナーで、`GITHUB_ACTIONS=true` のときだけ動く）。CI の `test (darwin-arm64)` が、この準備をしてこの試験を流します。手元で流すのは、利用者が頼んだときと、GitHub Actions が使えないときだけです（上の「手元で確かめる」）。手元の Mac では、このスクリプトは使わず、人がシステム設定で 2 つの .app を許します。試験のあいだ（1 分ほど）は、マウスとキーボードに触れないでください。
 
 ```sh
 cargo build --all-targets --locked
@@ -125,6 +164,28 @@ GASHO_SENJU_REQUIRE_MACOS=1 cargo test --locked --test macos
 GitHub の macOS の arm64 のランナーが足りないと、job が取り消されます（"not acquired by Runner"）。そのときはコードを変えず、流し直します。
 
 Linux から macOS の target の型だけを確かめるときは、`rustup target add aarch64-apple-darwin` のあとで `cargo clippy --target aarch64-apple-darwin` を流します。Windows と同じく、TLS の依存（aws-lc-sys）は Linux の上では組めないので、TLS の feature を外した写しで流します。.app を作る・署名する・試すのは、CI の macOS で行います。
+
+## リリース
+
+リリースの決まり（Gasho.Epic の main の gitlink からだけ出すこと、版の系列）は [Gasho.Epic の CONTRIBUTING.md](https://github.com/4rtofl/Gasho.Epic/blob/main/CONTRIBUTING.md) に、動きの細かいところは [README の「リリース」](README.md#リリース)にあります。ここには、このリポジトリで要るものを書きます。
+
+- タグ：`senju-v<版>`（例：`senju-v1.93.0`）。`scripts/release.ts` が gitlink のコミットに打ち、タグだけを push します。手で打たず、版も手で上げません
+- 成果物：`gasho-senju-darwin-arm64.zip`（`Gasho Senju.app`）・`gasho-senju-linux-x64.tar.gz`（`gasho-senju`）・`gasho-senju-windows-x64.zip`（`gasho-senju.exe`）・`manifest.json`、それぞれの attestation
+- 起動：4rtofl/Gasho.Epic の Worker（`infra/release-trigger`）が、15 分ごとに `release.yml` を `workflow_dispatch` で起動します。手でも起動できます
+- Actions の secret（macOS の署名と公証。1 つでも無いと macOS の job が落ち、リリースは出ない。自分で署名したものは出さない）：`APPLE_DEVELOPER_ID_P12`・`APPLE_DEVELOPER_ID_PASSWORD`・`APPLE_TEAM_ID`・`APPLE_NOTARY_KEY`・`APPLE_NOTARY_KEY_ID`・`APPLE_NOTARY_ISSUER_ID`。中身は [README の「macOS の署名と公証の secret」](README.md#macos-の署名と公証の-secret)にあります
+- Actions の変数：`SENJU_PRERELEASE`（`true` の間は pre-release として公開する）
+- Windows のものは署名しません（Gasho.GPUI と同じ）
+- linux-x64 は `ubuntu:22.04` のコンテナーで組み（glibc 2.35）、そこで SPA のヘッダーだけを差し替えます（`scripts/linux-deps.sh`）
+  - なぜ：クレート libspa 0.10.1 が、Ubuntu 22.04 の SPA のヘッダー（PipeWire 0.3.48）に無いもの（`spa_meta_first`・`spa_meta_region_is_valid`、`spa_video_info_raw` の `flags`）を、feature で切らずに使い、組めないため。SPA はヘッダーだけなので、動かすときに要るもの（`libpipewire-0.3.so.0` 0.3.48 以降）は変わらない
+  - どの版：Ubuntu 24.04（noble のリリースの pocket）の `libspa-0.2-dev` 1.0.5-1。deb の SHA-256 をスクリプトに書いて確かめる。`libpipewire` のライブラリとヘッダーは 22.04 の 0.3.48 のまま
+  - いつ外せるか：libspa のクレートが 0.3.48 のヘッダーで組めるように直ったとき、またはリリースが Ubuntu 22.04 を外すとき（そのときは Ubuntu 24.04 か Debian 13 で、差し替えずに組む）。外すときは、`scripts/linux-deps.sh` と、README とこのファイルの、この件の行を消す
+  - 確かめ：`build.yml` の `run (linux-x64, <image>)` が、22.04 の素の libpipewire 0.3.48 と、PipeWire 1.x の Ubuntu 24.04・Debian 13 などで起動する。撮る所は CI では確かめられない（CI の Wayland の試験は、コンテナーで別に組んだものを使う）ので、リリースの形のものを Wayland のデスクトップで動かして確かめる
+
+`release.yml` は main に入るまで手で流せないので、`release.yml`・`scripts/`・`macos/scripts/` を変えた PR では、試しとして流れます。3 つの OS で組んで詰め、本当のリリースと同じ確かめをして、Artifact `release` に置きます。権限は読むだけで、タグ・リリース・attestation を作らず、secret も使いません（`Gasho Senju.app` は使い捨ての証明書で署名し、公証しない）。リリースのスクリプトを変えたら、この試しが通ることを PR で確かめます。
+
+```sh
+gh run download <run> -R 4rtofl/Gasho.Senju -n release -D release   # 試しの成果物
+```
 
 ## 著作権とライセンスの表示
 

@@ -439,7 +439,13 @@ impl Client {
     }
 
     fn set_source(&mut self, content: Content) -> Result<ObjectId, String> {
-        let device = self.device()?;
+        if self.state.finished {
+            return Err("the compositor invalidated the data-control device".into());
+        }
+        let device = self
+            .device
+            .as_ref()
+            .ok_or_else(|| "the data-control device is no longer available".to_string())?;
         let qh = self.queue.handle();
         let source = match &self.manager {
             Manager::Ext(m) => Source::Ext(m.create_data_source(&qh, ())),
@@ -449,9 +455,9 @@ impl Client {
             source.offer(mime.clone());
         }
         let id = source.id();
+        device.set_selection(Some(&source));
         self.state.sources.insert(id.clone(), content);
         self.state.owner = Some(id.clone());
-        device.set_selection(Some(&source));
         self.conn.flush().map_err(|e| e.to_string())?;
         self.queue.roundtrip(&mut self.state).map_err(|e| e.to_string())?;
         Ok(id)
@@ -516,7 +522,13 @@ impl Client {
         if pasting.is_some() && self.state.owner != pasting {
             return Ok(());
         }
-        let device = self.device()?;
+        if self.state.finished {
+            return Err("the compositor invalidated the data-control device".into());
+        }
+        let device = self
+            .device
+            .as_ref()
+            .ok_or_else(|| "the data-control device is no longer available".to_string())?;
         if saved.is_empty() {
             device.set_selection(None);
             self.state.owner = None;

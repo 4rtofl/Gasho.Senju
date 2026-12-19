@@ -203,6 +203,8 @@ pub(crate) fn typeable(c: char) -> bool {
 }
 
 /// Returns whether the desktop exposes usable `RemoteDesktop` and `ScreenCast` portals.
+/// Queries D-Bus directly with a private connection instead of `ashpd` so dropping this temporary runtime never
+/// poisons `ashpd`'s process-global cached connection.
 pub fn has_remote_desktop() -> bool {
     let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -213,10 +215,25 @@ pub fn has_remote_desktop() -> bool {
         return false;
     };
     rt.block_on(async {
-        matches!(
-            tokio::time::timeout(Duration::from_secs(3), portal::check()).await,
-            Ok(Ok(()))
-        )
+        let probe = async {
+            let conn = ashpd::zbus::Connection::session().await.ok()?;
+            for iface in [
+                "org.freedesktop.portal.RemoteDesktop",
+                "org.freedesktop.portal.ScreenCast",
+            ] {
+                conn.call_method(
+                    Some("org.freedesktop.portal.Desktop"),
+                    "/org/freedesktop/portal/desktop",
+                    Some("org.freedesktop.DBus.Properties"),
+                    "Get",
+                    &(iface, "version"),
+                )
+                .await
+                .ok()?;
+            }
+            Some(())
+        };
+        matches!(tokio::time::timeout(Duration::from_secs(3), probe).await, Ok(Some(())))
     })
 }
 

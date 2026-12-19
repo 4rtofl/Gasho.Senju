@@ -171,6 +171,41 @@ fn shot(name: &str, r: Option<RECT>) {
     eprintln!("{name}: {ok:?}");
 }
 
+/// Keeps the corner of the notification area, three times larger: gasho-senju's icon, put on the taskbar as the person
+/// does in Settings (Windows keeps a new icon among the hidden ones at first).
+fn shot_tray(name: &str) {
+    let Ok(dir) = std::env::var("GASHO_SENJU_SHOT_DIR") else {
+        return;
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+    let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let (w, h) = (sw.min(360), sh.min(48));
+    let path = PathBuf::from(&dir).join(format!("{name}.png"));
+    let script = format!(
+        "Get-ChildItem 'HKCU:\\Control Panel\\NotifyIconSettings' -ErrorAction SilentlyContinue | \
+         Where-Object {{ (Get-ItemProperty $_.PSPath).ExecutablePath -like '*gasho-senju.exe' }} | \
+         ForEach-Object {{ Set-ItemProperty $_.PSPath IsPromoted 1 -Type DWord }}; \
+         Start-Sleep -Milliseconds 1500; \
+         Add-Type -AssemblyName System.Drawing; \
+         $s = New-Object System.Drawing.Bitmap {w}, {h}; \
+         [System.Drawing.Graphics]::FromImage($s).CopyFromScreen({l}, {t}, 0, 0, $s.Size); \
+         $b = New-Object System.Drawing.Bitmap ({w} * 3), ({h} * 3); \
+         $g = [System.Drawing.Graphics]::FromImage($b); \
+         $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::NearestNeighbor; \
+         $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::Half; \
+         $g.DrawImage($s, 0, 0, ({w} * 3), ({h} * 3)); \
+         $b.Save('{p}', [System.Drawing.Imaging.ImageFormat]::Png)",
+        l = sw - w,
+        t = sh - h,
+        p = path.display()
+    );
+    let ok = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .status()
+        .map(|s| s.success());
+    eprintln!("{name}: {ok:?}");
+}
+
 fn set_text(form: HWND, id: i32, text: &str) {
     let item = unsafe { GetDlgItem(Some(form), id) }.unwrap();
     let text = wide(text);
@@ -337,6 +372,7 @@ async fn double_clicked_it_registers_stays_in_the_tray_and_its_menu_changes_the_
     let status = conn.status().await;
     assert_eq!(status["stopped"], false, "{status}");
     assert_eq!(hub.hellos().len(), 2);
+    shot_tray("tray-4-icon");
 
     // The icon's menu.
     let tray = until("the hidden window", || {
@@ -374,6 +410,9 @@ async fn double_clicked_it_registers_stays_in_the_tray_and_its_menu_changes_the_
         let menu = open_menu(tray, pid);
         pick(menu, index);
         until(key, || (settings(&settings_file)[key] == false).then_some(()));
+        if key == "mark" {
+            shot_tray("tray-7-icon-without-mark");
+        }
     }
     let menu = open_menu(tray, pid);
     pick(menu, AT_LOGON);

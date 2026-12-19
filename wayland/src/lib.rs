@@ -18,6 +18,7 @@
 #![cfg(target_os = "linux")]
 pub mod capture;
 pub mod clipboard;
+pub mod hyprland;
 pub mod portal;
 
 use std::path::PathBuf;
@@ -86,12 +87,12 @@ const DENIED: &str = "デスクトップの問いで、gasho-senju に画面を�
 const ENDED: &str =
     "人がデスクトップで画面の共有を止めました。また使わせるときは、人が gasho-senju を起動し直してください。";
 /// What the desktop shows the person of the stop key.
-const STOP_DESCRIPTION: &str = "gasho-senju を止める（止まっているときは、また動かす）";
+pub(crate) const STOP_DESCRIPTION: &str = "gasho-senju を止める（止まっているときは、また動かす）";
 /// The stop key pressed this soon after gasho-senju's own input may be that input's doing: it stops, but does not
 /// start again.
-const OWN_INPUT: Duration = Duration::from_millis(500);
+pub(crate) const OWN_INPUT: Duration = Duration::from_millis(500);
 
-const LOCKED: &str = "画面がロックされています。人が画面のロックを解いてください。";
+pub(crate) const LOCKED: &str = "画面がロックされています。人が画面のロックを解いてください。";
 
 struct Inner {
     rt: tokio::runtime::Runtime,
@@ -135,7 +136,7 @@ fn desktop_file(exe: &str) -> String {
 }
 
 /// Puts gasho-senju's .desktop file in place, unless it is there as it should be.
-fn put_desktop_file() -> std::result::Result<(), String> {
+pub(crate) fn put_desktop_file() -> std::result::Result<(), String> {
     let Some(dir) = data_home().map(|d| d.join("applications")) else {
         return Err("no HOME".into());
     };
@@ -197,8 +198,16 @@ fn displays_of(streams: &[StreamInfo], frame_size: impl Fn(u32) -> Option<(u32, 
 }
 
 /// Characters typed as keys: the keyboard has these everywhere. A text with any other is pasted.
-fn typeable(c: char) -> bool {
+pub(crate) fn typeable(c: char) -> bool {
     matches!(c, ' '..='~' | '\n' | '\t' | '\r')
+}
+
+/// Returns whether the desktop exposes usable `RemoteDesktop` and `ScreenCast` portals.
+pub fn has_remote_desktop() -> bool {
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+        return false;
+    };
+    rt.block_on(portal::check()).is_ok()
 }
 
 impl Wayland {
@@ -612,7 +621,11 @@ impl Platform for Wayland {
 
 /// The stop key the desktop gave (`got`: what it says its keys are, or why there is none), and what the record says
 /// of it. Without one, the person stops gasho-senju by ending the desktop's sharing (the core's Event::Stop).
-fn stop_key_given(asked: &Combo, trigger: &str, got: std::result::Result<&str, &str>) -> (Option<Combo>, String) {
+pub(crate) fn stop_key_given(
+    asked: &Combo,
+    trigger: &str,
+    got: std::result::Result<&str, &str>,
+) -> (Option<Combo>, String) {
     match got {
         Ok(said) => {
             let combo = combo_of_trigger(said);
@@ -633,7 +646,7 @@ fn stop_key_given(asked: &Combo, trigger: &str, got: std::result::Result<&str, &
 }
 
 /// The keys as the shortcuts specification writes a trigger ("CTRL+ALT+SHIFT+s"), for the GlobalShortcuts portal.
-fn trigger_of(combo: &Combo) -> std::result::Result<String, String> {
+pub(crate) fn trigger_of(combo: &Combo) -> std::result::Result<String, String> {
     let mut parts = Vec::new();
     for k in combo {
         parts.push(match k {

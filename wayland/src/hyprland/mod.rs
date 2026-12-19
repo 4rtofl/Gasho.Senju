@@ -567,6 +567,14 @@ impl Inner {
 
 fn stop_key_note(asked: &Combo, trigger: &str, got: std::result::Result<&str, &str>) -> (Option<Combo>, String) {
     match got {
+        Ok(said) if said.trim().is_empty() => (
+            Some(asked.clone()),
+            format!(
+                "the stop key is {trigger} (the desktop returned no trigger description; bind `global, {}:{}` in Hyprland)",
+                crate::APP_ID,
+                portal::STOP_SHORTCUT
+            ),
+        ),
         Ok(said) => crate::stop_key_given(asked, trigger, Ok(said)),
         Err(why) => (
             None,
@@ -738,5 +746,13 @@ mod tests {
             virtual_pointer_bounds(&plain, 1919, 1079),
             Some((3199, 1079, 3200, 1080))
         );
+    }
+
+    #[test]
+    fn empty_stop_key_trigger_keeps_asked_combo() {
+        let asked = keys::parse_combo("ctrl+alt+shift+s").unwrap();
+        let (combo, note) = stop_key_note(&asked, "CTRL+ALT+SHIFT+s", Ok(""));
+        assert_eq!(combo, Some(asked));
+        assert!(note.contains("local.gasho.senju:stop"), "{note}");
     }
 }

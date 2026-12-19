@@ -204,10 +204,20 @@ pub(crate) fn typeable(c: char) -> bool {
 
 /// Returns whether the desktop exposes usable `RemoteDesktop` and `ScreenCast` portals.
 pub fn has_remote_desktop() -> bool {
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+    let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("wayland-portal-probe")
+        .enable_all()
+        .build()
+    else {
         return false;
     };
-    rt.block_on(portal::check()).is_ok()
+    rt.block_on(async {
+        matches!(
+            tokio::time::timeout(Duration::from_secs(3), portal::check()).await,
+            Ok(Ok(()))
+        )
+    })
 }
 
 impl Wayland {

@@ -15,14 +15,15 @@ const USAGE: &str = "\
 usage:
   gasho-senju register --server <url> --code <code> [--name <name>]
       Registers this desktop with the Gasho server (a code from Gasho's settings).
-  gasho-senju [run] [--desktop x11|wayland] [--display <:0>] [--stop-key <keys>] [--max-image <px>] [--no-mark]
+  gasho-senju [run] [--desktop x11|wayland|hyprland] [--display <:0>] [--stop-key <keys>] [--max-image <px>] [--no-mark]
                     [--no-guard] [--log <file> | --no-log]
       Runs, connected to the Gasho server, until stopped (Ctrl+C, or from its mark in the menu bar on macOS).
       --desktop and --display are Linux's only. On macOS, it is opened as an app (open -a \"Gasho Senju\" --args run
       ...), not started from a shell or another program: macOS gives its permissions to the program that starts it.
   gasho-senju version
 
-On Linux, the desktop is Wayland in a Wayland session (XDG_SESSION_TYPE, else WAYLAND_DISPLAY), else X11 (DISPLAY);
+On Linux, the desktop is Wayland in a Wayland session (XDG_SESSION_TYPE, else WAYLAND_DISPLAY), else X11 (DISPLAY).
+On Hyprland without a RemoteDesktop portal, the native Hyprland Wayland backend is chosen automatically;
 --desktop or --display says otherwise.
 
 The stop key (ctrl+alt+shift+s unless --stop-key says otherwise; Control+Option+Shift+S on a Mac) stops gasho-senju:
@@ -148,6 +149,7 @@ fn run_args(args: &[String]) -> Result<RunArgs, String> {
 enum Desktop {
     X11,
     Wayland,
+    Hyprland,
 }
 
 /// Which desktop to run on: as --desktop says, X11 with --display, else the session's (XDG_SESSION_TYPE, then
@@ -158,7 +160,8 @@ fn desktop(flag: Option<&str>, display: bool, env: impl Fn(&str) -> Option<Strin
     match flag {
         Some("x11") => return Ok(Desktop::X11),
         Some("wayland") => return Ok(Desktop::Wayland),
-        Some(other) => return Err(format!("--desktop: x11 or wayland, not {other}")),
+        Some("hyprland") => return Ok(Desktop::Hyprland),
+        Some(other) => return Err(format!("--desktop: x11, wayland or hyprland, not {other}")),
         None => {}
     }
     if display {
@@ -182,7 +185,19 @@ fn desktop(flag: Option<&str>, display: bool, env: impl Fn(&str) -> Option<Strin
 fn start(a: &RunArgs, record: Record) -> Result<Arc<Senju>, String> {
     match desktop(a.desktop.as_deref(), a.display.is_some(), |k| std::env::var(k).ok())? {
         Desktop::X11 => start_x11(a, record),
+        Desktop::Hyprland => start_hyprland(a, record),
         Desktop::Wayland => {
+            if a.desktop.is_none() && gasho_senju_wayland::hyprland::is_hyprland(|k| std::env::var(k).ok()) {
+                match gasho_senju_wayland::probe_remote_desktop() {
+                    gasho_senju_wayland::PortalProbe::Missing => return start_hyprland(a, record),
+                    gasho_senju_wayland::PortalProbe::Error(e) => {
+                        return Err(format!(
+                            "failed to probe RemoteDesktop portal on Hyprland ({e}): pass --desktop hyprland or --desktop wayland"
+                        ));
+                    }
+                    gasho_senju_wayland::PortalProbe::Available => {}
+                }
+            }
             use gasho_senju_wayland::{Options as WaylandOptions, Wayland};
             let mut o = WaylandOptions::default();
             if let Some(k) = &a.stop_key {
@@ -191,6 +206,16 @@ fn start(a: &RunArgs, record: Record) -> Result<Arc<Senju>, String> {
             Senju::start(|events| Wayland::open(o, events), a.options.clone(), record)
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn start_hyprland(a: &RunArgs, record: Record) -> Result<Arc<Senju>, String> {
+    use gasho_senju_wayland::hyprland::{Hyprland, Options as HyprlandOptions};
+    let mut o = HyprlandOptions::default();
+    if let Some(k) = &a.stop_key {
+        o.stop_key = stop_key(k)?;
+    }
+    Senju::start(|events| Hyprland::open(o, events), a.options.clone(), record)
 }
 
 #[cfg(target_os = "linux")]
@@ -374,6 +399,7 @@ mod tests {
             Ok(Desktop::Wayland)
         );
         assert_eq!(desktop(None, false, env(&[("DISPLAY", ":99")])), Ok(Desktop::X11));
+        assert_eq!(desktop(Some("hyprland"), false, env(&wayland)), Ok(Desktop::Hyprland));
         assert_eq!(
             desktop(None, false, env(&[("XDG_SESSION_TYPE", "wayland"), ("DISPLAY", ":0")])),
             Ok(Desktop::X11)

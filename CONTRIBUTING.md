@@ -64,8 +64,9 @@ gh run view <run の ID> -R 4rtofl/Gasho.Senju --log-failed
 | ビルドの workflow | Artifact | 中身 |
 |---|---|---|
 | `build.yml`（`Build`） | `build-linux-x64` | `gasho-senju`（linux-x64 の release ビルド。リリースと同じく `ubuntu:22.04` のコンテナーで組み、glibc 2.35 以降と `libpipewire-0.3.so.0` で動く） |
+| `ci.yml`（`CI`）の `test (windows-x64)` | `windows-exe` | `gasho-senju.exe`（試験で組んだ debug ビルド。release と同じく GUI のサブシステムで、ダブルクリックや通知領域のメニューを実機で試せる。release より遅く大きい） |
 
-Artifact には `gasho-senju` だけが入り、7 日で消えます。linux-x64 だけで、ほかの OS は選べません（macOS と Windows のものは、下の「リリース」の試しの Artifact `release` にあります）。ブランチは push してから流します。PR を出したブランチなら、PR の `build (linux-x64)` の run の Artifact も同じものです。
+`build-linux-x64` には `gasho-senju` だけが入り、7 日で消えます。linux-x64 だけで、ほかの OS は選べません（macOS と Windows の release ビルドは、下の「リリース」の試しの Artifact `release` にあります）。Windows の exe を試すだけなら、PR の `test (windows-x64)` の run の `windows-exe`（7 日で消える）を受け取ります（`gh run download <run> -R 4rtofl/Gasho.Senju -n windows-exe -D <dir>`）。ブランチは push してから流します。PR を出したブランチなら、PR の `build (linux-x64)` の run の Artifact も同じものです。
 
 ```sh
 branch=feat/123-example

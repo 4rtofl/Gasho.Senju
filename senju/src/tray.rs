@@ -1,0 +1,404 @@
+// SPDX-FileCopyrightText: 2026 4rtofl
+//
+// SPDX-License-Identifier: MPL-2.0
+
+//! gasho-senju on Windows, in the notification area (4rtofl/Gasho.Epic#1087): one for a registration, its settings
+//! from senju-settings.json (the arguments of a start win over them), and the icon's menu, which stops and starts it,
+//! changes the settings and keeps them, registers it again and has it connect again.
+//!
+//! Opened without arguments (`resident`: a double click, the start at logon), it registers first when it has no
+//! registration, and does not end when the Gasho server turns it away: it tells the person (a notification) and opens
+//! the window to register, or waits for "つなぎ直す". Started as `run`, it ends with the error, as it did; without a
+//! console to tell, the error is shown in a window (main).
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use gasho_senju_core::credentials::{Credentials, credentials_path, load_credentials, register, save_credentials};
+use gasho_senju_core::hub::{self, Backoff, Connect, End};
+use gasho_senju_core::record::{self, Record};
+use gasho_senju_core::senju::Senju;
+use gasho_senju_windows::app::{self, Registering, Single};
+use gasho_senju_windows::settings::{self, Settings};
+use gasho_senju_windows::{Handle, Menu, MenuState, Options as WindowsOptions, Pick, Windows};
+use tokio::sync::mpsc;
+
+use super::{hostname, run_args, stop_key};
+
+/// How long after the menu's "再開する" the person's touch does not stop gasho-senju: their hand is still on the mouse.
+const QUIET_AFTER_RESUME: Duration = Duration::from_secs(3);
+
+/// What the menu asks of the connection.
+enum Ask {
+    /// Connect with this registration (made again: it is kept already).
+    Connect(Credentials),
+    /// Connect again with the registration there is.
+    Reconnect,
+}
+
+/// The program behind the icon's menu.
+struct Tray {
+    senju: OnceLock<Arc<Senju>>,
+    windows: OnceLock<Handle>,
+    /// Where the settings are kept, and the record when it is on.
+    settings: PathBuf,
+    log_path: Option<PathBuf>,
+    log: AtomicBool,
+    registration: PathBuf,
+    credentials: Mutex<Option<Credentials>>,
+    /// Why it stopped connecting, for the menu's line: it offers "つなぎ直す" then.
+    ended: Mutex<Option<String>>,
+    /// A window of the menu's is open (one at a time).
+    window_open: AtomicBool,
+    asks: mpsc::UnboundedSender<Ask>,
+}
+
+impl Tray {
+    fn handle(&self) -> Option<&Handle> {
+        self.windows.get()
+    }
+
+    fn tell(&self, title: &str, text: &str, warning: bool) {
+        if let Some(h) = self.handle() {
+            h.notify(title, text, warning);
+        }
+    }
+
+    /// Writes what the menu changed into the settings' file.
+    fn keep(&self, f: impl FnOnce(&mut Settings)) {
+        if let Err(e) = settings::update(&self.settings, f) {
+            eprintln!("gasho-senju: the settings were not kept: {e}");
+            self.tell(
+                "設定を残せませんでした",
+                &format!("今は変えましたが、次の起動では元に戻ります（{e}）。"),
+                true,
+            );
+        }
+    }
+
+    /// Opens a window of the menu's on a thread of its own, unless one is open.
+    fn open(self: &Arc<Self>, f: impl FnOnce(&Arc<Tray>) + Send + 'static) {
+        if self.window_open.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let me = self.clone();
+        std::thread::spawn(move || {
+            f(&me);
+            me.window_open.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// The window to register (again): the registration made is connected with.
+    fn open_register(self: &Arc<Self>, why: Option<String>) {
+        self.open(move |me| {
+            let now = me.credentials.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let start = Registering {
+                server: now.as_ref().map(|c| c.server.clone()).unwrap_or_default(),
+                name: now.as_ref().map_or_else(hostname, |c| c.name.clone()),
+                again: now.is_some(),
+                why,
+            };
+            if let Some(c) = app::register_window(start, keeper(me.registration.clone())) {
+                let _ = me.asks.send(Ask::Connect(c));
+            }
+        });
+    }
+
+    fn open_stop_key(self: &Arc<Self>) {
+        let Some(h) = self.handle().cloned() else { return };
+        self.open(move |me| {
+            let current = h.stop_key();
+            let apply = h.clone();
+            if let Some(keys) = app::stop_key_window(&current, Box::new(move |c| apply.set_stop_key(c))) {
+                me.keep(|s| s.stop_key = Some(keys));
+            }
+        });
+    }
+
+    fn line(&self) -> String {
+        let Some(senju) = self.senju.get() else {
+            return "起動しています".into();
+        };
+        let ended = self.ended.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let connection = match ended {
+            Some(why) => format!("つながっていません（{why}）"),
+            None if senju.is_connected() => "Gasho サーバーにつながっています".into(),
+            None => "Gasho サーバーにつながっていません".into(),
+        };
+        if let Some(why) = senju.stop_reason() {
+            format!("{connection}・止まっています（{why}）")
+        } else if senju.waits_for_person().is_some() {
+            format!("{connection}・人の操作を待っています")
+        } else {
+            connection
+        }
+    }
+}
+
+/// Exchanges a code for a registration, and keeps it in `file`.
+fn keeper(file: PathBuf) -> app::Register {
+    Arc::new(move |server: &str, code: &str, name: &str| {
+        let c = register(server, code, name)?;
+        save_credentials(&file, &c).map_err(|e| format!("{}: {e}", file.display()))?;
+        Ok(c)
+    })
+}
+
+/// The menu holds the program in an `Arc` of its own: `Menu` is what the Windows part keeps.
+struct TrayMenu(Arc<Tray>);
+
+impl Menu for TrayMenu {
+    fn state(&self) -> MenuState {
+        let t = &self.0;
+        MenuState {
+            line: t.line(),
+            stopped: t.senju.get().is_some_and(|s| s.is_stopped()),
+            log: t.log.load(Ordering::SeqCst),
+            at_logon: app::at_logon(),
+            reconnect: t.ended.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+        }
+    }
+
+    fn pick(&self, pick: Pick) {
+        let t = &self.0;
+        let (Some(senju), Some(h)) = (t.senju.get(), t.handle()) else {
+            return;
+        };
+        match pick {
+            Pick::Stop => senju.stop("メニューから止めました"),
+            Pick::Resume => {
+                h.quiet_for(QUIET_AFTER_RESUME);
+                senju.resume();
+            }
+            Pick::StopKey => t.open_stop_key(),
+            Pick::Mark(on) => {
+                h.set_mark(on);
+                t.keep(|s| s.mark = on);
+            }
+            Pick::TouchStop(on) => {
+                h.set_touch_stop(on);
+                t.keep(|s| s.touch_stop = on);
+            }
+            Pick::Log(on) => {
+                senju.record().set_path(if on { t.log_path.clone() } else { None });
+                t.log.store(on, Ordering::SeqCst);
+                t.keep(|s| s.log = on);
+            }
+            Pick::AtLogon(on) => {
+                if let Err(e) = app::set_at_logon(on) {
+                    t.tell("ログオン時の起動を変えられませんでした", &e, true);
+                }
+            }
+            Pick::Register => t.open_register(None),
+            Pick::Reconnect => {
+                let _ = t.asks.send(Ask::Reconnect);
+            }
+        }
+    }
+}
+
+/// Runs gasho-senju on Windows until it is ended (from its icon, or Ctrl+C in its console).
+pub(crate) fn run(args: &[String], resident: bool, console: bool) -> Result<(), String> {
+    let a = run_args(args)?;
+    if a.display.is_some() {
+        return Err("--display is for X11: on Windows, gasho-senju shows every screen of the desktop".into());
+    }
+    let _ = &a.desktop;
+    if let Some(why) = app::elevated() {
+        return Err(why);
+    }
+    let file = credentials_path();
+    let instance = app::instance(&file);
+    match app::single(&instance) {
+        Single::Only => {}
+        Single::Running => {
+            let told = app::tell_running(&instance);
+            if !resident {
+                return Err(format!(
+                    "another gasho-senju runs with the registration in {}: run only one of them",
+                    file.display()
+                ));
+            }
+            eprintln!("gasho-senju: another one runs already");
+            if !told && !console {
+                app::message_box(
+                    "gasho-senju はもう動いています。登録の窓が開いていれば、そちらで登録してください。",
+                    false,
+                );
+            }
+            return Ok(());
+        }
+        Single::Unknown(why) => return Err(why),
+    }
+
+    let settings_file = settings::path(&file);
+    let (kept, unread) = match settings::load(&settings_file) {
+        Ok(s) => (s, None),
+        Err(e) => {
+            eprintln!("gasho-senju: the settings do not read, the defaults are used: {e}");
+            (Settings::default(), Some(e))
+        }
+    };
+    let combo = match a.stop_key.as_deref().or(kept.stop_key.as_deref()) {
+        Some(k) => stop_key(k)?,
+        None => WindowsOptions::default().stop_key,
+    };
+    let log_path = match &a.log {
+        Some(Some(p)) => Some(p.clone()),
+        _ => record::default_path(),
+    };
+    let log_on = match &a.log {
+        Some(p) => p.is_some(),
+        None => kept.log,
+    };
+
+    let credentials = match load_credentials(&file) {
+        Ok(c) => c,
+        Err(_) if resident => {
+            let start = Registering {
+                server: String::new(),
+                name: hostname(),
+                again: false,
+                why: None,
+            };
+            match app::register_window(start, keeper(file.clone())) {
+                Some(c) => c,
+                // The person closed the window.
+                None => return Ok(()),
+            }
+        }
+        Err(e) => return Err(e),
+    };
+
+    let (asks, mut asked) = mpsc::unbounded_channel();
+    let tray = Arc::new(Tray {
+        senju: OnceLock::new(),
+        windows: OnceLock::new(),
+        settings: settings_file,
+        log_path: log_path.clone(),
+        log: AtomicBool::new(log_on),
+        registration: file.clone(),
+        credentials: Mutex::new(Some(credentials.clone())),
+        ended: Mutex::new(None),
+        window_open: AtomicBool::new(false),
+        asks,
+    });
+    let o = WindowsOptions {
+        stop_key: combo,
+        mark: a.mark.unwrap_or(kept.mark),
+        touch_stop: a.touch_stop.unwrap_or(kept.touch_stop),
+        menu: Some(Arc::new(TrayMenu(tray.clone()))),
+        instance: Some(instance),
+        ..WindowsOptions::default()
+    };
+    let record = match log_path.filter(|_| log_on) {
+        Some(p) => Record::at(p),
+        None => Record::none(),
+    };
+    let slot = tray.clone();
+    let senju = Senju::start(
+        move |events| {
+            let w = Windows::open(o, events)?;
+            let _ = slot.windows.set(w.handle());
+            Ok(w)
+        },
+        a.options.clone(),
+        record,
+    )?;
+    let _ = tray.senju.set(senju.clone());
+    if let Some(e) = unread {
+        tray.tell(
+            "設定を読めませんでした",
+            &format!("既定の設定で動いています（{e}）。"),
+            true,
+        );
+    }
+    eprintln!(
+        "gasho-senju {} for \"{}\" ({}), the Gasho server at {}",
+        gasho_senju_core::VERSION,
+        credentials.name,
+        credentials.device_id,
+        credentials.server
+    );
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    rt.block_on(async move {
+        // Without a console (or its Ctrl+C), it ends from its icon only.
+        let ctrl_c = async {
+            if tokio::signal::ctrl_c().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::pin!(ctrl_c);
+        let mut credentials = credentials;
+        loop {
+            *tray.ended.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *tray.credentials.lock().unwrap_or_else(|e| e.into_inner()) = Some(credentials.clone());
+            let connect = Connect {
+                credentials: credentials.clone(),
+                file: Some(file.clone()),
+                backoff: Backoff::default(),
+            };
+            let end = tokio::select! {
+                end = hub::run(senju.clone(), connect) => end,
+                ask = asked.recv() => {
+                    senju.set_connected(false);
+                    match ask {
+                        Some(Ask::Connect(c)) => credentials = c,
+                        Some(Ask::Reconnect) => {}
+                        None => return Ok(()),
+                    }
+                    continue;
+                }
+                _ = &mut ctrl_c => return Ok(()),
+            };
+            senju.set_connected(false);
+            let why = match end {
+                End::Rejected(why) => {
+                    if !resident {
+                        return Err(format!(
+                            "the Gasho server does not know this registration ({why}): register gasho-senju again"
+                        ));
+                    }
+                    tray.tell(
+                        "Gasho サーバーが、この登録を知りません",
+                        "登録し直してください。登録の窓を開きました。",
+                        true,
+                    );
+                    tray.open_register(Some(
+                        "Gasho サーバーが、この登録を知らないと答えました。新しい登録のコードで登録し直してください。"
+                            .into(),
+                    ));
+                    "Gasho サーバーが登録を知りません"
+                }
+                End::Replaced(why) => {
+                    if !resident {
+                        return Err(format!(
+                            "another gasho-senju with this registration connected ({why}): run only one of them"
+                        ));
+                    }
+                    tray.tell(
+                        "ほかの gasho-senju に置き換えられました",
+                        "同じ登録の gasho-senju が、ほかの所でつながりました。こちらでつなぎ直すときは、通知領域のアイコンのメニューの「つなぎ直す」を選んでください。",
+                        true,
+                    );
+                    "ほかの gasho-senju に置き換えられました"
+                }
+            };
+            *tray.ended.lock().unwrap_or_else(|e| e.into_inner()) = Some(why.into());
+            tokio::select! {
+                ask = asked.recv() => match ask {
+                    Some(Ask::Connect(c)) => credentials = c,
+                    Some(Ask::Reconnect) => {}
+                    None => return Ok(()),
+                },
+                _ = &mut ctrl_c => return Ok(()),
+            }
+        }
+    })
+}

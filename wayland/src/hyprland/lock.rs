@@ -30,27 +30,21 @@ async fn logind_locked(conn: &zbus::Connection) -> bool {
         )
         .await
     {
-        Ok(reply) => match reply.body().deserialize::<zbus::zvariant::OwnedObjectPath>() {
+        Ok(reply) => match reply.body().deserialize::<zbus::OwnedObjectPath>() {
             Ok(p) => p.to_string(),
             Err(_) => "/org/freedesktop/login1/session/auto".to_string(),
         },
         Err(_) => "/org/freedesktop/login1/session/auto".to_string(),
     };
-    let reply = conn
-        .call_method(
-            Some("org.freedesktop.login1"),
-            session_path.as_str(),
-            Some("org.freedesktop.DBus.Properties"),
-            "Get",
-            &("org.freedesktop.login1.Session", "LockedHint"),
-        )
-        .await;
-    let Ok(msg) = reply else {
+    let Ok(proxy) = zbus::Proxy::new(
+        conn,
+        "org.freedesktop.login1",
+        session_path.as_str(),
+        "org.freedesktop.login1.Session",
+    )
+    .await
+    else {
         return false;
     };
-    msg.body()
-        .deserialize::<zbus::zvariant::OwnedValue>()
-        .ok()
-        .and_then(|v| bool::try_from(v).ok())
-        .unwrap_or(false)
+    proxy.get_property::<bool>("LockedHint").await.unwrap_or(false)
 }

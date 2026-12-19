@@ -175,7 +175,8 @@ fn dispatch_until(
             tv_sec: remaining.as_secs() as i64,
             tv_nsec: remaining.subsec_nanos() as i64,
         };
-        let mut pfd = [PollFd::new(guard.connection_fd(), PollFlags::IN)];
+        let conn_fd = guard.connection_fd();
+        let mut pfd = [PollFd::new(&conn_fd, PollFlags::IN)];
         match poll(&mut pfd, Some(&ts)) {
             Ok(0) => return Err("screencopy timed out".into()),
             Ok(_) => {

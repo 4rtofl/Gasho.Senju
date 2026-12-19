@@ -47,7 +47,6 @@ use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::Z
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
 
-use crate::clipboard as _;
 use crate::hyprland::clipboard::Clipboard;
 use crate::hyprland::input::Input;
 use crate::portal;
@@ -530,7 +529,8 @@ impl Inner {
 
     fn send_key(&self, key: &Key, down: bool) -> Result<()> {
         let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        let res = session.input.key(&session.conn, key, down).map_err(Failure::Failed);
+        let conn = session.conn.clone();
+        let res = session.input.key(&conn, key, down).map_err(Failure::Failed);
         self.note_sent();
         res
     }
@@ -658,9 +658,10 @@ impl Platform for Hyprland {
                 return Err(Failure::Stopped);
             }
             let mut session = self.inner.session.lock().unwrap_or_else(|e| e.into_inner());
+            let conn = session.conn.clone();
             let res = session
                 .input
-                .type_char(&session.conn, c, self.inner.options.key_interval)
+                .type_char(&conn, c, self.inner.options.key_interval)
                 .map_err(Failure::Failed);
             self.inner.note_sent();
             res?;

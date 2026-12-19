@@ -256,9 +256,11 @@ impl Client {
             let _ = self.queue.dispatch_pending(&mut self.state);
             let _ = self.conn.flush();
             let guard = self.queue.prepare_read();
-            let mut pfds = vec![PollFd::new(wake.as_fd(), PollFlags::IN)];
-            if let Some(ref g) = guard {
-                pfds.push(PollFd::new(g.connection_fd(), PollFlags::IN));
+            let wake_fd = wake.as_fd();
+            let conn_fd = guard.as_ref().map(|g| g.connection_fd());
+            let mut pfds = vec![PollFd::new(&wake_fd, PollFlags::IN)];
+            if let Some(ref fd) = conn_fd {
+                pfds.push(PollFd::new(fd, PollFlags::IN));
             }
             if poll(&mut pfds, None).is_err() {
                 continue;
@@ -308,7 +310,8 @@ impl Client {
                 tv_sec: remaining.as_secs() as i64,
                 tv_nsec: remaining.subsec_nanos() as i64,
             };
-            let mut pfd = [PollFd::new(file.as_fd(), PollFlags::IN)];
+            let fd = file.as_fd();
+            let mut pfd = [PollFd::new(&fd, PollFlags::IN)];
             match poll(&mut pfd, Some(&ts)) {
                 Ok(0) => break,
                 Ok(_) => match file.read(&mut buf) {
@@ -404,7 +407,8 @@ impl Client {
                 tv_sec: remaining.as_secs() as i64,
                 tv_nsec: remaining.subsec_nanos() as i64,
             };
-            let mut pfd = [PollFd::new(guard.connection_fd(), PollFlags::IN)];
+            let conn_fd = guard.connection_fd();
+            let mut pfd = [PollFd::new(&conn_fd, PollFlags::IN)];
             if let Ok(n) = poll(&mut pfd, Some(&ts))
                 && n > 0
             {

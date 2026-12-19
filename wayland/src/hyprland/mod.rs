@@ -542,26 +542,23 @@ impl Inner {
         let clip = guard.as_ref().expect("the clipboard is open");
         clip.put(text)
             .map_err(|e| Failure::Failed(format!("貼るための文をクリップボードに置けませんでした（{e}）。")))?;
-        let pasted = (|| {
-            let mut down = Vec::new();
-            let mut out = Ok(());
-            for k in &self.options.paste {
-                if stopped() {
-                    out = Err(Failure::Stopped);
-                    break;
-                }
-                if let Err(e) = self.send_key(k, true) {
-                    out = Err(e);
-                    break;
-                }
-                down.push(*k);
-                sleep(Duration::from_millis(20));
+        let mut down = Vec::new();
+        let mut pasted = Ok(());
+        for k in &self.options.paste {
+            if stopped() {
+                pasted = Err(Failure::Stopped);
+                break;
             }
-            for k in down.iter().rev() {
-                let _ = self.send_key(k, false);
+            if let Err(e) = self.send_key(k, true) {
+                pasted = Err(e);
+                break;
             }
-            out
-        })();
+            down.push(*k);
+            sleep(Duration::from_millis(20));
+        }
+        for k in down.iter().rev() {
+            let _ = self.send_key(k, false);
+        }
         if let Err(e) = clip.put_back() {
             eprintln!("gasho-senju: could not put back what was on the clipboard: {e}");
         }

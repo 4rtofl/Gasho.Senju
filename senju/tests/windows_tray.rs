@@ -285,10 +285,11 @@ async fn double_clicked_it_registers_stays_in_the_tray_and_its_menu_changes_the_
     let settings_file = dir.path().join("senju-settings.json");
     let log = dir.path().join("senju.jsonl");
     let start = || {
-        Command::new(BIN)
-            .env("GASHO_SENJU_CONFIG", &config)
+        let mut c = Command::new(BIN);
+        c.env("GASHO_SENJU_CONFIG", &config)
             .env("GASHO_SENJU_LOG", &log)
-            .stdin(Stdio::null())
+            .stdin(Stdio::null());
+        c
     };
     let child = start().spawn().unwrap();
     let pid = child.id();

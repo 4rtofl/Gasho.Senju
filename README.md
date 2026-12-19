@@ -50,12 +50,8 @@ SPDX-License-Identifier: MPL-2.0
 
 1. `gasho-senju-windows-x64.zip` を展開し、`gasho-senju.exe` を、自分だけが書ける場所（例：`%LOCALAPPDATA%\Programs\gasho-senju\`）に置きます。Visual C++ の再頒布可能パッケージは要りません（C のランタイムを中に入れて組んでいる）
 2. `gasho-senju.exe` は、コードの署名をしていません（Gasho.GPUI と同じ）。そのため、初めて開くときに、Microsoft Defender SmartScreen が「Windows によって PC が保護されました」と出すことがあります。出たら「詳細情報」→「実行」で開きます。この注意は、ブラウザーが付けるダウンロードの印（Mark of the Web）があるときに出るので、PowerShell の `Unblock-File <gasho-senju.exe のパス>` で印を外しても出なくなります。どちらも、取ってきたファイルが本物か（上の `gh attestation verify` と `manifest.json` の SHA-256）を確かめてからにします
-3. 登録し、動かします。**管理者として動かしません。** 管理者として（UAC で昇格して）起動すると、gasho-senju は動かずに終わります。ログオンのたびに動かすには、下の「[使い方（Windows）](#使い方windows)」のとおり、タスク スケジューラに普通の権限で登録します
-
-   ```powershell
-   & "$env:LOCALAPPDATA\Programs\gasho-senju\gasho-senju.exe" register --server http://<Gasho サーバー>:7740 --code <コード>
-   & "$env:LOCALAPPDATA\Programs\gasho-senju\gasho-senju.exe" run
-   ```
+3. `gasho-senju.exe` をダブルクリックします。登録の窓が出るので、Gasho サーバーの URL（`http://<Gasho サーバー>:7740`）と、Gasho の「端末」の画面で作った登録のコードを入れて「登録する」を押します。登録できると、通知領域（タスク バーの右下）に常駐して、Gasho サーバーにつながります。**管理者として開きません。** 管理者として（UAC で昇格して）開くと、gasho-senju は理由を窓で出して終わります
+4. ログオンのたびに動かすには、通知領域の gasho-senju のアイコンのメニューで「ログオン時に起動する」をオンにします（下の「[使い方（Windows）](#使い方windows)」）
 
 ### Linux
 
@@ -148,24 +144,62 @@ ASCII の字（と改行・タブ）は、キーとして送ります。日本�
 
 ## 使い方（Windows）
 
-Windows 10 1703 以降・Windows 11 で動きます。サービスにはせず、人がログオンしたセッションのプロセスとして動かします（入力はそのセッションの画面に届き、人がトレイの印を見て止めるキーを押せるように）。
+Windows 10 1703 以降・Windows 11 で動きます。サービスにはせず、人がログオンしたセッションのプロセスとして動かします（入力はそのセッションの画面に届き、人が通知領域のアイコンを見て止めるキーを押せるように）。
+
+### ダブルクリックで開く
+
+`gasho-senju.exe` をダブルクリックすると、コンソールの窓は出さずに、通知領域に常駐します。
+
+- 登録が無ければ、先に「gasho-senju を登録する」の窓を出します。欄は「Gasho サーバーの URL」「登録のコード」「名前」（既定はコンピューターの名前）です。登録できないときは、窓の中に理由を出し、窓は開いたままです。「やめる」で閉じると、gasho-senju は終わります
+- 登録があれば、そのまま常駐して Gasho サーバーにつながります
+- gasho-senju は、1 つの登録につき、この機械で 1 つだけ動きます（リモート デスクトップなど、ほかのセッションも含めて）。もう動いているときに開くと、2 つ目は動かず、動いている方が「gasho-senju はもう動いています」と通知で知らせます。同じ登録で 2 つつなぐと、Gasho サーバーが片方を置き換えるからです
+- 常駐のあいだに、Gasho サーバーが「この登録を知らない」と答えたときは、通知で知らせて、登録の窓をもう一度出します。ほかの所で同じ登録の gasho-senju がつながって置き換えられたときは、通知で知らせて、つながらないまま待ちます。メニューの「つなぎ直す」で、またつなぎます
+- Windows 11 では、新しいアイコンは「隠れているインジケーター」（`^`）に入ります。設定の「個人用設定」→「タスク バー」→「その他のシステム トレイ アイコン」で gasho-senju をオンにすると、いつも見えます
+
+### 通知領域のアイコンとメニュー
+
+アイコンは、gasho-senju の状態を色で出します（小さな四角）。色は X11 の印と同じで、緑は命令を待っている、青は命令をこなしている、赤は止まっている、橙は人の操作を待っている、灰色は Gasho サーバーにつながっていない、です。ポインターを載せると、今の状態と止めるキーを文で出します。
+
+アイコンをクリック（右でも左でも）すると、メニューが出ます。上から次のとおりです。
+
+- 今の状態（押せない行）：「Gasho サーバーにつながっています」「Gasho サーバーにつながっていません」に、止まっているときは「・止まっています（理由）」、人の操作を待っているときは「・人の操作を待っています」が付きます
+- 「止める」／「再開する」：止めるキーと同じです。止まっているあいだ、命令はすべて断ります。メニューで「再開する」を押すと、そのあと 3 秒は、人がマウスに触れても止まりません（メニューを押した手がまだマウスにあるため）
+- 「止めるキーを変える...（今のキー）」：窓の欄で、新しい組み合わせを押して「変える」を押します。Ctrl か Alt と、ほかのキー 1 つの組み合わせにします（Shift も足せます）。ほかのプログラムが使っている組み合わせは選べません。Win キーを含む組み合わせは、この窓では選べません（`--stop-key` では使えます）
+- 「印を出す」：オフにすると、アイコンは状態の色を出さない、灰色の枠だけの形になります（メニューのために、アイコンは残ります）
+- 「人が触れたら止まる」：オフにすると、人がマウスやキーボードに触れても止まりません。止めるキーとメニューでは止まります
+- 「ログを書く」：受けた命令と答えの記録（下の「ファイル」）を書くかどうかです
+- 「ログオン時に起動する」：オンにすると、`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` に `Gasho Senju` の名前で、この `gasho-senju.exe` のパスを書きます。管理者の権限は要りません。ログオンのあと、普通の権限で、ダブルクリックしたときと同じように常駐します。exe を別の場所に移したら、移した方でオンにし直します
+- 「つなぎ直す」：ほかの gasho-senju に置き換えられて、つながっていないときだけ出ます
+- 「登録し直す...」：登録の窓を出します。新しい登録のコードで登録できたら、新しい登録でつなぎ直します。できるまでは、今の登録のままです
+- 「gasho-senju を終わる」
+
+メニューで変えた設定（止めるキー、印、人が触れたら止まる、ログ）は、登録と同じフォルダーの `senju-settings.json`（`%APPDATA%\gasho\senju-settings.json`。`GASHO_SENJU_SETTINGS` で変えられる）に残し、次の起動でも使います。「ログオン時に起動する」は、Run の値そのものが設定です。
+
+### コンソールから使う
+
+PowerShell などのコンソールから引数を付けて起動すると、今までどおり、そのコンソールに出力を書きます（`gasho-senju.exe` は GUI の exe ですが、起動したコンソールにつなぎます）。
 
 ```powershell
 # Gasho の「端末」の画面で作った登録のコードで、Gasho サーバーに登録する
 gasho-senju.exe register --server http://<Gasho サーバー>:7740 --code <コード>
-# ログオンしたまま動かす（Ctrl+C か、トレイの印の右クリックの「gasho-senju を終わる」で終わる）
+# 動かす（Ctrl+C か、メニューの「gasho-senju を終わる」で終わる）
 gasho-senju.exe run
+gasho-senju.exe version
 ```
 
-- ログオンのたびに動かすには、タスク スケジューラに、ログオン時に普通の権限で動くタスクとして登録します（`/rl limited`。管理者として動かさない）。gasho-senju は、管理者として（UAC で昇格して）起動されると、動かずに終わります
+- GUI の exe なので、PowerShell と cmd は、gasho-senju が終わるのを待たずに、次のプロンプトを出します。出力は、プロンプトのあとに出ます。終わるまで待たせるときは、`gasho-senju.exe version | Out-Host` のようにパイプでつなぐか、`Start-Process -Wait -NoNewWindow gasho-senju.exe -ArgumentList version` で起動します
+- `run` でも、通知領域のアイコンとメニューは同じです。設定のファイルも読みます。起動の引数（`--stop-key`、`--no-mark`、`--no-touch-stop`、`--log`・`--no-log`）があれば、その起動では引数を使います。メニューで変えると、ファイルに残します
+- `run` は、誤りがあると、そのまま誤りを書いて終わります（登録が無い、Gasho サーバーが登録を知らない、ほかの gasho-senju に置き換えられた、など）。コンソールの無いところ（タスク スケジューラ、ショートカット）から `run` で起動したときは、誤りを窓で出します
+- 引数なしで起動すると、ダブルクリックと同じく常駐します
+- 画像の最大の大きさ（`--max-image`）と、押す所の画面が変わったら押さない守り（`--no-guard`）は、メニューに出さず、引数だけで変えます
 
-  ```powershell
-  schtasks /create /tn gasho-senju /sc onlogon /rl limited /tr "\"C:\path\to\gasho-senju.exe\" run"
-  ```
+### ファイル
 
-- 登録は `%APPDATA%\gasho\senju.json`（`GASHO_SENJU_CONFIG`）に、記録は `%LOCALAPPDATA%\gasho\senju.jsonl`（`GASHO_SENJU_LOG`）に残します。どちらも、その人のプロファイルの中なので、その人と管理者とシステムのほかは読めません
-- 人がマウスかキーボードに触れると、止まります。止めるキー（`Ctrl+Alt+Shift+S`。`--stop-key` で変えられる）でも止まり、止まっているときに人が押すと、また動きます。止めるキーは、どの窓にも届きません。止まっているあいだ、命令はすべて断ります
-- 通知領域（トレイ）に、gasho-senju の印（小さな四角）を出します。色は X11 の印と同じで、緑は命令を待っている、青は命令をこなしている、赤は止まっている、橙は人の操作を待っている、灰色は Gasho サーバーにつながっていない、です。印にポインターを載せると、今の状態を文で出します（`--no-mark` で出さない）。Windows 11 では、新しい印は「隠れているインジケーター」に入るので、設定の「個人用設定」→「タスク バー」→「その他のシステム トレイ アイコン」で gasho-senju をオンにすると、いつも見えます
+- 登録は `%APPDATA%\gasho\senju.json`（`GASHO_SENJU_CONFIG`）に、設定は同じフォルダーの `senju-settings.json`（`GASHO_SENJU_SETTINGS`）に、記録は `%LOCALAPPDATA%\gasho\senju.jsonl`（`GASHO_SENJU_LOG`）に残します。どれも、その人のプロファイルの中なので、その人と管理者とシステムのほかは読めません
+
+### 動き
+
+- 人がマウスかキーボードに触れると、止まります（メニューの「人が触れたら止まる」か `--no-touch-stop` でオフにできる）。止めるキー（`Ctrl+Alt+Shift+S`。メニューか `--stop-key` で変えられる）でも止まり、止まっているときに人が押すと、また動きます。止めるキーは、どの窓にも届きません。止まっているあいだ、命令はすべて断ります
 - 画面は DXGI Desktop Duplication で撮り、入力は SendInput で送ります。字は KEYEVENTF_UNICODE で送るので、キーボードの配列や IME の状態によらず、日本語もそのまま打てます
 - 画面ごとの拡大率（125 % など）があっても、gasho-senju は Per-Monitor DPI Aware v2 で動くので、座標は画面の画素のままです。拡大率は `SenjuScreen.scale` で知らせます
 
@@ -304,7 +338,7 @@ node scripts/release.ts plan      # 次に公開する版を見る（gh が要�
 - `core/`：どの OS でも同じところ。Gasho サーバーとのつなぎ（登録・WebSocket・つなぎ直し）、命令、止めるスイッチ、「人の操作が要る」の状態、座標の換算、画像、記録
 - `x11/`：X11 の部品。RandR で画面を、GetImage で撮り、XTest で送り、XInput2 で人の入力を見分ける
 - `wayland/`：Wayland の部品。xdg-desktop-portal の RemoteDesktop と ScreenCast（D-Bus。ashpd）で同意を得て入力を送り、PipeWire で撮り、日本語は wl_data_device のクリップボードから貼る。止めるキーは GlobalShortcuts のポータルに頼む。`wayland/tests/` に試験の画面（コンテナーの中の GNOME と KDE）
-- `windows/`：Windows の部品。DXGI Desktop Duplication で撮り、SendInput で送り、低レベルのフックで人の入力を見分ける。止めるキーはホットキー、印は通知領域のアイコン
+- `windows/`：Windows の部品。DXGI Desktop Duplication で撮り、SendInput で送り、低レベルのフックで人の入力を見分ける。止めるキーはホットキー、印は通知領域のアイコンで、そのメニューで設定を変える（`app.rs`・`settings.rs`・`register.rs`・`stop_key.rs`）
 - `macos/`：macOS の部品。ScreenCaptureKit で撮り、CGEventPost で送り、event tap で人の入力と止めるキーを見分ける。印はメニューバー。`macos/scripts/` に .app の組み立て・署名・公証、`macos/ci/` に CI の試験の準備
 - `senju/`：実行ファイル `gasho-senju`
 - `testhub/`：試験のための仮の Gasho サーバー

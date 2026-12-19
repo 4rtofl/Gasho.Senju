@@ -104,7 +104,7 @@ impl Drop for NoLogon {
     }
 }
 
-fn until<T>(what: &str, f: impl Fn() -> Option<T>) -> T {
+fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
     let end = Instant::now() + WAIT;
     while Instant::now() < end {
         if let Some(v) = f() {

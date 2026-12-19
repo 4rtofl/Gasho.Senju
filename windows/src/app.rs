@@ -71,7 +71,7 @@ pub fn attach_console() -> bool {
 pub fn message_box(text: &str, warning: bool) {
     let text = wide(text);
     let icon = if warning { MB_ICONWARNING } else { MB_ICONINFORMATION };
-    unsafe {
+    let _ = unsafe {
         MessageBoxW(
             None,
             PCWSTR(text.as_ptr()),
@@ -169,7 +169,7 @@ pub fn run_value(key: &str, name: &str) -> Option<String> {
             RRF_RT_REG_SZ,
             None,
             buf,
-            Some(len),
+            Some(len as *mut u32),
         )
     };
     if read(None, &mut len).is_err() || len == 0 {

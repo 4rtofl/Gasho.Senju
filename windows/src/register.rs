@@ -22,8 +22,7 @@ pub const SERVER: i32 = 101;
 pub const CODE: i32 = 102;
 pub const NAME: i32 = 103;
 pub const STATUS: i32 = 104;
-/// The class and the title of the window.
-pub const CLASS: &str = "GashoSenjuForm";
+/// The title of the window (its class is the small windows' own, `GashoSenjuForm`).
 pub const TITLE: &str = "gasho-senju を登録する";
 
 /// The exchange's answer: lParam is a `Box<Result<Credentials, String>>`'s.

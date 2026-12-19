@@ -107,7 +107,7 @@ impl Drop for BoundOutput {
         if self.xdg.is_alive() {
             self.xdg.destroy();
         }
-        if self.wl.is_alive() {
+        if self.wl.is_alive() && self.wl.version() >= 3 {
             self.wl.release();
         }
     }
@@ -154,27 +154,24 @@ fn is_rotated(transform: Transform) -> bool {
 fn displays_from_outputs(outputs: &[(u32, &OutputInfo)]) -> Vec<(Display, u32)> {
     let mut items: Vec<(Display, u32)> = outputs
         .iter()
-        .map(|(global_id, info)| {
-            let (x, y) = info.logical_pos.unwrap_or((0, 0));
+        .filter_map(|(global_id, info)| {
             let phys = info
                 .physical_size
                 .map(|(w, h)| if info.rotated { (h, w) } else { (w, h) })
                 .filter(|(w, h)| *w > 0 && *h > 0);
-            let (lw, lh) = info
-                .logical_size
-                .filter(|(w, h)| *w > 0 && *h > 0)
-                .or_else(|| {
-                    phys.map(|(pw, ph)| {
-                        let s = info.scale.max(1);
-                        ((pw / s).max(1), (ph / s).max(1))
-                    })
+            // Skip outputs that have not yet reported their dimensions.
+            let (lw, lh) = info.logical_size.filter(|(w, h)| *w > 0 && *h > 0).or_else(|| {
+                phys.map(|(pw, ph)| {
+                    let s = info.scale.max(1);
+                    ((pw / s).max(1), (ph / s).max(1))
                 })
-                .unwrap_or((1, 1));
+            })?;
+            let (x, y) = info.logical_pos.unwrap_or((0, 0));
             let scale = phys
                 .map(|(pw, _)| f64::from(pw) / f64::from(lw))
                 .or_else(|| (info.scale > 1).then_some(f64::from(info.scale)))
                 .filter(|sc| (sc - 1.0).abs() > 0.01);
-            (
+            Some((
                 Display {
                     id: info.name.clone().unwrap_or_else(|| global_id.to_string()),
                     name: info.name.clone(),
@@ -186,19 +183,22 @@ fn displays_from_outputs(outputs: &[(u32, &OutputInfo)]) -> Vec<(Display, u32)> 
                     scale,
                 },
                 *global_id,
-            )
+            ))
         })
         .collect();
     items.sort_by_key(|(d, _)| (d.y, d.x, d.id.clone()));
-    if !items.iter().any(|(d, _)| d.primary)
-        && let Some((d, _)) = items.first_mut()
-    {
-        d.primary = true;
-    }
-    if items.iter().filter(|(d, _)| d.primary).count() > 1 {
-        for (d, _) in items.iter_mut().skip(1) {
-            d.primary = false;
+    let mut kept_primary = false;
+    for (d, _) in &mut items {
+        if d.primary {
+            if kept_primary {
+                d.primary = false;
+            } else {
+                kept_primary = true;
+            }
         }
+    }
+    if !kept_primary && let Some((d, _)) = items.first_mut() {
+        d.primary = true;
     }
     items
 }
@@ -395,11 +395,15 @@ impl Session {
         })
     }
 
-    fn sync_outputs(&mut self, events: &Events) {
+    /// Returns `true` when outputs changed. Callers must drop the `session` mutex before emitting
+    /// `Event::ScreensChanged`, because the core calls `displays()` synchronously from that event handler.
+    fn sync_outputs(&mut self) -> bool {
         let _ = self.queue.roundtrip(&mut self.state);
         if self.state.outputs_dirty {
             self.state.outputs_dirty = false;
-            events(Event::ScreensChanged);
+            true
+        } else {
+            false
         }
     }
 }
@@ -529,9 +533,8 @@ impl Inner {
     fn send_key(&self, key: &Key, down: bool) -> Result<()> {
         let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
         let conn = session.conn.clone();
-        let res = session.input.key(&conn, key, down).map_err(Failure::Failed);
         self.note_sent();
-        res
+        session.input.key(&conn, key, down).map_err(Failure::Failed)
     }
 
     fn paste(&self, text: &str, stopped: &dyn Fn() -> bool) -> Result<()> {
@@ -540,12 +543,13 @@ impl Inner {
         clip.put(text)
             .map_err(|e| Failure::Failed(format!("貼るための文をクリップボードに置けませんでした（{e}）。")))?;
         let pasted = (|| {
-            if stopped() {
-                return Err(Failure::Stopped);
-            }
             let mut down = Vec::new();
             let mut out = Ok(());
             for k in &self.options.paste {
+                if stopped() {
+                    out = Err(Failure::Stopped);
+                    break;
+                }
                 if let Err(e) = self.send_key(k, true) {
                     out = Err(e);
                     break;
@@ -589,26 +593,37 @@ impl Platform for Hyprland {
     }
 
     fn displays(&self) -> Result<Vec<Display>> {
-        let mut session = self.inner.session.lock().unwrap_or_else(|e| e.into_inner());
-        session.sync_outputs(&self.inner.events);
-        Ok(session.state.build_displays().into_iter().map(|(d, _)| d).collect())
+        let (list, changed) = {
+            let mut session = self.inner.session.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = session.sync_outputs();
+            let list = session.state.build_displays().into_iter().map(|(d, _)| d).collect();
+            (list, changed)
+        };
+        if changed {
+            (self.inner.events)(Event::ScreensChanged);
+        }
+        Ok(list)
     }
 
     fn capture(&self, display: &Display) -> Result<Frame> {
-        let mut session = self.inner.session.lock().unwrap_or_else(|e| e.into_inner());
-        session.sync_outputs(&self.inner.events);
-        let displays = session.state.build_displays();
-        let Some((_, global_id)) = displays
-            .iter()
-            .find(|(d, _)| d.id == display.id)
-            .or_else(|| displays.first())
-        else {
-            return Err(Failure::Failed("画面が見つかりません。".into()));
+        let (result, changed) = {
+            let mut session = self.inner.session.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = session.sync_outputs();
+            let displays = session.state.build_displays();
+            let res = match displays.iter().find(|(d, _)| d.id == display.id) {
+                Some((_, global_id)) => match session.state.outputs.get(global_id) {
+                    Some(bound) => capture::capture_output(&session.conn, &session.screencopy, &session.shm, &bound.wl)
+                        .map_err(Failure::Failed),
+                    None => Err(Failure::Failed(format!("画面 {} はもうありません。", display.id))),
+                },
+                None => Err(Failure::Failed(format!("画面 {} はもうありません。", display.id))),
+            };
+            (res, changed)
         };
-        let Some(bound) = session.state.outputs.get(global_id) else {
-            return Err(Failure::Failed(format!("画面 {} はもうありません。", display.id)));
-        };
-        capture::capture_output(&session.conn, &session.screencopy, &session.shm, &bound.wl).map_err(Failure::Failed)
+        if changed {
+            (self.inner.events)(Event::ScreensChanged);
+        }
+        result
     }
 
     fn move_to(&self, x: i32, y: i32) -> Result<()> {
@@ -617,29 +632,26 @@ impl Platform for Hyprland {
         let Some((rx, ry, ex, ey)) = virtual_pointer_bounds(&displays, x, y) else {
             return Err(Failure::Failed("画面が見つかりません。".into()));
         };
-        let res = session
+        self.inner.note_sent();
+        session
             .input
             .move_absolute(&session.conn, rx, ry, ex, ey)
-            .map_err(Failure::Failed);
-        self.inner.note_sent();
-        res
+            .map_err(Failure::Failed)
     }
 
     fn button(&self, button: Button, down: bool) -> Result<()> {
         let session = self.inner.session.lock().unwrap_or_else(|e| e.into_inner());
-        let res = session
+        self.inner.note_sent();
+        session
             .input
             .button(&session.conn, button, down)
-            .map_err(Failure::Failed);
-        self.inner.note_sent();
-        res
+            .map_err(Failure::Failed)
     }
 
     fn wheel(&self, dx: i32, dy: i32) -> Result<()> {
         let session = self.inner.session.lock().unwrap_or_else(|e| e.into_inner());
-        let res = session.input.wheel(&session.conn, dx, dy).map_err(Failure::Failed);
         self.inner.note_sent();
-        res
+        session.input.wheel(&session.conn, dx, dy).map_err(Failure::Failed)
     }
 
     fn key(&self, key: &Key, down: bool) -> Result<()> {
@@ -666,12 +678,11 @@ impl Platform for Hyprland {
             }
             let mut session = self.inner.session.lock().unwrap_or_else(|e| e.into_inner());
             let conn = session.conn.clone();
-            let res = session
+            self.inner.note_sent();
+            session
                 .input
                 .type_char(&conn, c, self.inner.options.key_interval)
-                .map_err(Failure::Failed);
-            self.inner.note_sent();
-            res?;
+                .map_err(Failure::Failed)?;
         }
         Ok(())
     }
@@ -685,11 +696,16 @@ impl Platform for Hyprland {
     }
 
     fn needs_human(&self) -> Option<String> {
-        let locked = self.inner.rt.block_on(lock::is_locked(
+        match self.inner.rt.block_on(lock::status(
             self.inner.session_bus.as_ref(),
             self.inner.system_bus.as_ref(),
-        ));
-        locked.then(|| crate::LOCKED.to_string())
+        )) {
+            lock::Status::Unlocked => None,
+            lock::Status::Locked => Some(crate::LOCKED.to_string()),
+            lock::Status::Unknown(why) => Some(format!(
+                "画面のロック状態を確かめられませんでした（{why}）。安全のため、人が確かめるまで操作を止めています。"
+            )),
+        }
     }
 
     fn stop_key(&self) -> Option<Combo> {
@@ -754,5 +770,36 @@ mod tests {
         let (combo, note) = stop_key_note(&asked, "CTRL+ALT+SHIFT+s", Ok(""));
         assert_eq!(combo, Some(asked));
         assert!(note.contains("local.gasho.senju:stop"), "{note}");
+    }
+
+    #[test]
+    fn keeps_first_primary_at_origin_and_skips_incomplete_outputs() {
+        let left = OutputInfo {
+            name: Some("HDMI-A-1".into()),
+            logical_pos: Some((-1280, 0)),
+            logical_size: Some((1280, 720)),
+            ..OutputInfo::default()
+        };
+        let origin_a = OutputInfo {
+            name: Some("DP-1".into()),
+            logical_pos: Some((0, 0)),
+            logical_size: Some((1920, 1080)),
+            ..OutputInfo::default()
+        };
+        let origin_b = OutputInfo {
+            name: Some("DP-2".into()),
+            logical_pos: Some((0, 0)),
+            logical_size: Some((1920, 1080)),
+            ..OutputInfo::default()
+        };
+        let incomplete = OutputInfo::default();
+        let ds = displays_from_outputs(&[(1, &left), (2, &origin_a), (3, &origin_b), (4, &incomplete)]);
+        assert_eq!(ds.len(), 3);
+        let primaries: Vec<&str> = ds
+            .iter()
+            .filter(|(d, _)| d.primary)
+            .map(|(d, _)| d.id.as_str())
+            .collect();
+        assert_eq!(primaries, vec!["DP-1"]);
     }
 }

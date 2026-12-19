@@ -187,11 +187,16 @@ fn start(a: &RunArgs, record: Record) -> Result<Arc<Senju>, String> {
         Desktop::X11 => start_x11(a, record),
         Desktop::Hyprland => start_hyprland(a, record),
         Desktop::Wayland => {
-            if a.desktop.is_none()
-                && gasho_senju_wayland::hyprland::is_hyprland(|k| std::env::var(k).ok())
-                && !gasho_senju_wayland::has_remote_desktop()
-            {
-                return start_hyprland(a, record);
+            if a.desktop.is_none() && gasho_senju_wayland::hyprland::is_hyprland(|k| std::env::var(k).ok()) {
+                match gasho_senju_wayland::probe_remote_desktop() {
+                    gasho_senju_wayland::PortalProbe::Missing => return start_hyprland(a, record),
+                    gasho_senju_wayland::PortalProbe::Error(e) => {
+                        return Err(format!(
+                            "failed to probe RemoteDesktop portal on Hyprland ({e}): pass --desktop hyprland or --desktop wayland"
+                        ));
+                    }
+                    gasho_senju_wayland::PortalProbe::Available => {}
+                }
             }
             use gasho_senju_wayland::{Options as WaylandOptions, Wayland};
             let mut o = WaylandOptions::default();

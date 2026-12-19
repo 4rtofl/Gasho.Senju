@@ -202,39 +202,92 @@ pub(crate) fn typeable(c: char) -> bool {
     matches!(c, ' '..='~' | '\n' | '\t' | '\r')
 }
 
-/// Returns whether the desktop exposes usable `RemoteDesktop` and `ScreenCast` portals.
-/// Queries D-Bus directly with a private connection instead of `ashpd` so dropping this temporary runtime never
-/// poisons `ashpd`'s process-global cached connection.
-pub fn has_remote_desktop() -> bool {
+/// Result of probing `xdg-desktop-portal` for `RemoteDesktop` and `ScreenCast` without touching `ashpd`'s cache.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PortalProbe {
+    Available,
+    Missing,
+    Error(String),
+}
+
+/// Probes whether the desktop exposes `RemoteDesktop` (with keyboard and pointer) and `ScreenCast`.
+/// Uses a private `zbus` connection so dropping this temporary runtime never poisons `ashpd`'s process-global
+/// cached connection.
+pub fn probe_remote_desktop() -> PortalProbe {
     let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .thread_name("wayland-portal-probe")
         .enable_all()
         .build()
     else {
-        return false;
+        return PortalProbe::Error("cannot start portal probe runtime".into());
     };
     rt.block_on(async {
         let probe = async {
-            let conn = ashpd::zbus::Connection::session().await.ok()?;
+            let conn = match ashpd::zbus::Connection::session().await {
+                Ok(c) => c,
+                Err(e) => return PortalProbe::Error(format!("cannot connect to session D-Bus ({e})")),
+            };
             for iface in [
                 "org.freedesktop.portal.RemoteDesktop",
                 "org.freedesktop.portal.ScreenCast",
             ] {
-                conn.call_method(
-                    Some("org.freedesktop.portal.Desktop"),
+                let Ok(proxy) = ashpd::zbus::Proxy::new(
+                    &conn,
+                    "org.freedesktop.portal.Desktop",
                     "/org/freedesktop/portal/desktop",
-                    Some("org.freedesktop.DBus.Properties"),
-                    "Get",
-                    &(iface, "version"),
+                    iface,
                 )
                 .await
-                .ok()?;
+                else {
+                    return PortalProbe::Error(format!("cannot create proxy for {iface}"));
+                };
+                if let Err(e) = proxy.get_property::<u32>("version").await {
+                    let msg = e.to_string();
+                    if is_missing_interface(&msg) {
+                        return PortalProbe::Missing;
+                    }
+                    return PortalProbe::Error(format!("cannot query {iface} ({msg})"));
+                }
             }
-            Some(())
+            let Ok(remote_proxy) = ashpd::zbus::Proxy::new(
+                &conn,
+                "org.freedesktop.portal.Desktop",
+                "/org/freedesktop/portal/desktop",
+                "org.freedesktop.portal.RemoteDesktop",
+            )
+            .await
+            else {
+                return PortalProbe::Error("cannot create proxy for RemoteDesktop".into());
+            };
+            match remote_proxy.get_property::<u32>("AvailableDeviceTypes").await {
+                Ok(devices) => {
+                    // DeviceType::KEYBOARD (1) | DeviceType::POINTER (2)
+                    if devices & 0b11 != 0b11 {
+                        return PortalProbe::Missing;
+                    }
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    if is_missing_interface(&msg) {
+                        return PortalProbe::Missing;
+                    }
+                    return PortalProbe::Error(format!("cannot query AvailableDeviceTypes ({msg})"));
+                }
+            }
+            PortalProbe::Available
         };
-        matches!(tokio::time::timeout(Duration::from_secs(3), probe).await, Ok(Some(())))
+        tokio::time::timeout(Duration::from_secs(3), probe)
+            .await
+            .unwrap_or_else(|_| PortalProbe::Error("portal probe timed out".into()))
     })
+}
+
+fn is_missing_interface(msg: &str) -> bool {
+    msg.contains("UnknownInterface")
+        || msg.contains("No such interface")
+        || msg.contains("ServiceUnknown")
+        || msg.contains("InvalidArgs")
 }
 
 impl Wayland {

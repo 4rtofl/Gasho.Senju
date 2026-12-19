@@ -5,12 +5,16 @@
 //! Clipboard for Hyprland using `ext_data_control_manager_v1` (preferred) or `zwlr_data_control_manager_v1`.
 //! Unlike `wl_data_device`, data-control protocols do not require creating a window or stealing keyboard focus.
 //!
-//! When pasting text that cannot be typed directly (such as Japanese), the previous clipboard contents are saved
-//! across all advertised MIME types (up to `KEEP_AT_MOST`), replaced with the UTF-8 text, and restored after the
-//! target application reads the selection (or after `READ_WAIT`).
+//! Safety guarantees:
+//! - Reading the previous selection requires reaching EOF within a bounded total deadline; partial reads, I/O errors,
+//!   or selections exceeding `KEEP_AT_MOST` abort `put()` before replacing the clipboard.
+//! - Before restoring, pending Wayland events are processed; if our temporary source already lost ownership
+//!   (`Cancelled`), restore is skipped so the user's new copy is never overwritten.
+//! - Primary selection offers are destroyed immediately, and `Finished` disables the device.
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -33,21 +37,28 @@ use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_source_v1::{self, ZwlrDataControlSourceV1},
 };
 
-const TEXT_TYPES: [&str; 5] = [
-    "text/plain;charset=utf-8",
-    "text/plain",
-    "UTF8_STRING",
-    "TEXT",
-    "STRING",
-];
+// Advertise only UTF-8 text MIME types (never Latin-1 `STRING`).
+const TEXT_TYPES: [&str; 3] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"];
 const KEEP_AT_MOST: usize = 32 * 1024 * 1024;
-const READ_WAIT: Duration = Duration::from_millis(500);
+const SAVE_TIMEOUT: Duration = Duration::from_secs(2);
+const READ_TIMEOUT: Duration = Duration::from_millis(500);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const PASTE_GRACE: Duration = Duration::from_millis(150);
+const MAX_ACTIVE_WRITERS: usize = 8;
+
+static ACTIVE_WRITERS: AtomicUsize = AtomicUsize::new(0);
 
 type Content = Vec<(String, Vec<u8>)>;
 
 enum Job {
-    Put(String, mpsc::Sender<Result<(), String>>),
-    PutBack(mpsc::Sender<Result<(), String>>),
+    Put {
+        text: String,
+        expires: Instant,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+    PutBack {
+        reply: mpsc::Sender<Result<(), String>>,
+    },
 }
 
 pub struct Clipboard {
@@ -79,11 +90,16 @@ impl Clipboard {
     }
 
     pub fn put(&self, text: &str) -> Result<(), String> {
-        self.ask(|tx| Job::Put(text.to_string(), tx))
+        let expires = Instant::now() + Duration::from_secs(9);
+        self.ask(|reply| Job::Put {
+            text: text.to_string(),
+            expires,
+            reply,
+        })
     }
 
     pub fn put_back(&self) -> Result<(), String> {
-        self.ask(Job::PutBack)
+        self.ask(|reply| Job::PutBack { reply })
     }
 }
 
@@ -156,6 +172,13 @@ impl Device {
             _ => {}
         }
     }
+
+    fn destroy(&self) {
+        match self {
+            Device::Ext(d) => d.destroy(),
+            Device::Wlr(d) => d.destroy(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -165,7 +188,7 @@ struct State {
     sources: HashMap<ObjectId, Content>,
     owner: Option<ObjectId>,
     pasting: Option<ObjectId>,
-    pasted: u64,
+    finished: bool,
 }
 
 impl State {
@@ -179,19 +202,29 @@ impl State {
         self.selection = next;
     }
 
-    fn send_data(&mut self, source_id: ObjectId, mime_type: String, fd: OwnedFd) {
-        if self.pasting.as_ref() == Some(&source_id) {
-            self.pasted += 1;
+    fn discard_primary(&mut self, offer: Option<Offer>) {
+        if let Some(o) = offer {
+            self.offers.remove(&o.id());
+            o.destroy();
         }
-        let bytes = self
+    }
+
+    fn send_data(&mut self, source_id: ObjectId, mime_type: String, fd: OwnedFd) {
+        let Some(bytes) = self
             .sources
             .get(&source_id)
             .and_then(|c| c.iter().find(|(t, _)| *t == mime_type))
             .map(|(_, b)| b.clone())
-            .unwrap_or_default();
+        else {
+            return;
+        };
+        if ACTIVE_WRITERS.load(Ordering::Relaxed) >= MAX_ACTIVE_WRITERS {
+            return;
+        }
+        ACTIVE_WRITERS.fetch_add(1, Ordering::Relaxed);
         std::thread::spawn(move || {
-            let mut f = std::fs::File::from(fd);
-            let _ = f.write_all(&bytes);
+            write_with_timeout(fd, &bytes, WRITE_TIMEOUT);
+            ACTIVE_WRITERS.fetch_sub(1, Ordering::Relaxed);
         });
     }
 
@@ -203,14 +236,47 @@ impl State {
     }
 }
 
+fn write_with_timeout(fd: OwnedFd, bytes: &[u8], timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    let mut file = std::fs::File::from(fd);
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        let ts = Timespec {
+            tv_sec: remaining.as_secs() as i64,
+            tv_nsec: remaining.subsec_nanos() as i64,
+        };
+        let bfd = file.as_fd();
+        let mut pfd = [PollFd::new(&bfd, PollFlags::OUT)];
+        match poll(&mut pfd, Some(&ts)) {
+            Ok(0) => return,
+            Ok(_) => {
+                if pfd[0].revents().intersects(PollFlags::ERR | PollFlags::HUP) {
+                    return;
+                }
+                match file.write(&bytes[offset..]) {
+                    Ok(0) => return,
+                    Ok(n) => offset += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => return,
+                }
+            }
+            Err(e) if e == rustix::io::Errno::INTR => {}
+            Err(_) => return,
+        }
+    }
+}
+
 struct Client {
     conn: Connection,
     queue: EventQueue<State>,
     manager: Manager,
-    device: Device,
+    device: Option<Device>,
     state: State,
     saved: Option<Content>,
-    pasted_before: u64,
 }
 
 impl Client {
@@ -237,10 +303,9 @@ impl Client {
             conn,
             queue,
             manager,
-            device,
+            device: Some(device),
             state,
             saved: None,
-            pasted_before: 0,
         })
     }
 
@@ -258,21 +323,25 @@ impl Client {
             if poll(&mut pfds, None).is_err() {
                 continue;
             }
-            let wake_ready = pfds[0].revents().contains(PollFlags::IN);
+            let wake_revents = pfds[0].revents();
             let conn_ready = pfds
                 .get(1)
                 .is_some_and(|p| p.revents().intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR));
             drop(pfds);
-            if wake_ready {
+            if wake_revents.intersects(PollFlags::HUP | PollFlags::ERR) {
+                return;
+            }
+            if wake_revents.contains(PollFlags::IN) {
                 let mut buf = [0u8; 64];
                 let _ = rustix::io::read(&wake, &mut buf);
                 drop(guard);
                 loop {
                     match rx.try_recv() {
-                        Ok(Job::Put(text, reply)) => {
-                            let _ = reply.send(self.put(&text));
+                        Ok(Job::Put { text, expires, reply }) => {
+                            let res = self.put(&text, expires);
+                            let _ = reply.send(res);
                         }
-                        Ok(Job::PutBack(reply)) => {
+                        Ok(Job::PutBack { reply }) => {
                             let _ = reply.send(self.put_back());
                         }
                         Err(mpsc::TryRecvError::Empty) => break,
@@ -288,72 +357,89 @@ impl Client {
         }
     }
 
-    fn read_offer(&mut self, offer: &Offer, mime: &str, left: usize) -> Option<Vec<u8>> {
-        let (rx, tx) = rustix::pipe::pipe().ok()?;
+    fn device(&self) -> Result<&Device, String> {
+        if self.state.finished {
+            return Err("the compositor invalidated the data-control device".into());
+        }
+        self.device
+            .as_ref()
+            .ok_or_else(|| "the data-control device is no longer available".into())
+    }
+
+    fn read_offer(&mut self, offer: &Offer, mime: &str, left: usize, deadline: Instant) -> Result<Vec<u8>, String> {
+        let (rx, tx) = rustix::pipe::pipe().map_err(|e| format!("pipe failed: {e}"))?;
         offer.receive(mime.to_string(), tx.as_fd());
         drop(tx);
-        let _ = self.conn.flush();
+        self.conn.flush().map_err(|e| e.to_string())?;
         let mut out = Vec::new();
-        let deadline = Instant::now() + READ_WAIT;
+        let per_mime = Instant::now() + READ_TIMEOUT;
+        let stop_at = deadline.min(per_mime);
         let mut file = std::fs::File::from(rx);
         let mut buf = [0u8; 8192];
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = stop_at.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                break;
+                return Err(format!("timed out reading clipboard MIME {mime}"));
             }
             let ts = Timespec {
                 tv_sec: remaining.as_secs() as i64,
                 tv_nsec: remaining.subsec_nanos() as i64,
             };
-            let fd = file.as_fd();
-            let mut pfd = [PollFd::new(&fd, PollFlags::IN)];
+            let bfd = file.as_fd();
+            let mut pfd = [PollFd::new(&bfd, PollFlags::IN)];
             match poll(&mut pfd, Some(&ts)) {
-                Ok(0) => break,
+                Ok(0) => return Err(format!("timed out reading clipboard MIME {mime}")),
                 Ok(_) => match file.read(&mut buf) {
-                    Ok(0) => break,
+                    Ok(0) => return Ok(out),
                     Ok(n) => {
                         if out.len() + n > left {
-                            return None;
+                            return Err(format!("clipboard exceeds {KEEP_AT_MOST} bytes"));
                         }
                         out.extend_from_slice(&buf[..n]);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(_) => return None,
+                    Err(e) => return Err(format!("failed to read clipboard MIME {mime}: {e}")),
                 },
                 Err(e) if e == rustix::io::Errno::INTR => {}
-                Err(_) => return None,
+                Err(e) => return Err(format!("poll failed reading clipboard MIME {mime}: {e}")),
             }
         }
-        Some(out)
     }
 
-    fn save_current(&mut self) -> Content {
+    fn save_current(&mut self, deadline: Instant) -> Result<(Option<ObjectId>, Content), String> {
         if let Some(id) = self.state.owner.clone()
             && let Some(content) = self.state.sources.get(&id)
         {
-            return content.clone();
+            let sel_id = self.state.selection.as_ref().map(Offer::id);
+            return Ok((sel_id, content.clone()));
         }
         let Some(offer) = self.state.selection.take() else {
-            return Vec::new();
+            return Ok((None, Vec::new()));
         };
-        let mimes = self.state.offers.remove(&offer.id()).unwrap_or_default();
+        let offer_id = offer.id();
+        let mimes = self.state.offers.remove(&offer_id).unwrap_or_default();
         let mut saved = Vec::new();
         let mut total = 0usize;
         for mime in mimes {
             if mime == "TARGETS" || mime == "MULTIPLE" || mime == "TIMESTAMP" || mime == "SAVE_TARGETS" {
                 continue;
             }
-            if let Some(bytes) = self.read_offer(&offer, &mime, KEEP_AT_MOST.saturating_sub(total)) {
-                total += bytes.len();
-                saved.push((mime, bytes));
-            }
+            let bytes = match self.read_offer(&offer, &mime, KEEP_AT_MOST.saturating_sub(total), deadline) {
+                Ok(b) => b,
+                Err(e) => {
+                    offer.destroy();
+                    return Err(e);
+                }
+            };
+            total += bytes.len();
+            saved.push((mime, bytes));
         }
         offer.destroy();
-        saved
+        Ok((Some(offer_id), saved))
     }
 
-    fn set_source(&mut self, content: Content) -> ObjectId {
+    fn set_source(&mut self, content: Content) -> Result<ObjectId, String> {
+        let device = self.device()?;
         let qh = self.queue.handle();
         let source = match &self.manager {
             Manager::Ext(m) => Source::Ext(m.create_data_source(&qh, ())),
@@ -365,33 +451,45 @@ impl Client {
         let id = source.id();
         self.state.sources.insert(id.clone(), content);
         self.state.owner = Some(id.clone());
-        self.device.set_selection(Some(&source));
-        let _ = self.conn.flush();
-        let _ = self.queue.roundtrip(&mut self.state);
-        id
+        device.set_selection(Some(&source));
+        self.conn.flush().map_err(|e| e.to_string())?;
+        self.queue.roundtrip(&mut self.state).map_err(|e| e.to_string())?;
+        Ok(id)
     }
 
-    fn put(&mut self, text: &str) -> Result<(), String> {
-        let _ = self.queue.roundtrip(&mut self.state);
-        self.saved = Some(self.save_current());
+    fn put(&mut self, text: &str, expires: Instant) -> Result<(), String> {
+        self.device()?;
+        self.queue.roundtrip(&mut self.state).map_err(|e| e.to_string())?;
+        let deadline = expires.min(Instant::now() + SAVE_TIMEOUT);
+        let (orig_offer_id, saved) = self.save_current(deadline)?;
+        if Instant::now() >= expires {
+            return Err("clipboard paste request expired before replacing selection".into());
+        }
+        // Check if another client replaced the selection while we were saving it.
+        self.queue
+            .dispatch_pending(&mut self.state)
+            .map_err(|e| e.to_string())?;
+        let current_offer_id = self.state.selection.as_ref().map(Offer::id);
+        if orig_offer_id.is_some() && current_offer_id.is_some() && current_offer_id != orig_offer_id {
+            return Err("clipboard changed while saving previous contents".into());
+        }
+        self.saved = Some(saved);
         let content: Content = TEXT_TYPES
             .iter()
             .map(|t| ((*t).to_string(), text.as_bytes().to_vec()))
             .collect();
-        self.pasted_before = self.state.pasted;
-        let id = self.set_source(content);
+        let id = self.set_source(content)?;
         self.state.pasting = Some(id);
         Ok(())
     }
 
     fn put_back(&mut self) -> Result<(), String> {
-        let deadline = Instant::now() + READ_WAIT;
-        while self.state.pasted == self.pasted_before && Instant::now() < deadline {
+        // Keep the temporary text available long enough for the target app to process Ctrl+V even if a clipboard
+        // history daemon also reads it first.
+        let deadline = Instant::now() + PASTE_GRACE;
+        while Instant::now() < deadline {
             let _ = self.queue.dispatch_pending(&mut self.state);
             let _ = self.conn.flush();
-            if self.state.pasted != self.pasted_before {
-                break;
-            }
             let Some(guard) = self.queue.prepare_read() else {
                 continue;
             };
@@ -411,17 +509,33 @@ impl Client {
                 let _ = guard.read();
             }
         }
-        self.state.pasting = None;
+        self.queue.roundtrip(&mut self.state).map_err(|e| e.to_string())?;
+        let pasting = self.state.pasting.take();
         let saved = self.saved.take().unwrap_or_default();
+        // If our temporary source already lost ownership (e.g. the user copied something else), do not overwrite it.
+        if pasting.is_some() && self.state.owner != pasting {
+            return Ok(());
+        }
+        let device = self.device()?;
         if saved.is_empty() {
-            self.device.set_selection(None);
+            device.set_selection(None);
             self.state.owner = None;
-            let _ = self.conn.flush();
-            let _ = self.queue.roundtrip(&mut self.state);
+            self.conn.flush().map_err(|e| e.to_string())?;
+            self.queue.roundtrip(&mut self.state).map_err(|e| e.to_string())?;
         } else {
-            let _ = self.set_source(saved);
+            self.set_source(saved)?;
         }
         Ok(())
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        if let Some(d) = self.device.take()
+            && !self.state.finished
+        {
+            d.destroy();
+        }
     }
 }
 
@@ -474,6 +588,12 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for State {
             }
             ext_data_control_device_v1::Event::Selection { id } => {
                 st.replace_selection(id.map(Offer::Ext));
+            }
+            ext_data_control_device_v1::Event::PrimarySelection { id } => {
+                st.discard_primary(id.map(Offer::Ext));
+            }
+            ext_data_control_device_v1::Event::Finished => {
+                st.finished = true;
             }
             _ => {}
         }
@@ -536,6 +656,12 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for State {
             }
             zwlr_data_control_device_v1::Event::Selection { id } => {
                 st.replace_selection(id.map(Offer::Wlr));
+            }
+            zwlr_data_control_device_v1::Event::PrimarySelection { id } => {
+                st.discard_primary(id.map(Offer::Wlr));
+            }
+            zwlr_data_control_device_v1::Event::Finished => {
+                st.finished = true;
             }
             _ => {}
         }

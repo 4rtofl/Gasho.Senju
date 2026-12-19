@@ -26,10 +26,12 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1:
 const KEY_LEFTCTRL: u32 = 29;
 const KEY_LEFTSHIFT: u32 = 42;
 const KEY_LEFTALT: u32 = 56;
+const KEY_CAPSLOCK: u32 = 58;
 const KEY_LEFTMETA: u32 = 125;
 
 // XKB modifier bits matching `modifier_map` in `US_KEYMAP`.
 const MOD_SHIFT: u32 = 1 << 0;
+const MOD_LOCK: u32 = 1 << 1;
 const MOD_CTRL: u32 = 1 << 2;
 const MOD_ALT: u32 = 1 << 3;
 const MOD_SUPER: u32 = 1 << 6;
@@ -75,6 +77,14 @@ xkb_keymap {
       level_name[Level1] = \"Base\";
       level_name[Level2] = \"Shift\";
     };
+    type \"ALPHABETIC\" {
+      modifiers = Shift+Lock;
+      map[Shift] = Level2;
+      map[Lock] = Level2;
+      map[Shift+Lock] = Level1;
+      level_name[Level1] = \"Base\";
+      level_name[Level2] = \"Caps\";
+    };
   };
   xkb_compatibility \"(unnamed)\" {
     interpret Shift_L+AnyOf(all) { action = SetMods(modifiers=Shift,clearLocks); };
@@ -100,41 +110,41 @@ xkb_keymap {
     key <AE12> { [ equal, plus ] };
     key <BKSP> { [ BackSpace ] };
     key <TAB> { [ Tab ] };
-    key <AD01> { [ q, Q ] };
-    key <AD02> { [ w, W ] };
-    key <AD03> { [ e, E ] };
-    key <AD04> { [ r, R ] };
-    key <AD05> { [ t, T ] };
-    key <AD06> { [ y, Y ] };
-    key <AD07> { [ u, U ] };
-    key <AD08> { [ i, I ] };
-    key <AD09> { [ o, O ] };
-    key <AD10> { [ p, P ] };
+    key <AD01> { type[Group1] = \"ALPHABETIC\", [ q, Q ] };
+    key <AD02> { type[Group1] = \"ALPHABETIC\", [ w, W ] };
+    key <AD03> { type[Group1] = \"ALPHABETIC\", [ e, E ] };
+    key <AD04> { type[Group1] = \"ALPHABETIC\", [ r, R ] };
+    key <AD05> { type[Group1] = \"ALPHABETIC\", [ t, T ] };
+    key <AD06> { type[Group1] = \"ALPHABETIC\", [ y, Y ] };
+    key <AD07> { type[Group1] = \"ALPHABETIC\", [ u, U ] };
+    key <AD08> { type[Group1] = \"ALPHABETIC\", [ i, I ] };
+    key <AD09> { type[Group1] = \"ALPHABETIC\", [ o, O ] };
+    key <AD10> { type[Group1] = \"ALPHABETIC\", [ p, P ] };
     key <AD11> { [ bracketleft, braceleft ] };
     key <AD12> { [ bracketright, braceright ] };
     key <RTRN> { [ Return ] };
     key <LCTL> { [ Control_L ] };
-    key <AC01> { [ a, A ] };
-    key <AC02> { [ s, S ] };
-    key <AC03> { [ d, D ] };
-    key <AC04> { [ f, F ] };
-    key <AC05> { [ g, G ] };
-    key <AC06> { [ h, H ] };
-    key <AC07> { [ j, J ] };
-    key <AC08> { [ k, K ] };
-    key <AC09> { [ l, L ] };
+    key <AC01> { type[Group1] = \"ALPHABETIC\", [ a, A ] };
+    key <AC02> { type[Group1] = \"ALPHABETIC\", [ s, S ] };
+    key <AC03> { type[Group1] = \"ALPHABETIC\", [ d, D ] };
+    key <AC04> { type[Group1] = \"ALPHABETIC\", [ f, F ] };
+    key <AC05> { type[Group1] = \"ALPHABETIC\", [ g, G ] };
+    key <AC06> { type[Group1] = \"ALPHABETIC\", [ h, H ] };
+    key <AC07> { type[Group1] = \"ALPHABETIC\", [ j, J ] };
+    key <AC08> { type[Group1] = \"ALPHABETIC\", [ k, K ] };
+    key <AC09> { type[Group1] = \"ALPHABETIC\", [ l, L ] };
     key <AC10> { [ semicolon, colon ] };
     key <AC11> { [ apostrophe, quotedbl ] };
     key <TLDE> { [ grave, asciitilde ] };
     key <LFSH> { [ Shift_L ] };
     key <BKSL> { [ backslash, bar ] };
-    key <AB01> { [ z, Z ] };
-    key <AB02> { [ x, X ] };
-    key <AB03> { [ c, C ] };
-    key <AB04> { [ v, V ] };
-    key <AB05> { [ b, B ] };
-    key <AB06> { [ n, N ] };
-    key <AB07> { [ m, M ] };
+    key <AB01> { type[Group1] = \"ALPHABETIC\", [ z, Z ] };
+    key <AB02> { type[Group1] = \"ALPHABETIC\", [ x, X ] };
+    key <AB03> { type[Group1] = \"ALPHABETIC\", [ c, C ] };
+    key <AB04> { type[Group1] = \"ALPHABETIC\", [ v, V ] };
+    key <AB05> { type[Group1] = \"ALPHABETIC\", [ b, B ] };
+    key <AB06> { type[Group1] = \"ALPHABETIC\", [ n, N ] };
+    key <AB07> { type[Group1] = \"ALPHABETIC\", [ m, M ] };
     key <AB08> { [ comma, less ] };
     key <AB09> { [ period, greater ] };
     key <AB10> { [ slash, question ] };
@@ -344,6 +354,8 @@ pub struct Input {
     keyboard: ZwpVirtualKeyboardV1,
     started: Instant,
     depressed: HashSet<u32>,
+    auto_shifted: HashSet<u32>,
+    locked_mods: u32,
 }
 
 impl Input {
@@ -376,6 +388,8 @@ impl Input {
             keyboard,
             started: Instant::now(),
             depressed: HashSet::new(),
+            auto_shifted: HashSet::new(),
+            locked_mods: 0,
         })
     }
 
@@ -436,20 +450,35 @@ impl Input {
     fn send_key(&mut self, conn: &Connection, keycode: u32, down: bool) -> Result<(), String> {
         let state = if down { 1 } else { 0 };
         self.keyboard.key(self.time_ms(), keycode, state);
-        if modifier_bit(keycode) != 0 {
+        if keycode == KEY_CAPSLOCK && down {
+            self.locked_mods ^= MOD_LOCK;
+            self.keyboard.modifiers(self.modifier_mask(), 0, self.locked_mods, 0);
+        } else if modifier_bit(keycode) != 0 {
             if down {
                 self.depressed.insert(keycode);
             } else {
                 self.depressed.remove(&keycode);
             }
-            self.keyboard.modifiers(self.modifier_mask(), 0, 0, 0);
+            self.keyboard.modifiers(self.modifier_mask(), 0, self.locked_mods, 0);
         }
         conn.flush().map_err(|e| e.to_string())
     }
 
     pub fn key(&mut self, conn: &Connection, key: &Key, down: bool) -> Result<(), String> {
-        let (keycode, _) = evdev_of_key(key).ok_or_else(|| format!("unsupported key: {key:?}"))?;
-        self.send_key(conn, keycode, down)
+        let (keycode, needs_shift) = evdev_of_key(key).ok_or_else(|| format!("unsupported key: {key:?}"))?;
+        if down {
+            if needs_shift && !self.depressed.contains(&KEY_LEFTSHIFT) {
+                self.send_key(conn, KEY_LEFTSHIFT, true)?;
+                self.auto_shifted.insert(keycode);
+            }
+            self.send_key(conn, keycode, true)
+        } else {
+            let res = self.send_key(conn, keycode, false);
+            if self.auto_shifted.remove(&keycode) && self.auto_shifted.is_empty() {
+                let _ = self.send_key(conn, KEY_LEFTSHIFT, false);
+            }
+            res
+        }
     }
 
     pub fn type_char(&mut self, conn: &Connection, c: char, interval: Duration) -> Result<(), String> {

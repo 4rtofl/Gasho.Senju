@@ -233,10 +233,8 @@ impl Dispatch<WlRegistry, GlobalListContents> for WaylandState {
             } if interface == WlOutput::interface().name => {
                 state.bind_output(name, version, qh);
             }
-            wl_registry::Event::GlobalRemove { name } => {
-                if state.outputs.remove(&name).is_some() {
-                    state.outputs_dirty = true;
-                }
+            wl_registry::Event::GlobalRemove { name } if state.outputs.remove(&name).is_some() => {
+                state.outputs_dirty = true;
             }
             _ => {}
         }
@@ -288,11 +286,12 @@ impl Dispatch<WlOutput, u32> for WaylandState {
                 output.info.scale = factor;
                 state.outputs_dirty = true;
             }
-            wl_output::Event::Geometry { transform, .. } => {
-                if let WEnum::Value(t) = transform {
-                    output.info.rotated = is_rotated(t);
-                    state.outputs_dirty = true;
-                }
+            wl_output::Event::Geometry {
+                transform: WEnum::Value(t),
+                ..
+            } => {
+                output.info.rotated = is_rotated(t);
+                state.outputs_dirty = true;
             }
             _ => {}
         }

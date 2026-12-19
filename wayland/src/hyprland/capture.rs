@@ -69,7 +69,7 @@ fn decode_to_rgb(data: &[u8], spec: ShmSpec, y_invert: bool) -> Result<Frame, St
     for y in 0..height {
         let src_y = if y_invert { height - 1 - y } else { y };
         let row = &data[src_y * stride..src_y * stride + width * 4];
-        for px in row.chunks_exact(4) {
+        for px in row.as_chunks::<4>().0 {
             if bgr {
                 // Little-endian XRGB/ARGB is [B, G, R, X/A].
                 rgb.extend_from_slice(&[px[2], px[1], px[0]]);
@@ -135,10 +135,8 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for CaptureState {
             zwlr_screencopy_frame_v1::Event::BufferDone => {
                 state.buffer_done = true;
             }
-            zwlr_screencopy_frame_v1::Event::Flags { flags } => {
-                if let WEnum::Value(f) = flags {
-                    state.y_invert = f.contains(FrameFlags::YInvert);
-                }
+            zwlr_screencopy_frame_v1::Event::Flags { flags: WEnum::Value(f) } => {
+                state.y_invert = f.contains(FrameFlags::YInvert);
             }
             zwlr_screencopy_frame_v1::Event::Ready { .. } => {
                 state.ready = true;

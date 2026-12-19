@@ -144,13 +144,6 @@ impl Source {
             Source::Wlr(s) => s.offer(mime_type),
         }
     }
-
-    fn destroy(&self) {
-        match self {
-            Source::Ext(s) => s.destroy(),
-            Source::Wlr(s) => s.destroy(),
-        }
-    }
 }
 
 impl Device {

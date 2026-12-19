@@ -265,7 +265,12 @@ impl Client {
             if poll(&mut pfds, None).is_err() {
                 continue;
             }
-            if pfds[0].revents().contains(PollFlags::IN) {
+            let wake_ready = pfds[0].revents().contains(PollFlags::IN);
+            let conn_ready = pfds
+                .get(1)
+                .is_some_and(|p| p.revents().intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR));
+            drop(pfds);
+            if wake_ready {
                 let mut buf = [0u8; 64];
                 let _ = rustix::io::read(&wake, &mut buf);
                 drop(guard);
@@ -281,10 +286,8 @@ impl Client {
                         Err(mpsc::TryRecvError::Disconnected) => return,
                     }
                 }
-            } else if let Some(g) = guard
-                && pfds[1]
-                    .revents()
-                    .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
+            } else if conn_ready
+                && let Some(g) = guard
                 && g.read().is_err()
             {
                 return;

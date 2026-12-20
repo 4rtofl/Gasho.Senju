@@ -1,0 +1,312 @@
+// SPDX-FileCopyrightText: 2026 4rtofl
+//
+// SPDX-License-Identifier: MPL-2.0
+
+// install.sh, and how a release fills it in (pack.ts): node --test scripts/*.test.ts
+//
+// install.sh runs here against a release made up in a temporary folder (GASHO_SENJU_RELEASES=file://…), in a HOME of
+// its own, whose gasho-senju only writes down how it was run. uname is faked through PATH for the machine, and so are
+// open, pkill, pgrep and ditto, so that nothing of this machine is opened or stopped: macOS's part runs on Linux too.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, test } from "node:test";
+import { APP } from "./native.ts";
+import { archiveName, INSTALL_SH, installScript, installTemplate, type Manifest, readInstallScript, shaPlaceholder, zip } from "./pack.ts";
+
+const template = fs.readFileSync(installTemplate(), "utf8");
+const made: string[] = [];
+after(() => {
+  for (const dir of made) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+type Machine = "linux-x64" | "darwin-arm64";
+const UNAME: Record<string, string> = {
+  "linux-x64": "Linux x86_64",
+  "darwin-arm64": "Darwin arm64",
+  "linux-arm64": "Linux aarch64",
+};
+
+test("a release writes its version and the SHA-256 of the archives of macOS and Linux into install.sh", () => {
+  assert.equal(shaPlaceholder("darwin-arm64"), "@SHA256_DARWIN_ARM64@");
+  const manifest: Manifest = {
+    version: "1.2.3",
+    platforms: {
+      "linux-x64": { file: archiveName("linux-x64"), sha256: "a".repeat(64), size: 1 },
+      "windows-x64": { file: archiveName("windows-x64"), sha256: "b".repeat(64), size: 1 },
+    },
+  };
+  const text = installScript(template, manifest);
+  assert.deepEqual(readInstallScript(text), { version: "1.2.3", sha256: { "darwin-arm64": "", "linux-x64": "a".repeat(64) } });
+  assert.doesNotMatch(text, /@(VERSION|SHA256_[A-Z0-9_]+)@/);
+  // The rest of it as it is.
+  assert.equal(text.split("\n").length, template.split("\n").length);
+  assert.throws(() => installScript(`${template}\nX="@SHA256_PLAN9_MIPS@"\n`, manifest), /@SHA256_PLAN9_MIPS@ is left unfilled/);
+});
+
+interface Made {
+  dir: string;
+  home: string;
+  apps: string;
+  releases: string;
+  script: string;
+  /** What gasho-senju, open and pkill were run with, a line each. */
+  log: string;
+}
+
+/** The programs install.sh may run, put first in PATH: they write down how they were run, in `log`. */
+function fakeTools(dir: string, machine: string, log: string): string {
+  const bin = path.join(dir, "bin");
+  fs.mkdirSync(bin);
+  const [os_, arch] = UNAME[machine]!.split(" ");
+  const tool = (name: string, body: string) => fs.writeFileSync(path.join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  tool("uname", `case "$1" in -s) echo ${os_} ;; -m) echo ${arch} ;; *) echo ${os_} ;; esac`);
+  tool("open", `echo "open $*" >> "${log}"`);
+  tool("pkill", `echo "pkill $*" >> "${log}"`);
+  // Nothing is running.
+  tool("pgrep", "exit 1");
+  // macOS's ditto, as install.sh runs it (ditto -x -k <zip> <folder>), done with unzip.
+  tool("ditto", `[ "$1 $2" = "-x -k" ] || { echo "ditto $*: not as install.sh runs it" >&2; exit 2; }\nunzip -q "$3" -d "$4"`);
+  return bin;
+}
+
+/** A gasho-senju that writes down how it was run; register writes the registration where gasho-senju keeps it. */
+function fakeSenju(log: string, o: { registerExit?: number; versionExit?: number }): string {
+  return `#!/bin/sh
+echo "gasho-senju $*" >> "${log}"
+case "$1" in
+  register)
+    [ ${o.registerExit ?? 0} = 0 ] || { echo "gasho-senju: the Gasho server refused the code" >&2; exit ${o.registerExit}; }
+    mkdir -p "$HOME/.config/gasho" && echo '{"server":"x","deviceId":"d","token":"t","name":"n"}' > "$HOME/.config/gasho/senju.json" ;;
+  version)
+    [ ${o.versionExit ?? 0} = 0 ] || { echo "gasho-senju: error while loading shared libraries: libpipewire-0.3.so.0" >&2; exit ${o.versionExit}; }
+    echo "gasho-senju 1.0.0" ;;
+esac
+`;
+}
+
+/** A release of 1.0.0 for `machine` in <dir>/releases/1.0.0/, and its install.sh. */
+function makeRelease(machine: Machine, o: { registerExit?: number; versionExit?: number; badSha?: boolean } = {}): Made {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "senju-install-test-"));
+  made.push(dir);
+  const log = path.join(dir, "ran.log");
+  const home = path.join(dir, "home");
+  const apps = path.join(dir, "Applications");
+  fs.mkdirSync(home);
+  fs.mkdirSync(apps);
+  const releases = path.join(dir, "releases");
+  fs.mkdirSync(path.join(releases, "1.0.0"), { recursive: true });
+  const file = archiveName(machine);
+  const archive = path.join(releases, "1.0.0", file);
+  const program = fakeSenju(log, o);
+  if (machine === "darwin-arm64") {
+    const entry = (rel: string, data: string, mode = 0o644) => ({ name: `${APP}/${rel}`, data: Buffer.from(data), mode });
+    fs.writeFileSync(archive, zip([entry("Contents/Info.plist", "<plist/>\n"), entry("Contents/MacOS/gasho-senju", program, 0o755)]));
+  } else {
+    const unpacked = path.join(dir, "unpacked");
+    fs.mkdirSync(unpacked);
+    fs.writeFileSync(path.join(unpacked, "gasho-senju"), program, { mode: 0o755 });
+    const tar = spawnSync("tar", ["-czf", archive, "-C", unpacked, "gasho-senju"]);
+    assert.equal(tar.status, 0, String(tar.stderr));
+  }
+  const sha = o.badSha ? "0".repeat(64) : crypto.createHash("sha256").update(fs.readFileSync(archive)).digest("hex");
+  const script = path.join(dir, INSTALL_SH);
+  fs.writeFileSync(script, installScript(template, { version: "1.0.0", platforms: { [machine]: { file, sha256: sha, size: 0 } } }));
+  return { dir, home, apps, releases, script, log };
+}
+
+/** Runs install.sh as `curl … | sh -s -- …` does (the script on stdin), as `machine`, in a desktop session or not. */
+function runScript(m: Made, machine: string, args: string[], o: { desktop?: boolean; env?: Record<string, string> } = {}) {
+  const tmp = path.join(m.dir, "tmp");
+  fs.mkdirSync(tmp, { recursive: true });
+  const bin = fs.existsSync(path.join(m.dir, "bin")) ? path.join(m.dir, "bin") : fakeTools(m.dir, machine, m.log);
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v !== undefined && !/^(DISPLAY|WAYLAND_DISPLAY|XDG_CONFIG_HOME|GASHO_SENJU_CONFIG)$/.test(k)) env[k] = v;
+  }
+  Object.assign(env, {
+    PATH: `${bin}:${process.env.PATH}`,
+    HOME: m.home,
+    TMPDIR: tmp,
+    GASHO_SENJU_RELEASES: `file://${m.releases}`,
+    GASHO_SENJU_APPLICATIONS: m.apps,
+    ...(o.desktop ? { DISPLAY: ":0" } : {}),
+    ...o.env,
+  });
+  return spawnSync("sh", ["-s", "--", ...args], { input: fs.readFileSync(m.script), encoding: "utf8", env });
+}
+
+function ran(m: Made): string[] {
+  return fs.existsSync(m.log) ? fs.readFileSync(m.log, "utf8").split("\n").filter(Boolean) : [];
+}
+
+/** Waits for gasho-senju started in the background to write down that it ran. */
+async function ranEventually(m: Made, line: string): Promise<string[]> {
+  for (let i = 0; i < 50 && !ran(m).includes(line); i++) await new Promise((r) => setTimeout(r, 100));
+  return ran(m);
+}
+
+const REGISTER = ["--server", "http://gasho:7740", "--code", "ABCD-1234"];
+
+test("on Linux, install.sh checks the release, registers it, puts it in ~/.local/bin and starts it in the desktop and at each login", async () => {
+  const m = makeRelease("linux-x64");
+  const r = runScript(m, "linux-x64", [...REGISTER, "--name", "my desk"], { desktop: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /downloading gasho-senju 1\.0\.0 for linux-x64 from file:\/\/.*\/1\.0\.0\/gasho-senju-linux-x64\.tar\.gz/);
+  assert.match(r.stdout, /checked its SHA-256/);
+  const program = path.join(m.home, ".local/bin/gasho-senju");
+  assert.ok(fs.statSync(program).mode & 0o100);
+  const autostart = fs.readFileSync(path.join(m.home, ".config/autostart/local.gasho.senju.desktop"), "utf8");
+  assert.match(autostart, /^\[Desktop Entry\]\nType=Application\nName=Gasho Senju\n/);
+  assert.match(autostart, new RegExp(`\\nExec="${program}" run\\n`));
+  const lines = await ranEventually(m, "gasho-senju run");
+  assert.deepEqual(lines, [
+    "gasho-senju version",
+    "gasho-senju register --server http://gasho:7740 --code ABCD-1234 --name my desk",
+    "pkill -x gasho-senju",
+    "gasho-senju run",
+  ]);
+  assert.match(r.stdout, /started gasho-senju/);
+  // The temporary folder is gone.
+  assert.deepEqual(fs.readdirSync(path.join(m.dir, "tmp")), []);
+});
+
+test("on Linux outside a desktop session, install.sh leaves gasho-senju to start at the next login", () => {
+  const m = makeRelease("linux-x64");
+  const r = runScript(m, "linux-x64", REGISTER);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(fs.existsSync(path.join(m.home, ".config/autostart/local.gasho.senju.desktop")));
+  assert.ok(!ran(m).includes("gasho-senju run"));
+  assert.match(r.stdout, /no desktop session here .*: gasho-senju starts the next time you log in to the desktop/);
+});
+
+test("on macOS, install.sh puts Gasho Senju.app in /Applications, registers it, opens it with LaunchServices and at each login", () => {
+  const m = makeRelease("darwin-arm64");
+  const r = runScript(m, "darwin-arm64", REGISTER);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /downloading gasho-senju 1\.0\.0 for darwin-arm64 from file:\/\/.*\/1\.0\.0\/gasho-senju-darwin-arm64\.zip/);
+  const app = path.join(m.apps, APP);
+  assert.ok(fs.statSync(path.join(app, "Contents/MacOS/gasho-senju")).mode & 0o100);
+  assert.deepEqual(ran(m), ["gasho-senju register --server http://gasho:7740 --code ABCD-1234", "pkill -x gasho-senju", `open -a ${app}`]);
+  const agent = fs.readFileSync(path.join(m.home, "Library/LaunchAgents/org.4rtofl.gasho-senju.login.plist"), "utf8");
+  assert.match(agent, /<key>Label<\/key>\s*<string>org\.4rtofl\.gasho-senju\.login<\/string>/);
+  assert.match(agent, new RegExp(`<key>ProgramArguments</key>\\s*<array>\\s*<string>/usr/bin/open</string>\\s*<string>-a</string>\\s*<string>${app}</string>\\s*</array>`));
+  assert.match(agent, /<key>RunAtLoad<\/key>\s*<true\/>/);
+  assert.match(r.stdout, /screen recording and accessibility/);
+  assert.deepEqual(fs.readdirSync(path.join(m.dir, "tmp")), []);
+});
+
+test("on macOS, an app there is replaced by the new one", () => {
+  const m = makeRelease("darwin-arm64");
+  const old = path.join(m.apps, APP, "Contents");
+  fs.mkdirSync(old, { recursive: true });
+  fs.writeFileSync(path.join(old, "old-file"), "of the version before\n");
+  const r = runScript(m, "darwin-arm64", REGISTER);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(!fs.existsSync(path.join(old, "old-file")));
+  assert.ok(fs.existsSync(path.join(old, "MacOS/gasho-senju")));
+  assert.deepEqual(fs.readdirSync(m.apps), [APP]);
+});
+
+test("without --server and --code, install.sh updates a gasho-senju registered before, and refuses one never registered", async () => {
+  const m = makeRelease("linux-x64");
+  const none = runScript(m, "linux-x64", [], { desktop: true });
+  assert.equal(none.status, 1);
+  assert.match(none.stderr, /gasho-senju is not registered on this machine .*: give --server and --code/);
+  assert.ok(!fs.existsSync(path.join(m.home, ".local/bin/gasho-senju")));
+
+  fs.mkdirSync(path.join(m.home, ".config/gasho"), { recursive: true });
+  fs.writeFileSync(path.join(m.home, ".config/gasho/senju.json"), "{}\n");
+  const again = runScript(m, "linux-x64", [], { desktop: true });
+  assert.equal(again.status, 0, again.stderr);
+  const lines = await ranEventually(m, "gasho-senju run");
+  assert.ok(!lines.some((l) => l.startsWith("gasho-senju register")), lines.join("\n"));
+  assert.ok(fs.existsSync(path.join(m.home, ".local/bin/gasho-senju")));
+});
+
+test("the registration GASHO_SENJU_CONFIG names is the one looked for", () => {
+  const m = makeRelease("linux-x64");
+  const config = path.join(m.dir, "elsewhere.json");
+  fs.writeFileSync(config, "{}\n");
+  const r = runScript(m, "linux-x64", [], { env: { GASHO_SENJU_CONFIG: config } });
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test("--server without --code, or an option it does not know, is refused before anything is downloaded", () => {
+  for (const args of [["--server", "http://gasho:7740"], ["--code", "ABCD-1234"], [...REGISTER, "--force"], ["--server"]]) {
+    const m = makeRelease("linux-x64");
+    const r = runScript(m, "linux-x64", args);
+    assert.equal(r.status, 1, args.join(" "));
+    assert.match(r.stderr, /usage: .*install\.sh .*--server <url> --code <code>/, args.join(" "));
+    assert.doesNotMatch(r.stdout, /downloading/, args.join(" "));
+    assert.deepEqual(ran(m), []);
+  }
+});
+
+test("a code the Gasho server refuses changes nothing", () => {
+  for (const machine of ["linux-x64", "darwin-arm64"] as const) {
+    const m = makeRelease(machine, { registerExit: 1 });
+    const r = runScript(m, machine, REGISTER, { desktop: true });
+    assert.equal(r.status, 1, machine);
+    assert.match(r.stderr, /the Gasho server refused the code/, machine);
+    assert.match(r.stderr, /could not register gasho-senju with http:\/\/gasho:7740, so nothing was changed/, machine);
+    assert.ok(!fs.existsSync(path.join(m.home, ".local/bin")), machine);
+    assert.ok(!fs.existsSync(path.join(m.home, ".config/autostart")), machine);
+    assert.ok(!fs.existsSync(path.join(m.home, "Library")), machine);
+    assert.deepEqual(fs.readdirSync(m.apps), [], machine);
+    assert.ok(!ran(m).some((l) => l.startsWith("pkill") || l.startsWith("open")), machine);
+    assert.deepEqual(fs.readdirSync(path.join(m.dir, "tmp")), [], machine);
+  }
+});
+
+test("on Linux, a gasho-senju that cannot start here (no PipeWire's library) is not installed", () => {
+  const m = makeRelease("linux-x64", { versionExit: 127 });
+  const r = runScript(m, "linux-x64", REGISTER, { desktop: true });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /libpipewire-0\.3\.so\.0/);
+  assert.match(r.stderr, /gasho-senju 1\.0\.0 cannot start on this machine/);
+  assert.ok(!fs.existsSync(path.join(m.home, ".local/bin")));
+  assert.ok(!ran(m).some((l) => l.startsWith("gasho-senju register")));
+});
+
+test("an archive whose SHA-256 does not match is not unpacked nor run", () => {
+  for (const machine of ["linux-x64", "darwin-arm64"] as const) {
+    const m = makeRelease(machine, { badSha: true });
+    const r = runScript(m, machine, REGISTER);
+    assert.equal(r.status, 1, machine);
+    assert.match(r.stderr, /has SHA-256 [0-9a-f]{64}, not 0{64}: it is not the release of gasho-senju 1\.0\.0, so nothing was changed/, machine);
+    assert.deepEqual(ran(m), [], machine);
+    assert.deepEqual(fs.readdirSync(path.join(m.dir, "tmp")), [], machine);
+  }
+});
+
+test("a release that is not there stops install.sh", () => {
+  const m = makeRelease("linux-x64");
+  fs.rmSync(path.join(m.releases, "1.0.0"), { recursive: true });
+  const r = runScript(m, "linux-x64", REGISTER);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /could not download file:\/\//);
+  assert.deepEqual(ran(m), []);
+});
+
+test("on another machine install.sh says which it runs on, and the template refuses to run", () => {
+  const m = makeRelease("linux-x64");
+  const r = runScript(m, "linux-arm64", REGISTER);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /no release for this machine \(Linux aarch64\); it runs on macOS \(Apple silicon\) and Linux \(x86_64\)/);
+  assert.deepEqual(ran(m), []);
+
+  // A release without the archive of a supported machine.
+  const mac = makeRelease("linux-x64");
+  const none = runScript(mac, "darwin-arm64", REGISTER);
+  assert.equal(none.status, 1);
+  assert.match(none.stderr, /gasho-senju 1\.0\.0 has no release for darwin-arm64/);
+
+  fs.writeFileSync(m.script, template);
+  const t = runScript(m, "linux-x64", REGISTER);
+  assert.equal(t.status, 1);
+  assert.match(t.stderr, /this is the template of install.sh/);
+});

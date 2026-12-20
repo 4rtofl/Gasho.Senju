@@ -122,6 +122,16 @@ test("the same series raises z when the sources changed", async () => {
   assert.deepEqual(plan.release?.pulls, [30]);
 });
 
+test("a change of install.sh raises z too: the release carries it", async () => {
+  const { root, git } = repo(["senju-v1.8.0"]);
+  fs.writeFileSync(path.join(root, "scripts/install.sh"), "#!/bin/sh\n");
+  git("add", ".");
+  git("commit", "-q", "-m", "install.sh");
+  const plan = await planOf(root, { published: ["1.8.0"], versionsUrl: series("1.8"), pulls: () => [] });
+  assert.equal(plan.release?.version, "1.8.1");
+  assert.equal(plan.release?.bump, "patch");
+});
+
 test("the same series with no change in the sources releases nothing", async () => {
   const { root, change } = repo(["senju-v1.8.0"]);
   change("README.md");

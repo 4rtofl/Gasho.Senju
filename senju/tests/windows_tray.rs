@@ -348,8 +348,10 @@ async fn double_clicked_it_registers_stays_in_the_tray_and_its_menu_changes_the_
     assert!(window(form_class, Some(register_title), pid).is_some());
     set_text(form, 102, CODE);
     press(form, 1);
+    // Closed: gone, or already the window opened again after the Gasho server's answer, which can come before this looks.
+    let first = form;
     until("the window to close", || {
-        window(form_class, Some(register_title), pid).is_none().then_some(())
+        (window(form_class, Some(register_title), pid) != Some(first)).then_some(())
     });
     assert!(
         hub.pairs()
@@ -360,7 +362,7 @@ async fn double_clicked_it_registers_stays_in_the_tray_and_its_menu_changes_the_
 
     // The Gasho server does not know it: the window opens again, saying so.
     let form = until("the window to register again", || {
-        window(form_class, Some(register_title), pid)
+        window(form_class, Some(register_title), pid).filter(|w| *w != first)
     });
     sleep(Duration::from_millis(800));
     shot("tray-3-register-again", Some(rect(form)));

@@ -30,8 +30,8 @@ pub use mac::{DEFAULT_STOP_KEY, MAGIC, Macos, Options, stop_key_label};
 pub const IDENTIFIER: &str = "org.4rtofl.gasho-senju";
 
 // 一時：darwin-arm64 の job の確かめ（4rtofl/Gasho.Senju#28）。マージの前に消す。
-#[cfg(all(test, target_os = "macos"))]
-#[test]
-fn ci_check_test_fails() {
-    panic!("4rtofl/Gasho.Senju#28: the test step of darwin-arm64 fails");
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+fn ci_check_clippy_fails() -> u8 {
+    return 1;
 }

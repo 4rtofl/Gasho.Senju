@@ -9,14 +9,21 @@
 //! (UAC) and windows of a higher integrity level (an administrator's) as reasons to wait for the person.
 //!
 //! It runs as a process of the person's session, never as a service: input goes to the session's desktop, and the
-//! person sees the icon and can press the stop key.
+//! person sees the icon and can press the stop key. The icon's menu (4rtofl/Gasho.Epic#1087) stops and starts it, and
+//! changes its settings; [`app`] has what the program needs around it on Windows (the console, one at a time, the
+//! settings' file, the start at logon, the windows to register and to choose the stop key).
 #![cfg(windows)]
 
+pub mod app;
 mod capture;
 mod displays;
 mod guard;
 mod input;
+mod register;
+pub mod settings;
 mod shell;
+mod stop_key;
+mod ui;
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -32,14 +39,34 @@ use windows::Win32::UI::HiDpi::{
 };
 
 /// What can be set.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Options {
     /// Stops gasho-senju, and starts it again pressed by the person.
     pub stop_key: Combo,
-    /// Shows gasho-senju's state as an icon in the notification area.
+    /// Shows gasho-senju's state on its icon in the notification area (its colour). Without it, the icon is a plain
+    /// outline: it stays, for its menu.
     pub mark: bool,
+    /// The person's touch of the mouse or the keyboard stops gasho-senju.
+    pub touch_stop: bool,
     /// Between characters typed.
     pub char_interval: Duration,
+    /// The icon's menu, beyond "gasho-senju を終わる": the program's.
+    pub menu: Option<Arc<dyn Menu>>,
+    /// Names the hidden window (`gasho-senju <instance>`): a second gasho-senju finds it by that (see [`app::single`]).
+    pub instance: Option<String>,
+}
+
+impl std::fmt::Debug for Options {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Options")
+            .field("stop_key", &self.stop_key)
+            .field("mark", &self.mark)
+            .field("touch_stop", &self.touch_stop)
+            .field("char_interval", &self.char_interval)
+            .field("menu", &self.menu.is_some())
+            .field("instance", &self.instance)
+            .finish()
+    }
 }
 
 impl Default for Options {
@@ -47,9 +74,48 @@ impl Default for Options {
         Options {
             stop_key: keys::parse_combo(DEFAULT_STOP_KEY).expect("the stop key reads"),
             mark: true,
+            touch_stop: true,
             char_interval: Duration::from_millis(10),
+            menu: None,
+            instance: None,
         }
     }
+}
+
+/// What the icon's menu shows of the program, read each time it opens.
+#[derive(Clone, Debug, Default)]
+pub struct MenuState {
+    /// The first line, which cannot be picked: connected or not, stopped or not, and why.
+    pub line: String,
+    /// The stop switch is on: the menu offers "再開する" instead of "止める".
+    pub stopped: bool,
+    /// The record is kept.
+    pub log: bool,
+    /// gasho-senju starts at logon (HKCU's Run).
+    pub at_logon: bool,
+    /// It stopped connecting (another gasho-senju took its place): the menu offers "つなぎ直す".
+    pub reconnect: bool,
+}
+
+/// What the person picked in the icon's menu. The toggles carry their new value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    Stop,
+    Resume,
+    StopKey,
+    Mark(bool),
+    TouchStop(bool),
+    Log(bool),
+    AtLogon(bool),
+    Register,
+    Reconnect,
+}
+
+/// The program behind the icon's menu. Called on the window's thread: it does not block (a window of its own goes on
+/// a thread of its own).
+pub trait Menu: Send + Sync + 'static {
+    fn state(&self) -> MenuState;
+    fn pick(&self, pick: Pick);
 }
 
 pub const DEFAULT_STOP_KEY: &str = "ctrl+alt+shift+s";
@@ -63,6 +129,12 @@ const OWN_AFTER: Duration = Duration::from_millis(500);
 pub(crate) struct Shared {
     pub events: Events,
     pub options: Options,
+    /// The stop key now (the menu changes it): `options.stop_key` is the first.
+    pub stop_key: Mutex<Combo>,
+    pub mark: AtomicBool,
+    pub touch_stop: AtomicBool,
+    /// Until when (ms since `epoch`) the person's touch does not stop gasho-senju: just after the menu started it.
+    quiet_until: AtomicU64,
     /// The hidden window that gets the hot key, the icon's messages and the session's changes (an HWND).
     pub hwnd: AtomicIsize,
     epoch: Instant,
@@ -81,6 +153,15 @@ pub(crate) struct Shared {
 impl Shared {
     fn now_ms(&self) -> u64 {
         self.epoch.elapsed().as_millis() as u64
+    }
+
+    /// Whether the person's touch stops gasho-senju now.
+    pub fn touch_stops(&self) -> bool {
+        self.touch_stop.load(Ordering::SeqCst) && self.now_ms() >= self.quiet_until.load(Ordering::SeqCst)
+    }
+
+    pub fn stop_key(&self) -> Combo {
+        self.stop_key.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn own_for_a_while(&self) {
@@ -122,6 +203,10 @@ impl Windows {
         guard::check_own_elevation()?;
         let s = Arc::new(Shared {
             events,
+            stop_key: Mutex::new(options.stop_key.clone()),
+            mark: AtomicBool::new(options.mark),
+            touch_stop: AtomicBool::new(options.touch_stop),
+            quiet_until: AtomicU64::new(0),
             options,
             hwnd: AtomicIsize::new(0),
             epoch: Instant::now(),
@@ -136,6 +221,47 @@ impl Windows {
             s,
             capture: Mutex::new(capture::Capture::default()),
         })
+    }
+
+    /// What the program changes while it runs.
+    pub fn handle(&self) -> Handle {
+        Handle(self.s.clone())
+    }
+}
+
+/// The Windows part's settings and its icon, for the program while it runs (from any thread).
+#[derive(Clone)]
+pub struct Handle(Arc<Shared>);
+
+impl Handle {
+    pub fn set_mark(&self, on: bool) {
+        self.0.mark.store(on, Ordering::SeqCst);
+        shell::refresh(&self.0);
+    }
+
+    pub fn set_touch_stop(&self, on: bool) {
+        self.0.touch_stop.store(on, Ordering::SeqCst);
+    }
+
+    /// The person's touch does not stop gasho-senju for `d` (after the menu started it again: the person still has the
+    /// mouse in hand).
+    pub fn quiet_for(&self, d: Duration) {
+        let s = &self.0;
+        s.quiet_until.store(s.now_ms() + d.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    pub fn stop_key(&self) -> Combo {
+        self.0.stop_key()
+    }
+
+    /// Makes `combo` the stop key, if the keyboard has its key and no other program holds it.
+    pub fn set_stop_key(&self, combo: Combo) -> std::result::Result<(), String> {
+        shell::set_stop_key(&self.0, combo)
+    }
+
+    /// Tells the person something, as a notification of the icon.
+    pub fn notify(&self, title: &str, text: &str, warning: bool) {
+        shell::notify(&self.0, title, text, warning);
     }
 }
 
@@ -190,7 +316,7 @@ impl Platform for Windows {
     }
 
     fn stop_key(&self) -> Option<Combo> {
-        Some(self.s.options.stop_key.clone())
+        Some(self.s.stop_key())
     }
 
     fn show(&self, shown: Shown) {

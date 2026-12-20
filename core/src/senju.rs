@@ -266,6 +266,21 @@ impl Senju {
         self.state().stopped.is_some()
     }
 
+    /// Why the stop switch is on, for people, when it is.
+    pub fn stop_reason(&self) -> Option<String> {
+        self.state().stopped.as_ref().map(|s| s.why.clone())
+    }
+
+    /// Connected to the Gasho server (welcomed) now.
+    pub fn is_connected(&self) -> bool {
+        self.state().connected
+    }
+
+    /// What the desktop waits for the person for, as last told or asked.
+    pub fn waits_for_person(&self) -> Option<String> {
+        self.state().needs_human()
+    }
+
     /// Turns the stop switch on: every command is refused until the person starts gasho-senju again.
     pub fn stop(&self, why: &str) {
         {

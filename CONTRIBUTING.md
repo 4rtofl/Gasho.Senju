@@ -65,8 +65,9 @@ gh run view <run の ID> -R 4rtofl/Gasho.Senju --log-failed
 | ビルドの workflow | Artifact | 中身 |
 |---|---|---|
 | `build.yml`（`Build`） | `build-linux-x64` | `gasho-senju`（linux-x64 の release ビルド。リリースと同じく `ubuntu:22.04` のコンテナーで組み、glibc 2.35 以降と `libpipewire-0.3.so.0` で動く） |
+| `ci.yml`（`CI`）の `test (windows-x64)` | `windows-exe` | `gasho-senju.exe`（試験で組んだ debug ビルド。release と同じく GUI のサブシステムで、ダブルクリックや通知領域のメニューを実機で試せる。release より遅く大きい） |
 
-Artifact には `gasho-senju` だけが入り、7 日で消えます。linux-x64 だけで、ほかの OS は選べません（macOS と Windows のものは、下の「リリース」の試しの Artifact `release` にあります）。ブランチは push してから流します。PR を出したブランチなら、PR の `build (linux-x64)` の run の Artifact も同じものです。
+`build-linux-x64` には `gasho-senju` だけが入り、7 日で消えます。linux-x64 だけで、ほかの OS は選べません（macOS と Windows の release ビルドは、下の「リリース」の試しの Artifact `release` にあります）。Windows の exe を試すだけなら、PR の `test (windows-x64)` の run の `windows-exe`（7 日で消える）を受け取ります（`gh run download <run> -R 4rtofl/Gasho.Senju -n windows-exe -D <dir>`）。ブランチは push してから流します。PR を出したブランチなら、PR の `build (linux-x64)` の run の Artifact も同じものです。
 
 ```sh
 branch=feat/123-example
@@ -132,7 +133,9 @@ CI の `test (linux-wayland-kde)` は、`ubuntu-22.04` のランナーで流し�
 
 `senju/tests/windows.rs` は、Windows の画面で gasho-senju を実際に動かし、最前面の試験の窓を撮り、押し、edit の欄に日本語（と、BMP の外の字）を打ちます。止めるスイッチ（人がマウスに触れたとき・止めるキー）で命令が断られることも確かめます。X11 の試験と同じく、Gasho サーバーは仮のもの（`testhub/`）です。
 
-この試験は、その機械の画面に入力を送るので、`GASHO_SENJU_TEST_WINDOWS=1` のときだけ動き、無いときは飛ばします。CI の `test (windows-x64)` は、GitHub の Windows のランナーの画面で流します。手元で流すのは、利用者が頼んだときと、GitHub Actions が使えないときだけです（上の「手元で確かめる」）。手元の Windows で流すときは、試験のあいだ（30 秒ほど）マウスとキーボードに触れないでください。触れると、gasho-senju が人の操作とみなして止まり、試験が落ちます。
+`senju/tests/windows_tray.rs` は、ダブルクリックしたときの gasho-senju を確かめます。exe が GUI のサブシステムであること、`version`・`help`・`run` の出力がコンソールに出ること、引数なしで開くと登録の窓が出て、登録のあと常駐してつながること、Gasho サーバーが登録を知らないと答えると窓が出直すこと、通知領域のメニュー（仮の右クリックで開き、項目をマウスで押す）で止めるキー・印・人が触れたら止まる・ログ・ログオン時に起動するを変えると `senju-settings.json` と HKCU の Run に残ること、1 つの登録に 2 つ目が動かないこと、です。`windows.rs` が最前面の窓を残すので、別の試験の exe にしています。設定のファイル・Run の値・mutex の決め方は、`windows/` の単体の試験（`settings.rs`・`app.rs`・`stop_key.rs`）でも確かめます。
+
+これらの試験は、その機械の画面に入力を送るので、`GASHO_SENJU_TEST_WINDOWS=1` のときだけ動き、無いときは飛ばします。CI の `test (windows-x64)` は、GitHub の Windows のランナーの画面で流します。手元で流すのは、利用者が頼んだときと、GitHub Actions が使えないときだけです（上の「手元で確かめる」）。手元の Windows で流すときは、試験のあいだ（30 秒ほど）マウスとキーボードに触れないでください。触れると、gasho-senju が人の操作とみなして止まり、試験が落ちます。
 
 ```powershell
 $env:GASHO_SENJU_TEST_WINDOWS = "1"

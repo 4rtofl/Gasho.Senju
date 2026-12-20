@@ -19,8 +19,8 @@ use serde_json::{Value, json};
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 pub struct Record {
-    path: Option<PathBuf>,
-    file: Mutex<Option<File>>,
+    /// Where it is kept, and the file open there: changed together (Windows' menu turns the record on and off).
+    file: Mutex<(Option<PathBuf>, Option<File>)>,
 }
 
 /// Where the record is kept: GASHO_SENJU_LOG, else $XDG_STATE_HOME/gasho/senju.jsonl (~/.local/state), and
@@ -78,28 +78,35 @@ impl Record {
     /// Keeps nothing.
     pub fn none() -> Record {
         Record {
-            path: None,
-            file: Mutex::new(None),
+            file: Mutex::new((None, None)),
         }
     }
 
     pub fn at(path: PathBuf) -> Record {
         Record {
-            path: Some(path),
-            file: Mutex::new(None),
+            file: Mutex::new((Some(path), None)),
         }
     }
 
-    pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
+    fn kept(&self) -> std::sync::MutexGuard<'_, (Option<PathBuf>, Option<File>)> {
+        self.file.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn path(&self) -> Option<PathBuf> {
+        self.kept().0.clone()
+    }
+
+    /// Keeps the record from now on in `path`, or nowhere.
+    pub fn set_path(&self, path: Option<PathBuf>) {
+        *self.kept() = (path, None);
     }
 
     fn write(&self, mut line: Value) {
-        let Some(path) = &self.path else { return };
+        let mut kept = self.kept();
+        let (Some(path), file) = &mut *kept else { return };
         line["at"] = json!(now_ms());
         let mut text = line.to_string();
         text.push('\n');
-        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
         if file
             .as_ref()
             .and_then(|f| f.metadata().ok())
@@ -108,7 +115,7 @@ impl Record {
             *file = None;
             let mut old = path.clone().into_os_string();
             old.push(".1");
-            let _ = fs::rename(path, old);
+            let _ = fs::rename(&*path, old);
         }
         if file.is_none() {
             match open(path) {
@@ -191,6 +198,15 @@ mod tests {
         assert!(lines[0]["result"]["image"].get("data").is_none());
         assert!(!text.contains("AAAA"));
         assert_eq!(lines[1]["event"], "stopped");
+        // Turned off, it keeps nothing; turned on again elsewhere, it keeps there.
+        r.set_path(None);
+        r.event("unseen", None);
+        assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 2);
+        let other = dir.path().join("other.jsonl");
+        r.set_path(Some(other.clone()));
+        assert_eq!(r.path(), Some(other.clone()));
+        r.event("seen", None);
+        assert!(fs::read_to_string(&other).unwrap().contains("\"seen\""));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

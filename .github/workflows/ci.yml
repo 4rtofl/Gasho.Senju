@@ -194,6 +194,15 @@ jobs:
           name: windows-shots
           path: ${{ runner.temp }}/shots
           if-no-files-found: ignore
+      # The program the test ran (a debug build, of the GUI subsystem as a release's), for trying it on a Windows
+      # machine by hand: gh run download <run> -n windows-exe.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-exe
+          path: target/debug/gasho-senju.exe
+          if-no-files-found: ignore
+          retention-days: 7
 
   # macOS's lints and tests in one job: macOS runners are few and shared by every repository of the account, so a run
   # waits for one only once (4rtofl/Gasho.Epic#1165). The tests come first; clippy and the scripts' syntax run after

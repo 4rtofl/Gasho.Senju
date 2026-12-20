@@ -3,23 +3,43 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! gasho-senju: registers with the Gasho server, then runs on the desktop, connected to it, until stopped.
+//!
+//! On Windows it is a program of the GUI subsystem: a double click opens no console. Started from one, it joins it
+//! (AttachConsole), so that its commands and their output are as they were (4rtofl/Gasho.Epic#1087).
+#![cfg_attr(windows, windows_subsystem = "windows")]
 use std::process::ExitCode;
+#[cfg(not(windows))]
 use std::sync::Arc;
 
-use gasho_senju_core::credentials::{Credentials, credentials_path, load_credentials, register, save_credentials};
+#[cfg(not(windows))]
+use gasho_senju_core::credentials::{Credentials, load_credentials};
+use gasho_senju_core::credentials::{credentials_path, register, save_credentials};
+#[cfg(not(windows))]
 use gasho_senju_core::hub::{self, Backoff, Connect, End};
+#[cfg(not(windows))]
 use gasho_senju_core::record::{self, Record};
-use gasho_senju_core::senju::{Options, Senju};
+use gasho_senju_core::senju::Options;
+#[cfg(not(windows))]
+use gasho_senju_core::senju::Senju;
+
+#[cfg(windows)]
+mod tray;
 
 const USAGE: &str = "\
 usage:
   gasho-senju register --server <url> --code <code> [--name <name>]
       Registers this desktop with the Gasho server (a code from Gasho's settings).
-  gasho-senju [run] [--desktop x11|wayland|hyprland] [--display <:0>] [--stop-key <keys>] [--max-image <px>] [--no-mark]
-                    [--no-guard] [--log <file> | --no-log]
-      Runs, connected to the Gasho server, until stopped (Ctrl+C, or from its mark in the menu bar on macOS).
-      --desktop and --display are Linux's only. On macOS, it is opened as an app (open -a \"Gasho Senju\" --args run
-      ...), not started from a shell or another program: macOS gives its permissions to the program that starts it.
+  gasho-senju [run] [--desktop x11|wayland|hyprland] [--display <:0>] [--stop-key <keys>] [--max-image <px>]
+                    [--no-mark] [--no-touch-stop] [--no-guard] [--log <file> | --no-log]
+      Runs, connected to the Gasho server, until stopped (Ctrl+C, or from its mark in the menu bar on macOS, from its
+      icon in the notification area on Windows). --desktop and --display are Linux's only, --no-touch-stop Windows'.
+      On macOS, it is opened as an app (open -a \"Gasho Senju\" --args run ...), not started from a shell or another
+      program: macOS gives its permissions to the program that starts it.
+      On Windows, opened without arguments (a double click, the start at logon), it stays in the notification area,
+      and opens a window to register first when it has no registration. Its icon's menu stops and starts it, and
+      changes the stop key, the mark, the stop by the person's touch, the record and the start at logon: kept in
+      senju-settings.json beside the registration (GASHO_SENJU_SETTINGS), and used at the next start, unless its
+      arguments say otherwise. One gasho-senju runs for a registration on a machine.
   gasho-senju version
 
 On Linux, the desktop is Wayland in a Wayland session (XDG_SESSION_TYPE, else WAYLAND_DISPLAY), else X11 (DISPLAY).
@@ -27,12 +47,13 @@ On Hyprland without a RemoteDesktop portal, the native Hyprland Wayland backend 
 --desktop or --display says otherwise.
 
 The stop key (ctrl+alt+shift+s unless --stop-key says otherwise; Control+Option+Shift+S on a Mac) stops gasho-senju:
-every command is refused until the person presses it again. Touching the mouse or the keyboard stops it too.
---no-mark shows no mark of its state (a square in a corner on X11, an icon in the notification area on Windows, in the
-menu bar on macOS). Wayland has no mark, and does not tell gasho-senju of the person's touch: the desktop asks the
-person the first time whether gasho-senju may see and use the screen, and shows that it is shared. The stop key is
-asked of the desktop (its GlobalShortcuts portal: GNOME 48 and later, KDE Plasma 6), which may ask the person and let
-them choose other keys; ending the sharing stops gasho-senju too, and is the only way without that portal.
+every command is refused until the person presses it again. Touching the mouse or the keyboard stops it too (on
+Windows, unless --no-touch-stop says not to). --no-mark shows no mark of its state (a square in a corner on X11, in the
+menu bar on macOS; on Windows its icon stays, for its menu, but without the state's colour). Wayland has no mark, and
+does not tell gasho-senju of the person's touch: the desktop asks the person the first time whether gasho-senju may see
+and use the screen, and shows that it is shared. The stop key is asked of the desktop (its GlobalShortcuts portal:
+GNOME 48 and later, KDE Plasma 6), which may ask the person and let them choose other keys; ending the sharing stops
+gasho-senju too, and is the only way without that portal.
 
 Files: GASHO_SENJU_CONFIG (~/.config/gasho/senju.json; %APPDATA%\\gasho\\senju.json on Windows) keeps the
 registration, GASHO_SENJU_LOG ($XDG_STATE_HOME/gasho/senju.jsonl; %LOCALAPPDATA%\\gasho\\senju.jsonl on Windows) the
@@ -104,7 +125,9 @@ struct RunArgs {
     desktop: Option<String>,
     display: Option<String>,
     stop_key: Option<String>,
-    mark: bool,
+    /// As the arguments say (`--no-mark`: `Some(false)`), or not said.
+    mark: Option<bool>,
+    touch_stop: Option<bool>,
     options: Options,
     log: Option<Option<std::path::PathBuf>>,
 }
@@ -114,7 +137,8 @@ fn run_args(args: &[String]) -> Result<RunArgs, String> {
         desktop: None,
         display: None,
         stop_key: None,
-        mark: true,
+        mark: None,
+        touch_stop: None,
         options: Options::default(),
         log: None,
     };
@@ -132,7 +156,8 @@ fn run_args(args: &[String]) -> Result<RunArgs, String> {
                     .filter(|n| (256..=8192).contains(n))
                     .ok_or_else(|| format!("--max-image: {v} is not 256 to 8192"))?;
             }
-            "--no-mark" => a.mark = false,
+            "--no-mark" => a.mark = Some(false),
+            "--no-touch-stop" => a.touch_stop = Some(false),
             "--no-guard" => a.options.guard = false,
             "--log" => a.log = Some(Some(value(args, &mut i)?.into())),
             "--no-log" => a.log = Some(None),
@@ -183,6 +208,9 @@ fn desktop(flag: Option<&str>, display: bool, env: impl Fn(&str) -> Option<Strin
 
 #[cfg(target_os = "linux")]
 fn start(a: &RunArgs, record: Record) -> Result<Arc<Senju>, String> {
+    if a.touch_stop.is_some() {
+        return Err("--no-touch-stop is Windows' only, for now".into());
+    }
     match desktop(a.desktop.as_deref(), a.display.is_some(), |k| std::env::var(k).ok())? {
         Desktop::X11 => start_x11(a, record),
         Desktop::Hyprland => start_hyprland(a, record),
@@ -226,29 +254,13 @@ fn start_x11(a: &RunArgs, record: Record) -> Result<Arc<Senju>, String> {
     }
     let mut o = X11Options {
         display: a.display.clone(),
-        mark: a.mark,
+        mark: a.mark.unwrap_or(true),
         ..X11Options::default()
     };
     if let Some(k) = &a.stop_key {
         o.stop_key = stop_key(k)?;
     }
     Senju::start(|events| X11::open(o, events), a.options.clone(), record)
-}
-
-#[cfg(windows)]
-fn start(a: &RunArgs, record: Record) -> Result<Arc<Senju>, String> {
-    use gasho_senju_windows::{Options as WindowsOptions, Windows};
-    if a.display.is_some() {
-        return Err("--display is for X11: on Windows, gasho-senju shows every screen of the desktop".into());
-    }
-    let mut o = WindowsOptions {
-        mark: a.mark,
-        ..WindowsOptions::default()
-    };
-    if let Some(k) = &a.stop_key {
-        o.stop_key = stop_key(k)?;
-    }
-    Senju::start(|events| Windows::open(o, events), a.options.clone(), record)
 }
 
 #[cfg(target_os = "macos")]
@@ -260,6 +272,9 @@ fn start(a: &RunArgs, record: Record) -> Result<Arc<Senju>, String> {
     // Opened by LaunchServices, gasho-senju is its own responsible process: macOS asks for it and keeps what the
     // person allows it. Started from a shell or another program (gasho-daemon), macOS would ask for that program,
     // and give the permissions to it and to everything it starts (the agents).
+    if a.touch_stop.is_some() {
+        return Err("--no-touch-stop is Windows' only, for now".into());
+    }
     if std::os::unix::process::parent_id() != 1 {
         return Err(
             "open gasho-senju as an app (open -a \"Gasho Senju\" --args run), not from a shell or another program: \
@@ -268,7 +283,7 @@ fn start(a: &RunArgs, record: Record) -> Result<Arc<Senju>, String> {
         );
     }
     let mut o = MacOptions {
-        mark: a.mark,
+        mark: a.mark.unwrap_or(true),
         ..MacOptions::default()
     };
     if let Some(k) = &a.stop_key {
@@ -282,6 +297,7 @@ fn start(_: &RunArgs, _: Record) -> Result<Arc<Senju>, String> {
     Err("gasho-senju runs on Linux (X11 and Wayland), Windows and macOS only, for now".into())
 }
 
+#[cfg(not(windows))]
 fn run(args: &[String]) -> Result<ExitCode, String> {
     let a = run_args(args)?;
     let file = credentials_path();
@@ -305,6 +321,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
 }
 
 /// Stays connected to the Gasho server until stopped (Ctrl+C).
+#[cfg(not(windows))]
 fn serve(senju: Arc<Senju>, credentials: Credentials, file: std::path::PathBuf) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -342,7 +359,13 @@ fn stderr_is_nowhere() -> bool {
 }
 
 fn main() -> ExitCode {
+    // Whether anyone sees the standard error: a double click, or the start at logon, has no console.
+    #[cfg(windows)]
+    let console = gasho_senju_windows::app::attach_console();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Without arguments, on Windows: it stays in the notification area (a double click, the start at logon).
+    #[cfg(windows)]
+    let resident = args.is_empty();
     let (command, rest) = match args.first().map(String::as_str) {
         Some(c @ ("register" | "run" | "version" | "--version" | "help" | "--help" | "-h")) => (c, &args[1..]),
         _ => ("run", &args[..]),
@@ -357,10 +380,18 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             Ok(ExitCode::SUCCESS)
         }
+        #[cfg(windows)]
+        _ => tray::run(rest, resident, console).map(|_| ExitCode::SUCCESS),
+        #[cfg(not(windows))]
         _ => run(rest),
     };
     result.unwrap_or_else(|e| {
         eprintln!("gasho-senju: {e}");
+        // Without a console, nobody would see it.
+        #[cfg(windows)]
+        if !console {
+            gasho_senju_windows::app::message_box(&e, true);
+        }
         // Opened from the Finder, nothing shows the standard error.
         #[cfg(target_os = "macos")]
         if command == "run" && stderr_is_nowhere() {

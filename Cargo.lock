@@ -508,6 +508,9 @@ name = "gasho-senju-windows"
 version = "0.1.0"
 dependencies = [
  "gasho-senju-core",
+ "serde",
+ "serde_json",
+ "tempfile",
  "windows",
 ]
 

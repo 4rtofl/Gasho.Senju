@@ -84,14 +84,14 @@ tar -xzf gasho-senju-linux-x64.tar.gz -C ~/.local/bin
 
 X11 と Wayland のどちらで動くかは、起動したセッションで決まります。違いは次のとおりです（詳しくは、下の「[使い方（Linux・X11）](#使い方linuxx11)」と「[使い方（Linux・Wayland）](#使い方linuxwayland)」）。
 
-| | X11 | Wayland（GNOME 45 以降・KDE Plasma 6.1 以降） |
-|---|---|---|
-| 画面と入力 | X サーバーから直に撮り、XTest で送る | xdg-desktop-portal の RemoteDesktop と ScreenCast で、PipeWire から撮る |
-| 初めての起動 | 問いは出ない | デスクトップが、画面を見せて操作させてよいかを人に聞く |
-| 人が触れたら止まる | ある | 無い |
-| 止めるキー | ある | GlobalShortcuts のポータルに頼む（GNOME 48 以降・KDE Plasma 6）。無いデスクトップでは、デスクトップの共有の表示で、人が共有を止める |
-| 印 | 主な画面の右上に出す | 出さない（デスクトップが共有中であることを出す） |
-| 日本語を打つ | 空いたキーに割り当てて打つ | クリップボードに置いて `Ctrl+V` で貼る |
+| | X11 | Wayland（GNOME 45 以降・KDE Plasma 6.1 以降） | Wayland（Hyprland） |
+|---|---|---|---|
+| 画面と入力 | X サーバーから直に撮り、XTest で送る | xdg-desktop-portal の RemoteDesktop と ScreenCast で、PipeWire から撮る | `zwlr_screencopy_manager_v1` で撮り、`zwlr_virtual_pointer_manager_v1`・`zwp_virtual_keyboard_manager_v1` で送る |
+| 初めての起動 | 問いは出ない | デスクトップが、画面を見せて操作させてよいかを人に聞く | RemoteDesktop の同意ダイアログは無い |
+| 人が触れたら止まる | ある | 無い | 無い |
+| 止めるキー | ある | GlobalShortcuts のポータルに頼む（GNOME 48 以降・KDE Plasma 6）。無いデスクトップでは、デスクトップの共有の表示で、人が共有を止める | xdg-desktop-portal-hyprland の GlobalShortcuts に頼む。無い場合は Ctrl+C か Gasho 側で止める |
+| 印 | 主な画面の右上に出す | 出さない（デスクトップが共有中であることを出す） | 出さない |
+| 日本語を打つ | 空いたキーに割り当てて打つ | クリップボードに置いて `Ctrl+V` で貼る | `ext_data_control_manager_v1` / `zwlr_data_control_manager_v1` でクリップボードに置いて `Ctrl+V` で貼る |
 
 ## 使い方（Linux・X11）
 
@@ -141,6 +141,29 @@ ASCII の字（と改行・タブ）は、キーとして送ります。日本�
 - クリップボードには、Wayland の wl_data_device で置きます。Wayland では、フォーカスのある窓しかクリップボードを変えられないので、置くときと戻すときに一瞬だけ、1×1 の透明な窓を出してフォーカスを取ります（`wl-copy` と同じ形）。そのあと、フォーカスは前の窓に戻ります
 - ポータルの Clipboard（RemoteDesktop の上のクリップボード）は使いません。KDE Plasma 6.3 には、まだ無いからです
 - `Ctrl+V` で貼れない所（`Ctrl+Shift+V` で貼る端末など）には、日本語を打てません
+
+## 使い方（Linux・Hyprland）
+
+Hyprland（Omarchy 等）の `xdg-desktop-portal-hyprland` には `RemoteDesktop` ポータルが無いので、Hyprland がネイティブに公開している Wayland プロトコル（`zxdg_output_manager_v1`・`zwlr_screencopy_manager_v1`・`zwlr_virtual_pointer_manager_v1`・`zwp_virtual_keyboard_manager_v1`・`ext_data_control_manager_v1` / `zwlr_data_control_manager_v1`）を直接使います。
+
+```sh
+gasho-senju register --server http://<Gasho サーバー>:7740 --code <コード>
+# Hyprland のセッションの中で動かす（Ctrl+C で終わる）
+gasho-senju run
+```
+
+- `HYPRLAND_INSTANCE_SIGNATURE` または `XDG_CURRENT_DESKTOP` に `Hyprland` が含まれていて、`RemoteDesktop` ポータルが無い環境では、自動でこのバックエンドを使います。`--desktop hyprland` で明示指定もできます（従来のポータル実装を強制するときは `--desktop wayland`）
+- 登録（`~/.config/gasho/senju.json`）と記録（`~/.local/state/gasho/senju.jsonl`）の置き場は X11・Wayland と同じです
+- 仮想キーボードには US QWERTY の最小 XKB keymap を渡し、`libxkbcommon` などの追加ライブラリは要りません
+- ASCII の字（と改行・タブ）はキーとして送り、日本語などそれ以外の字を含む文は `ext_data_control_manager_v1`（無ければ `zwlr_data_control_manager_v1`）でクリップボードに置いて `Ctrl+V` で貼り、貼ったあとに元の中身（すべての型、最大 32 MiB）へ戻します。窓を出さず、フォーカスも奪いません。`Ctrl+V` で貼れない端末などには日本語を打てません
+
+### Hyprland の安全設計と制約
+
+- Hyprland には `RemoteDesktop` ポータルの同意ダイアログが無いため、gasho-senju を起動するとそのまま操作を受け付けられる状態になります。使うかどうかは、Gasho 側の端末・セッションの許可と、このプロセスの起動・停止で制御します
+- 画面がロックされているあいだ（systemd-logind の `LockedHint`、または `org.freedesktop.ScreenSaver` / `org.gnome.ScreenSaver` の `GetActive` が真のとき）は、「人の操作が要る」として全命令を断り、ロック解除や認証の操作を越えません
+- 止めるキー（既定 `Ctrl+Alt+Shift+S`、`--stop-key` で変更可）は、`xdg-desktop-portal-hyprland` の `GlobalShortcuts` ポータル（`local.gasho.senju:stop`）に頼みます。Hyprland 側で `bind = CTRL ALT SHIFT, S, global, local.gasho.senju:stop` のように割り当てると、押下で全命令を断り、再押下で再開します（`xdg-desktop-portal-hyprland` がキー表記を空で返すため、`--stop-key` の組み合わせを命令から押せないよう保持します）。`GlobalShortcuts` が無い・拒否されたときは記録に残し（`no stop key (...)`）、Ctrl+C か Gasho 側で止めます
+- wlroots 系プロトコルでは他のクライアントの物理入力を監視できないため、人がマウスやキーボードに触れたときの自動停止はありません。共有中の印も出しません
+- 他の wlroots 系コンポジタは動作保証の対象外です
 
 ## 使い方（Windows）
 
@@ -337,7 +360,7 @@ node scripts/release.ts plan      # 次に公開する版を見る（gh が要�
 
 - `core/`：どの OS でも同じところ。Gasho サーバーとのつなぎ（登録・WebSocket・つなぎ直し）、命令、止めるスイッチ、「人の操作が要る」の状態、座標の換算、画像、記録
 - `x11/`：X11 の部品。RandR で画面を、GetImage で撮り、XTest で送り、XInput2 で人の入力を見分ける
-- `wayland/`：Wayland の部品。xdg-desktop-portal の RemoteDesktop と ScreenCast（D-Bus。ashpd）で同意を得て入力を送り、PipeWire で撮り、日本語は wl_data_device のクリップボードから貼る。止めるキーは GlobalShortcuts のポータルに頼む。`wayland/tests/` に試験の画面（コンテナーの中の GNOME と KDE）
+- `wayland/`：Wayland の部品。xdg-desktop-portal の RemoteDesktop と ScreenCast（D-Bus。ashpd）で同意を得て入力を送り、PipeWire で撮り、日本語は wl_data_device のクリップボードから貼る。止めるキーは GlobalShortcuts のポータルに頼む。`wayland/src/hyprland/` に Hyprland 向けのネイティブ Wayland プロトコル実装（screencopy・virtual pointer・virtual keyboard・data-control）を置く。`wayland/tests/` に試験の画面（コンテナーの中の GNOME と KDE）
 - `windows/`：Windows の部品。DXGI Desktop Duplication で撮り、SendInput で送り、低レベルのフックで人の入力を見分ける。止めるキーはホットキー、印は通知領域のアイコンで、そのメニューで設定を変える（`app.rs`・`settings.rs`・`register.rs`・`stop_key.rs`）
 - `macos/`：macOS の部品。ScreenCaptureKit で撮り、CGEventPost で送り、event tap で人の入力と止めるキーを見分ける。印はメニューバー。`macos/scripts/` に .app の組み立て・署名・公証、`macos/ci/` に CI の試験の準備
 - `senju/`：実行ファイル `gasho-senju`

@@ -27,8 +27,7 @@ main のルールセットは、PR に次のチェックを求めます。すべ
 - `test (linux-wayland-gnome)`・`test (linux-wayland-kde)`（コンテナーの中の GNOME と KDE の画面で、Wayland の試験を流す。下の「Wayland の試験」）
 - `clippy (windows-x64)`
 - `test (windows-x64)`（Windows のランナーの画面で、Windows の試験も流す。下の「Windows の試験」）
-- `clippy (darwin-arm64)`
-- `test (darwin-arm64)`（macOS のランナーの画面で、macOS の試験も流す。下の「macOS の試験」）
+- `darwin-arm64`（macOS の lint と試験を 1 つの job で流す。macOS のランナーは少なく、組織のリポジトリで取り合うので、空きを 1 回だけ待つ。試験の step（`cargo test (on the screen)`。macOS のランナーの画面で、macOS の試験も流す。下の「macOS の試験」）のあとに、試験が落ちても `cargo clippy` と `the scripts' syntax` を流し、どれが落ちたかは step に出る。[4rtofl/Gasho.Epic#1165](https://github.com/4rtofl/Gasho.Epic/issues/1165)）
 - `scripts`（`ci.yml`。リリースのスクリプト `scripts/*.ts` と `scripts/install.sh` の試験。`node --test scripts/*.test.ts`）
 - `install-worker`（`ci.yml`。`gasho.4rtofl.org/senju/` を返す Worker `infra/install` の試験。`(cd infra/install && npm test)`）
 - `build (linux-x64)`（`build.yml`。すべての PR で、linux-x64 をリリースと同じ形で組む。下の「バイナリを受け取る」）
@@ -148,9 +147,9 @@ Linux から Windows の target の型だけを確かめるときは、`rustup t
 
 `senju/tests/macos.rs` は、署名した `Gasho Senju.app` を `open` で開き（LaunchServices から開いたときだけ動くため）、試験の窓（`senju/tests/macos/TestWindow.swift` を別の .app にしたもの）を撮り、押し、テキスト欄に日本語を打ちます。メニューバーに印があること、ターミナルから起動すると断ること、止めるスイッチ（人がマウスに触れたとき・止めるキー）で命令が断られ、止めるキーが窓に届かないことも確かめます。人の入力は、試験の窓が送ります。Gasho サーバーは仮のもの（`testhub/`）です。
 
-試験の前に、`macos/ci/prepare-test.sh <dir>` が、`target/debug/gasho-senju` から 2 つの .app を作って署名し（`APPLE_DEVELOPER_ID_P12` も `GASHO_SENJU_SIGNING_P12` も無いときは、その場で作った証明書で）、置き場を `GASHO_SENJU_MACOS_APP=…`・`GASHO_SENJU_MACOS_WINDOW=…` の行で出します。この 2 つが無いときは試験を飛ばし、CI の `test (darwin-arm64)` は `GASHO_SENJU_REQUIRE_MACOS=1` で、飛ばさずに落とします。
+試験の前に、`macos/ci/prepare-test.sh <dir>` が、`target/debug/gasho-senju` から 2 つの .app を作って署名し（`APPLE_DEVELOPER_ID_P12` も `GASHO_SENJU_SIGNING_P12` も無いときは、その場で作った証明書で）、置き場を `GASHO_SENJU_MACOS_APP=…`・`GASHO_SENJU_MACOS_WINDOW=…` の行で出します。この 2 つが無いときは試験を飛ばし、CI の `darwin-arm64` は `GASHO_SENJU_REQUIRE_MACOS=1` で、飛ばさずに落とします。
 
-2 つの .app には、画面収録とアクセシビリティの許可が要ります。CI では、`macos/ci/grant-tcc.sh` が、試験の準備としてだけ、macOS の許可の記録（TCC.db）に書きます（GitHub の macOS のランナーで、`GITHUB_ACTIONS=true` のときだけ動く）。CI の `test (darwin-arm64)` が、この準備をしてこの試験を流します。手元で流すのは、利用者が頼んだときと、GitHub Actions が使えないときだけです（上の「手元で確かめる」）。手元の Mac では、このスクリプトは使わず、人がシステム設定で 2 つの .app を許します。試験のあいだ（1 分ほど）は、マウスとキーボードに触れないでください。
+2 つの .app には、画面収録とアクセシビリティの許可が要ります。CI では、`macos/ci/grant-tcc.sh` が、試験の準備としてだけ、macOS の許可の記録（TCC.db）に書きます（GitHub の macOS のランナーで、`GITHUB_ACTIONS=true` のときだけ動く）。CI の `darwin-arm64` が、この準備をしてこの試験を流します。手元で流すのは、利用者が頼んだときと、GitHub Actions が使えないときだけです（上の「手元で確かめる」）。手元の Mac では、このスクリプトは使わず、人がシステム設定で 2 つの .app を許します。試験のあいだ（1 分ほど）は、マウスとキーボードに触れないでください。
 
 ```sh
 cargo build --all-targets --locked

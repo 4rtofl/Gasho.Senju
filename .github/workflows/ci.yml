@@ -3,12 +3,12 @@
 # SPDX-License-Identifier: MPL-2.0
 
 # Checks every pull request and every push to main: the format and the license notices once, the release's scripts
-# (scripts/*.ts: release.yml and build.yml build the program as a release), then the lints and the tests on Linux, on
-# Windows and on macOS, each a check of its own. The tests run gasho-senju on a desktop with a test
-# window, which is captured, clicked and typed into, with a fake Gasho server: on an X display of its own (Xvfb, from
-# apt; senju/tests/x11.rs), on the desktop of the Windows runner (senju/tests/windows.rs), and on the screen of the
-# macOS runner, as Gasho Senju.app (senju/tests/macos.rs). Wayland's test runs on a desktop of its own in a container
-# (wayland/tests/Dockerfile and desktop.sh): GNOME's and KDE's, each a check (senju/tests/wayland.rs).
+# (scripts/*.ts: release.yml and build.yml build the program as a release), then the lints and the tests on Linux and on
+# Windows, each a check of its own, and on macOS, both in one job (darwin-arm64). The tests run gasho-senju on a desktop
+# with a test window, which is captured, clicked and typed into, with a fake Gasho server: on an X display of its own
+# (Xvfb, from apt; senju/tests/x11.rs), on the desktop of the Windows runner (senju/tests/windows.rs), and on the
+# screen of the macOS runner, as Gasho Senju.app (senju/tests/macos.rs). Wayland's test runs on a desktop of its own in
+# a container (wayland/tests/Dockerfile and desktop.sh): GNOME's and KDE's, each a check (senju/tests/wayland.rs).
 #
 # The jobs keep their target/ with Swatinem/rust-cache: only a run on main saves it, and a pull request reads main's.
 name: CI
@@ -195,27 +195,18 @@ jobs:
           path: ${{ runner.temp }}/shots
           if-no-files-found: ignore
 
-  clippy-macos:
-    name: clippy (darwin-arm64)
+  # macOS's lints and tests in one job: macOS runners are few and shared by every repository of the account, so a run
+  # waits for one only once (4rtofl/Gasho.Epic#1165). The tests come first; clippy and the scripts' syntax run after
+  # them even when they fail, as when each was a job of its own, and each fails as a step of its own.
+  darwin:
+    name: darwin-arm64
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - id: checkout
+        uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
         with:
-          key: clippy
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      # The scripts of the app (bundle, sign, notarize) and of the test's preparation.
-      - run: for f in macos/scripts/*.sh macos/ci/*.sh; do bash -n "$f"; done
-
-  test-macos:
-    name: test (darwin-arm64)
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: test
+          key: darwin
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --all-targets --locked
       # Gasho Senju.app and the test's window as an app, signed: with Developer ID when the repository has its secret
@@ -246,3 +237,10 @@ jobs:
           name: macos-shots
           path: ${{ runner.temp }}/shots
           if-no-files-found: ignore
+      - name: cargo clippy
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: cargo clippy --all-targets --locked -- -D warnings
+      # The scripts of the app (bundle, sign, notarize) and of the test's preparation.
+      - name: the scripts' syntax
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: for f in macos/scripts/*.sh macos/ci/*.sh; do bash -n "$f"; done

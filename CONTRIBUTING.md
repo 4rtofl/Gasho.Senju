@@ -29,7 +29,8 @@ main のルールセットは、PR に次のチェックを求めます。すべ
 - `test (windows-x64)`（Windows のランナーの画面で、Windows の試験も流す。下の「Windows の試験」）
 - `clippy (darwin-arm64)`
 - `test (darwin-arm64)`（macOS のランナーの画面で、macOS の試験も流す。下の「macOS の試験」）
-- `scripts`（`ci.yml`。リリースのスクリプト `scripts/*.ts` の試験。`node --test scripts/*.test.ts`）
+- `scripts`（`ci.yml`。リリースのスクリプト `scripts/*.ts` と `scripts/install.sh` の試験。`node --test scripts/*.test.ts`）
+- `install-worker`（`ci.yml`。`gasho.4rtofl.org/senju/` を返す Worker `infra/install` の試験。`(cd infra/install && npm test)`）
 - `build (linux-x64)`（`build.yml`。すべての PR で、linux-x64 をリリースと同じ形で組む。下の「バイナリを受け取る」）
 - `run (linux-x64, <image>)`（`build.yml`。組んだものを、Ubuntu 22.04・24.04、Debian 12・13、Fedora、Arch Linux のコンテナーで、PipeWire のライブラリだけを入れて起動する）
 - `native (darwin-arm64)`・`native (linux-x64)`・`native (windows-x64)`・`pack`（`release.yml` の試し。`release.yml`・`scripts/`・`macos/scripts/` を変えた PR だけ。下の「リリース」）
@@ -43,7 +44,8 @@ PR を出す前に、手元で流すのは次の軽い確かめだけです（[G
 ```sh
 cargo fmt --all --check
 pipx run reuse==6.3.0 lint
-node --test scripts/*.test.ts      # リリースのスクリプトを変えたとき（Node.js 24）
+node --test scripts/*.test.ts      # リリースのスクリプトか install.sh を変えたとき（Node.js 24）
+(cd infra/install && npm test)     # infra/install の Worker を変えたとき（Node.js 24）
 ```
 
 `cargo build`・`cargo clippy`・`cargo test` は手元で流さず、PR の CI（上の「必須のチェック」と、その下の並びのもの）に任せます。下の X11・Wayland・Windows・macOS の試験も、CI が流します。落ちたら、次で読んで直します。

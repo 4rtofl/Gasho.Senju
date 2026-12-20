@@ -7,6 +7,7 @@
 //   - manifest.json has the version in Cargo.toml, and an archive for each of RELEASE_TARGETS
 //   - each archive is there, with the name, size and SHA-256 manifest.json says
 //   - linux-x64's and windows-x64's have the program alone at their top (gasho-senju, executable; gasho-senju.exe)
+//   - install.sh is scripts/install.sh with the version and the SHA-256 of the archives of macOS and Linux in it
 //   - darwin-arm64's has Gasho Senju.app alone: its Info.plist with the identifier and the version, the program
 //     (executable) and the signature, and no __MACOSX folder. With GASHO_SENJU_RELEASE=1 (a release), the ticket of the
 //     notarization stapled to it too (Contents/CodeResources). That the signature is Developer ID's and holds is checked
@@ -18,7 +19,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { senjuVersion } from "./cargo.ts";
 import { APP, RELEASE_TARGETS, ROOT } from "./native.ts";
-import { archiveName, MANIFEST, type Manifest, OUT, programName, readManifest, readZip, sha256 } from "./pack.ts";
+import { archiveName, INSTALL_SH, installScript, installTemplate, MANIFEST, type Manifest, OUT, programName, readManifest, readZip, sha256 } from "./pack.ts";
 
 /** The identifier of Gasho Senju.app (macos/scripts/bundle.sh): macOS keeps the permissions by it. */
 export const IDENTIFIER = "org.4rtofl.gasho-senju";
@@ -78,6 +79,11 @@ export function check(dir: string, root = ROOT, notarized = process.env.GASHO_SE
   const platforms = Object.keys(manifest.platforms ?? {}).sort();
   const missing = Object.keys(RELEASE_TARGETS).filter((p) => !platforms.includes(p));
   if (missing.length > 0) problems.push(`no archive for ${missing.join(", ")}`);
+  const script = path.join(dir, INSTALL_SH);
+  if (!fs.existsSync(script)) problems.push(`${INSTALL_SH} is not there`);
+  else if (fs.readFileSync(script, "utf8") !== installScript(fs.readFileSync(installTemplate(root), "utf8"), manifest)) {
+    problems.push(`${INSTALL_SH} is not scripts/${INSTALL_SH} with the version and the SHA-256 written into it`);
+  }
 
   for (const platform of platforms) {
     const p = manifest.platforms[platform];

@@ -5,3 +5,4 @@
 /target
 /dist
 /native
+node_modules/

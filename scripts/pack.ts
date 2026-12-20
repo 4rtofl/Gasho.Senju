@@ -10,6 +10,8 @@
 //   gasho-senju-linux-x64.tar.gz     gasho-senju at the top of the archive (no folder above it)
 //   gasho-senju-windows-x64.zip      gasho-senju.exe at the top of the archive
 //   manifest.json                    the version, and the file, SHA-256 and size of each archive
+//   install.sh                       scripts/install.sh with the version and the SHA-256 of the archives of macOS and
+//                                    Linux written into it (installScript): it checks what it downloads with them
 //
 // The version is that of Cargo.toml's [workspace.package] (release.ts writes it there and in Cargo.lock). With
 // GASHO_NATIVE_REQUIRED=1 (the release, and its trial in a pull request), the program missing for one of
@@ -27,6 +29,14 @@ import { NATIVE, nativeFile, RELEASE_TARGETS, ROOT, SOURCE_FILE, sourceHash } fr
 
 export const PACKAGE = "gasho-senju";
 export const MANIFEST = "manifest.json";
+export const INSTALL_SH = "install.sh";
+/** The machines install.sh installs on: the others (Windows) have no placeholder in it. */
+export const INSTALL_PLATFORMS = ["darwin-arm64", "linux-x64"];
+
+/** The template of install.sh: "@VERSION@" and "@SHA256_<PLATFORM>@" (DARWIN_ARM64, LINUX_X64) are filled in. */
+export function installTemplate(root = ROOT): string {
+  return path.join(root, "scripts", INSTALL_SH);
+}
 
 export interface Manifest {
   version: string;
@@ -52,9 +62,31 @@ export function sha256(file: string): string {
   return crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
 }
 
-/** The files of the release in dist/release, the manifest last: what release.ts puts on the release. */
+/** The files of the release in dist/release, the manifest and install.sh last: what release.ts puts on the release. */
 export function releaseFiles(manifest: Manifest): string[] {
-  return [...Object.values(manifest.platforms).map((p) => p.file), MANIFEST];
+  return [...Object.values(manifest.platforms).map((p) => p.file), MANIFEST, INSTALL_SH];
+}
+
+/** The placeholder of a platform's SHA-256 in install.sh: darwin-arm64 → @SHA256_DARWIN_ARM64@. */
+export function shaPlaceholder(platform: string): string {
+  return `@SHA256_${platform.toUpperCase().replace(/-/g, "_")}@`;
+}
+
+/** install.sh for the release `manifest` says: the version and each archive's SHA-256, empty for one not built. */
+export function installScript(template: string, manifest: Manifest): string {
+  let text = template.replaceAll("@VERSION@", manifest.version);
+  for (const platform of INSTALL_PLATFORMS) text = text.replaceAll(shaPlaceholder(platform), manifest.platforms[platform]?.sha256 ?? "");
+  const left = /@(VERSION|SHA256_[A-Z0-9_]+)@/.exec(text);
+  if (left) throw new Error(`${INSTALL_SH}: ${left[0]} is left unfilled (a platform not in INSTALL_PLATFORMS?)`);
+  return text;
+}
+
+/** What install.sh says it installs: its version and the SHA-256 of each platform (empty when it has none). */
+export function readInstallScript(text: string): { version: string; sha256: Record<string, string> } {
+  const value = (name: string) => new RegExp(`^${name}="([^"]*)"$`, "m").exec(text)?.[1];
+  const sha256: Record<string, string> = {};
+  for (const platform of INSTALL_PLATFORMS) sha256[platform] = value(shaPlaceholder(platform).slice(1, -1)) ?? "";
+  return { version: value("VERSION") ?? "", sha256 };
 }
 
 export function readManifest(dir = OUT): Manifest {
@@ -204,6 +236,7 @@ export function pack(root = ROOT): Manifest {
   }
   fs.rmSync(stage, { recursive: true, force: true });
   fs.writeFileSync(path.join(out, MANIFEST), `${JSON.stringify(manifest, null, 2)}\n`);
+  fs.writeFileSync(path.join(out, INSTALL_SH), installScript(fs.readFileSync(installTemplate(root), "utf8"), manifest), { mode: 0o755 });
   for (const [platform, p] of Object.entries(manifest.platforms)) console.log(`${platform}: ${p.file} ${p.size} bytes, sha256 ${p.sha256}`);
   console.log(`built gasho-senju ${version} in ${path.relative(process.cwd(), out) || "."} (machines: ${platforms.join(", ")})`);
   return manifest;

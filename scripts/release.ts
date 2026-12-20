@@ -67,7 +67,7 @@ export const SUBMODULE = "Gasho.Senju";
 /** Where the gitlink is read from, unless $GASHO_GITLINK_URL says another. */
 export const GITLINK_URL = `https://api.github.com/repos/${EPIC_REPO}/contents/${SUBMODULE}`;
 /** What goes into a release: a change under these paths releases it. */
-export const SOURCES = [...BUILT_FROM, "scripts/cargo.ts", "scripts/native.ts", "scripts/pack.ts"];
+export const SOURCES = [...BUILT_FROM, "scripts/cargo.ts", "scripts/native.ts", "scripts/pack.ts", "scripts/install.sh"];
 
 /** series: x.y up to the series (<series>.0); patch: z up; first: <series>.0 with no tag before it. */
 export type Bump = "series" | "patch" | "first";

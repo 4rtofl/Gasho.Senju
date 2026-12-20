@@ -28,10 +28,3 @@ pub use mac::{DEFAULT_STOP_KEY, MAGIC, Macos, Options, stop_key_label};
 /// The identifier the app is signed with: macOS keeps its permissions by it (and the signature's designated
 /// requirement), so it never changes.
 pub const IDENTIFIER: &str = "org.4rtofl.gasho-senju";
-
-// 一時：darwin-arm64 の job の確かめ（4rtofl/Gasho.Senju#28）。マージの前に消す。
-#[cfg(target_os = "macos")]
-#[allow(dead_code)]
-fn ci_check_clippy_fails() -> u8 {
-    return 1;
-}

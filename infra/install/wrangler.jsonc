@@ -1,0 +1,21 @@
+// SPDX-FileCopyrightText: 2026 4rtofl
+//
+// SPDX-License-Identifier: MPL-2.0
+
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	// gasho.4rtofl.org/senju/ から、gasho-senju のリリース（4rtofl/Gasho.Senju の GitHub Releases）を返す。README.md を参照
+	"name": "gasho-senju-install",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-11-01",
+	"workers_dev": false,
+	// /senju/ の外は、この Worker では受けない。gasho.4rtofl.org の DNS（proxy あり）は先に作ってある
+	"routes": [{ "pattern": "gasho.4rtofl.org/senju/*", "zone_name": "4rtofl.org" }],
+	"observability": {
+		"enabled": true
+	},
+	"vars": {
+		// リリースの置き場。置き場を変えるときは、ここと src/install.ts だけを直す
+		"RELEASES": "https://github.com/4rtofl/Gasho.Senju/releases"
+	}
+}

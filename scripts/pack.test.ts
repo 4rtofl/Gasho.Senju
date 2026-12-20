@@ -13,7 +13,7 @@ import { after, test } from "node:test";
 import { readCargoVersion, ROOT, senjuVersion, writeCargoVersion, writeLockVersion, writeVersion } from "./cargo.ts";
 import { appProblems, check, plistString } from "./check-release.ts";
 import { APP, bindNow, glibcVersions, linuxProblems, MAC_RELEASE_SECRETS, macSigning, nativeFile, neededLibraries, RELEASE_TARGETS, SOURCE_FILE, SOURCES, sourceHash } from "./native.ts";
-import { archiveName, MANIFEST, outDir, pack, readManifest, readZip, sha256, zip } from "./pack.ts";
+import { archiveName, INSTALL_SH, installScript, installTemplate, MANIFEST, outDir, pack, readInstallScript, readManifest, readZip, releaseFiles, sha256, zip } from "./pack.ts";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "senju-pack-"));
 after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -51,6 +51,7 @@ function appEntries(version: string, stapled = true): { name: string; data: Buff
 function source(platforms = Object.keys(RELEASE_TARGETS), stapled = true): string {
   const root = path.join(dir, `root-${roots++}`);
   for (const s of SOURCES) fs.cpSync(path.join(ROOT, s), path.join(root, s), { recursive: true });
+  fs.cpSync(installTemplate(), installTemplate(root));
   writeVersion("1.8.0", root);
   for (const platform of platforms) {
     const native = path.join(root, "native", platform);
@@ -124,6 +125,14 @@ test("pack builds the archives and manifest.json; check-release accepts them", (
   assert.deepEqual(fs.readFileSync(path.join(out, archiveName("darwin-arm64"))), fs.readFileSync(path.join(root, "native/darwin-arm64/app.zip")));
   const exe = readZip(fs.readFileSync(path.join(out, archiveName("windows-x64"))));
   assert.deepEqual(exe.map((e) => [e.name, e.mode]), [["gasho-senju.exe", 0o100755]]);
+  // install.sh, with the version and the SHA-256 of the archives of macOS and Linux, is published last.
+  const script = fs.readFileSync(path.join(out, INSTALL_SH), "utf8");
+  assert.equal(script, installScript(fs.readFileSync(installTemplate(root), "utf8"), manifest));
+  assert.deepEqual(readInstallScript(script), {
+    version: "1.8.0",
+    sha256: { "darwin-arm64": manifest.platforms["darwin-arm64"].sha256, "linux-x64": manifest.platforms["linux-x64"].sha256 },
+  });
+  assert.deepEqual(releaseFiles(manifest).slice(-2), [MANIFEST, INSTALL_SH]);
   assert.deepEqual(check(out, root, true), []);
 
   // The same files give the same bytes.
@@ -138,12 +147,17 @@ test("check-release finds what is wrong", () => {
   const manifestPath = path.join(out, MANIFEST);
   const manifest = readManifest(out);
   fs.appendFileSync(path.join(out, archiveName("linux-x64")), "x");
+  fs.appendFileSync(path.join(out, INSTALL_SH), "echo changed\n");
   delete manifest.platforms["windows-x64"];
   fs.writeFileSync(manifestPath, JSON.stringify({ ...manifest, version: "1.8.1" }));
   const problems = check(out, root, true);
   assert.ok(problems.some((p) => /says 1\.8\.1, not 1\.8\.0/.test(p)), problems.join("\n"));
   assert.ok(problems.some((p) => /no archive for windows-x64/.test(p)), problems.join("\n"));
   assert.ok(problems.some((p) => /linux-x64: .* bytes, manifest\.json says/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /install\.sh is not scripts\/install\.sh with the version and the SHA-256 written into it/.test(p)), problems.join("\n"));
+
+  fs.rmSync(path.join(out, INSTALL_SH));
+  assert.ok(check(out, root, true).some((p) => /install\.sh is not there/.test(p)));
 });
 
 test("pack refuses a program built from another source, and a release without every machine", () => {

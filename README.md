@@ -19,7 +19,7 @@ SPDX-License-Identifier: MPL-2.0
 
 ## 入れ方
 
-[GitHub Releases](https://github.com/4rtofl/Gasho.Senju/releases) から、機械の OS のものを取ってきます。
+macOS と Linux では、下の「[install.sh で入れる](#installsh-で入れるmacoslinux)」の 1 行で、置く・登録する・常駐させるまでを済ませられます。手で入れるときは、[GitHub Releases](https://github.com/4rtofl/Gasho.Senju/releases) か `https://gasho.4rtofl.org/senju/<版>/<ファイル>`（[infra/install](infra/install/README.md) の Worker。最新の版は `https://gasho.4rtofl.org/senju/latest.json` の `version`）から、機械の OS のものを取ってきます。
 
 | OS | ファイル | 中身 |
 |---|---|---|
@@ -33,6 +33,28 @@ SPDX-License-Identifier: MPL-2.0
 
 1. **Beta 機能 `senju` を On にします。** gasho-senju は Beta 機能「Senju で画面を見て操作する」（ID `senju`）で、Gasho サーバーは、チャネルが Beta で、この機能が On のときだけ、gasho-senju の接続を受けます。Gasho の設定の「Beta を有効にする」を On にし、サイドバーの「Beta 機能」で「Senju で画面を見て操作する」が On になっていることを確かめます（既定で On）。Off のときや Stable のときは、登録も接続も断られ、画面の道具も出ません
 2. **登録のコードを作ります。** Gasho の「端末」の画面の「＋」（「端末を登録」）で、コードを発行します
+
+### install.sh で入れる（macOS・Linux）
+
+上の「使う前に：Gasho の側」で作ったコードを渡して、GUI の機械のターミナルで流します。
+
+```sh
+curl -fsSL https://gasho.4rtofl.org/senju/install.sh | sh -s -- --server http://<Gasho サーバー>:7740 --code <コード>
+```
+
+install.sh は、最新のリリースのその機械のアーカイブを取り、`manifest.json` と同じ SHA-256 かを確かめて開き、`gasho-senju register` で登録します。登録が通ってから、動いている gasho-senju を止め、新しいものに置き換えます。登録が断られたときは、何も変えずに終わります。
+
+| | macOS（Apple シリコン） | Linux（x86_64） |
+|---|---|---|
+| 置く場所 | `/Applications/Gasho Senju.app` | `~/.local/bin/gasho-senju` |
+| すぐ動かす | `open -a` で開く（LaunchServices から開く。下の「[使い方（macOS）](#使い方macos)」） | デスクトップのセッションの中（`DISPLAY` か `WAYLAND_DISPLAY` がある）なら、そのセッションで起動する。SSH などデスクトップの外なら起動せず、次のログインを待つ |
+| ログインのたびに動かす | LaunchAgent `~/Library/LaunchAgents/org.4rtofl.gasho-senju.login.plist` が `open -a` で開く | XDG の autostart `~/.config/autostart/local.gasho.senju.desktop` をデスクトップが起動する |
+
+- `--name <名前>` で、Gasho の端末の一覧に出す名前を変えられます（省くと、macOS はコンピューターの名前、Linux はホスト名）
+- `--server`・`--code` を省くと、前に登録した gasho-senju（`~/.config/gasho/senju.json`、`GASHO_SENJU_CONFIG`）を、登録はそのままで新しい版に置き換えます。登録が無ければ、何もせずに終わります
+- macOS では、初めて開いたときに、画面収録とアクセシビリティの許可を聞かれます。「[macOS の許可](#macos-の許可)」のとおりに許し、メニューバーの印 →「gasho-senju を終わる」で終わらせて、`open -a "Gasho Senju"` でもう一度開きます。`/Applications` に書ける人（Mac の管理者）が流します
+- Linux では、先に PipeWire のライブラリを入れておきます（下の「[Linux](#linux)」の表）。入っていないと、install.sh は何も変えずに終わります。Wayland では、初めての起動で、デスクトップが画面を見せて操作させてよいかを聞きます。Hyprland は XDG の autostart を読まないので、`~/.config/hypr/hyprland.conf` に `exec-once = ~/.local/bin/gasho-senju run` を足します
+- Windows には install.sh がありません。下の「[Windows](#windows)」のとおりに入れます
 
 ### macOS
 
@@ -274,7 +296,7 @@ macOS では、できた `target/release/gasho-senju` を `.app` にして署名
 
 - `.github/workflows/release.yml` は `workflow_dispatch` で起動します（4rtofl/Gasho.Epic の `infra/release-trigger` の Worker が 15 分ごとに起動する。Actions の画面から手でも起動できる）。`scripts/release.ts` が gitlink を読み、版を決めます。gitlink が読めないときは止まります
 - 版は main にコミットしません。gitlink のコミットにそのままタグ `senju-v<版>` を付け、タグだけを push します。版はビルドの前に、`Cargo.toml` の `[workspace.package]` と、`Cargo.lock` の `gasho-senju`・`gasho-senju-*` に書き込むだけなので、main のソースの版は古いまま（`0.1.0`）です（タグが優先）。PR でも版を変えません
-- 版の `x.y` は、4rtofl/Gasho.Epic の `versions.json` の系列に、最初のリリースから揃えます。最初のリリースと、系列が上がったときは `<系列>.0`。系列が同じなら、前のタグから gitlink のコミットまでに、プログラムに入るもの（`core/`・`senju/`・`x11/`・`wayland/`・`windows/`・`macos/` のソースと `macos/scripts/`、`Cargo.toml`・`Cargo.lock`・`rust-toolchain.toml`、`scripts/` の組み立てと詰めのスクリプト）が変わったときだけ `z` を 1 上げます。試験だけの変更（`wayland/tests/` など）では上げません。系列が前のタグより古いときや、`versions.json` が読めないときは止まります
+- 版の `x.y` は、4rtofl/Gasho.Epic の `versions.json` の系列に、最初のリリースから揃えます。最初のリリースと、系列が上がったときは `<系列>.0`。系列が同じなら、前のタグから gitlink のコミットまでに、プログラムに入るもの（`core/`・`senju/`・`x11/`・`wayland/`・`windows/`・`macos/` のソースと `macos/scripts/`、`Cargo.toml`・`Cargo.lock`・`rust-toolchain.toml`、`scripts/` の組み立てと詰めのスクリプトと `scripts/install.sh`）が変わったときだけ `z` を 1 上げます。試験だけの変更（`wayland/tests/` など）では上げません。系列が前のタグより古いときや、`versions.json` が読めないときは止まります
 - 前のタグが gitlink のコミットの祖先でないとき、gitlink のコミットがこの仕組みより前のとき（その `scripts/release.ts` が無いか、`GASHO_GITLINK_URL` を読まないとき）は、何も公開せずに成功で終わります
 - リリースの本文には、前のタグからの PR と、わかれば gitlink を進めた Gasho.Epic の PR とその Issue を書きます。タグを push したのに公開できなかった版は、次の起動でその版だけを公開します
 - マシンごとに、その OS のランナーで `scripts/native.ts` が `cargo build --release --locked -p gasho-senju` します
@@ -282,8 +304,9 @@ macOS では、できた `target/release/gasho-senju` を `.app` にして署名
   - linux-x64：ランナー（ubuntu-latest）の上の `ubuntu:22.04` のコンテナーで組みます（`scripts/linux-deps.sh`）。ランナーの Ubuntu で組むと、その glibc より古い機械で動かないからです。組んだあと、要る glibc が 2.35 以下で、要るライブラリが glibc・libgcc・`libpipewire-0.3.so.0` だけで、BIND_NOW で結ばれている（足りない関数があれば起動の時点で落ちる）ことを `objdump -T`・`readelf -d` で確かめます
   - そのコンテナーでは、SPA のヘッダーだけを、Ubuntu 24.04 の `libspa-0.2-dev` 1.0.5-1 のものに差し替えます（deb の SHA-256 を確かめる）。クレート libspa 0.10.1 が、Ubuntu 22.04 の SPA（PipeWire 0.3.48）に無いもの（`spa_meta_first`・`spa_meta_region_is_valid`、`spa_video_info_raw` の `flags`）を feature で切らずに使い、組めないからです。SPA はヘッダーだけ（関数はインラインで、プログラムに組み込まれる）なので、動かすときに要るものは変わりません。`libpipewire` のライブラリとヘッダーは 0.3.48 のままです。libspa のクレートが 0.3.48 で組めるように直ったとき、またはリリースが Ubuntu 22.04 を外すときに、この差し替えを外します
   - windows-x64（windows-latest）：C のランタイムを中に入れて（`crt-static`）組みます。署名はしません（Gasho.GPUI と同じ）
-- `scripts/pack.ts` が `dist/release/` に、上の「[入れ方](#入れ方)」の 3 つのアーカイブと `manifest.json`（版と、ファイルごとの名前・SHA-256・大きさ）を作り、`scripts/check-release.ts` が大きさ・SHA-256・中身（.app の識別子・版・署名・staple した ticket）を確かめます
+- `scripts/pack.ts` が `dist/release/` に、上の「[入れ方](#入れ方)」の 3 つのアーカイブと `manifest.json`（版と、ファイルごとの名前・SHA-256・大きさ）と `install.sh`（`scripts/install.sh` に、版と macOS・Linux のアーカイブの SHA-256 を書き込んだもの）を作り、`scripts/check-release.ts` が大きさ・SHA-256・中身（.app の識別子・版・署名・staple した ticket）と `install.sh` を確かめます
 - アーカイブには provenance（artifact attestations）を付けます
+- 公開したリリースは、`https://gasho.4rtofl.org/senju/` の Worker（[infra/install](infra/install/README.md)）が返します。`/senju/install.sh`・`/senju/latest.json` が最新のリリースのもの、`/senju/<版>/install.sh`・`/senju/<版>/manifest.json`・`/senju/<版>/<アーカイブ>` がその版のものです
 
 ### macOS の署名と公証の secret
 

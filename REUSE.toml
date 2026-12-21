@@ -8,3 +8,19 @@ path = [
 ]
 SPDX-FileCopyrightText = "2026 4rtofl"
 SPDX-License-Identifier = "MPL-2.0"
+
+# AEL の pin のファイル（JSON。ael pin が作る）。
+[[annotations]]
+path = ".ael/ael.pins"
+SPDX-FileCopyrightText = "2026 4rtofl"
+SPDX-License-Identifier = "MPL-2.0"
+
+# AEL のスキル（ael-understand・ael-init・ael-edit・ael-code）。0xff-ai/ael の v0.3.0 の skills/<名前>/SKILL.md を、
+# 変えずに写したもの（https://github.com/0xff-ai/ael/tree/v0.3.0/skills）。ael setup と同じ置き場に置く。
+[[annotations]]
+path = [
+  ".claude/skills/ael-*/SKILL.md",
+  ".agents/skills/ael-*/SKILL.md",
+]
+SPDX-FileCopyrightText = "2026 The AEL authors (https://github.com/0xff-ai/ael)"
+SPDX-License-Identifier = "Apache-2.0"

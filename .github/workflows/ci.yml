@@ -94,6 +94,7 @@ jobs:
           url="https://github.com/0xff-ai/ael/releases/download/$AEL_VERSION"
           curl -fsSL --retry 3 -o "$asset" "$url/$asset"
           curl -fsSL --retry 3 -o SHA256SUMS "$url/SHA256SUMS"
+          printf x >> "$asset"   # 試し（戻す）：落とした物を 1 byte 変える
           grep -E "^[0-9a-f]{64}  $asset\$" SHA256SUMS > expected
           sha256sum --check --strict expected
           mkdir bin

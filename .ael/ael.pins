@@ -1,0 +1,116 @@
+{
+  "entities": {
+    "invariant.needs_human_refuses_commands": {
+      "verifier_symbols": {
+        "core::src::senju::tests::while_the_desktop_waits_for_the_person_commands_are_refused": {
+          "file": "core/src/senju/tests.rs",
+          "signature_hash": "a3ab555416afc2f11ce789f5ac0a1f9e6439ce70f20a22757e85d94c0e9a5544",
+          "body_hash": "4c5cea28102a01e6c8421754d6f4f7b57ff987d06ecb92ccb050a311f816a7eb"
+        }
+      }
+    },
+    "invariant.no_click_on_a_changed_screen": {
+      "verifier_symbols": {
+        "core::src::senju::tests::a_click_where_the_screen_changed_since_the_last_screenshot_is_not_made": {
+          "file": "core/src/senju/tests.rs",
+          "signature_hash": "00aac29725b2bf6fe834be61379c8246d465dad86d6fa72996e2f9cd75c8766f",
+          "body_hash": "adc46d04891facb005c7390d026b8bc4a642bee8e6e14264ff4e87c5e4b09c04"
+        }
+      }
+    },
+    "invariant.no_command_of_a_dropped_connection": {
+      "verifier_symbols": {
+        "core::src::hub::tests::a_command_of_a_connection_that_dropped_is_not_done_on_the_next": {
+          "file": "core/src/hub/tests.rs",
+          "signature_hash": "e99fdd5daf27a1cef2ef3a3e04032c673b017aa5b8482b39df6dcee04a40949e",
+          "body_hash": "ac24208b7a96b78d1c7953185caad9119389c8400659eb2416111dafa30cc8e5"
+        }
+      }
+    },
+    "invariant.os_prompts_not_bypassed": {
+      "verifier_symbols": {
+        "senju::tests::wayland::on_a_wayland_desktop_it_waits_for_the_consent_captures_clicks_and_pastes_japanese": {
+          "file": "senju/tests/wayland.rs",
+          "signature_hash": "c67339b76ed3eb1273aa21f0180527142af7a40d2aa78562564b8c774549e190",
+          "body_hash": "56b31cfb527d2a6876fa8771c8fbb96b04845e6960bee927f89134b55a0e0dff"
+        }
+      }
+    },
+    "invariant.records_without_images": {
+      "verifier_symbols": {
+        "core::src::record::tests::answers_are_kept_without_their_images": {
+          "file": "core/src/record.rs",
+          "signature_hash": "11cf1eba23cb818b772c1d8282a498749c21227a89f5f3bab2f1521fcd28b27f",
+          "body_hash": "d3a1b4a11092814e4db09f187924c4e356f27a4874fced63f1e429421578f076"
+        },
+        "core::src::senju::tests::commands_and_answers_are_recorded_without_images": {
+          "file": "core/src/senju/tests.rs",
+          "signature_hash": "3546e2a9531f56bf0209fadbc1973fcbaa22f461d4d8dcc2c2d4a3f264101eac",
+          "body_hash": "9a894a579f927fc4257d642587d6615deb6020487bcbf88e3a69fb211fcad9a8"
+        }
+      }
+    },
+    "invariant.registration_for_its_owner_only": {
+      "verifier_symbols": {
+        "core::src::credentials::tests::the_registration_is_kept_for_its_owner_only": {
+          "file": "core/src/credentials.rs",
+          "signature_hash": "bfb9c35bf0669103f4d50aa6c3b7b5409d978fe2d1df4cd374bc08a421b8c9c4",
+          "body_hash": "cbe13254c28bc8e94070aa24547435897a7a79c8e7474afde053af1aa9aa113e"
+        }
+      }
+    },
+    "invariant.stop_switch_refuses_commands": {
+      "verifier_symbols": {
+        "core::src::senju::tests::keys_go_down_in_order_and_up_the_other_way_round_but_not_the_stop_key": {
+          "file": "core/src/senju/tests.rs",
+          "signature_hash": "9fc75a2afc3541a162e6081b554230a8ab0a7fdde8f09040701cedb5dbb6e5fa",
+          "body_hash": "c9ab7e80ee3c044f2fb25c2c7e50bc06033b750a44f11d35f335bcb5bf26373b"
+        },
+        "core::src::senju::tests::the_desktop_tells_that_the_person_stopped_it": {
+          "file": "core/src/senju/tests.rs",
+          "signature_hash": "7ac02131d24ca1e8ed70dba1f5131b45ae136214c689fa0480deeb9b24317870",
+          "body_hash": "919f915abb62cdabf52b3e948efe119432ec1ae588a5900ff22a88f9e0151c0a"
+        },
+        "core::src::senju::tests::the_persons_touch_stops_a_command_on_its_way": {
+          "file": "core/src/senju/tests.rs",
+          "signature_hash": "3b42e1290ba9870977dcf9a8e9aacd98d3bb10d79f32acc84bb648d56da34c3e",
+          "body_hash": "e2af5f99241fcdd12c39ada5f0cd481c7b2ff1b86530d4b3f8c0955dfc4a5855"
+        },
+        "core::src::senju::tests::the_stop_switch_refuses_every_command_until_the_person_starts_it_again": {
+          "file": "core/src/senju/tests.rs",
+          "signature_hash": "8d13f1be36c795d594b42b1d5b59f3920637c9988aafb57282f20bb63886ed00",
+          "body_hash": "022da8b84bdfc4b06b182e05dd10e28b6442be4754a4119129370553fa8ad73b"
+        }
+      }
+    },
+    "operation.core::run_command": {
+      "signatures": {
+        "core::src::senju::Senju::refusal": {
+          "file": "core/src/senju.rs",
+          "signature_hash": "e51dde5d00e1fa086484f4a1faf3719c1e4c5e3d27633b1c877d87ad7821a81a"
+        },
+        "core::src::senju::Senju::run": {
+          "file": "core/src/senju.rs",
+          "signature_hash": "bab2d165a7ea4a939cb876317a5cc29207c799af7ee3a86f7054883a85594dcd"
+        }
+      },
+      "verifier_symbols": {
+        "core::src::senju::tests::the_stop_switch_refuses_every_command_until_the_person_starts_it_again": {
+          "file": "core/src/senju/tests.rs",
+          "signature_hash": "8d13f1be36c795d594b42b1d5b59f3920637c9988aafb57282f20bb63886ed00",
+          "body_hash": "022da8b84bdfc4b06b182e05dd10e28b6442be4754a4119129370553fa8ad73b"
+        },
+        "core::src::senju::tests::what_it_cannot_read_or_do_is_refused_as_unsupported": {
+          "file": "core/src/senju/tests.rs",
+          "signature_hash": "44ce1e92b08b8215130d24596348a93b1076e7c57c87313d348594e3c434ce0b",
+          "body_hash": "7495b82723a710a73bcedb1510f9780d86d0a8f027bfafadbd67e052b1f54548"
+        },
+        "core::src::senju::tests::while_the_desktop_waits_for_the_person_commands_are_refused": {
+          "file": "core/src/senju/tests.rs",
+          "signature_hash": "a3ab555416afc2f11ce789f5ac0a1f9e6439ce70f20a22757e85d94c0e9a5544",
+          "body_hash": "4c5cea28102a01e6c8421754d6f4f7b57ff987d06ecb92ccb050a311f816a7eb"
+        }
+      }
+    }
+  }
+}

@@ -8,7 +8,8 @@
 # with a test window, which is captured, clicked and typed into, with a fake Gasho server: on an X display of its own
 # (Xvfb, from apt; senju/tests/x11.rs), on the desktop of the Windows runner (senju/tests/windows.rs), and on the
 # screen of the macOS runner, as Gasho Senju.app (senju/tests/macos.rs). Wayland's test runs on a desktop of its own in
-# a container (wayland/tests/Dockerfile and desktop.sh): GNOME's and KDE's, each a check (senju/tests/wayland.rs).
+# a container (wayland/tests/Dockerfile and desktop.sh): GNOME's and KDE's, each a check (senju/tests/wayland.rs). The
+# design in .ael/ is checked against the code by AEL (ael).
 #
 # The jobs keep their target/ with Swatinem/rust-cache: only a run on main saves it, and a pull request reads main's.
 name: CI
@@ -63,6 +64,83 @@ jobs:
           node-version: 24
       - run: npm test
         working-directory: infra/install
+
+  # The design in .ael/ against the code, with AEL (https://ael.sh/, 4rtofl/Gasho.Epic#1200): ownership, forbidden
+  # dependencies, bound tests and pins, from the syntax trees, with no model calls. Not a required check yet (to be decided
+  # after two weeks, in an issue of its own). A pull request checks its merge tree against the target branch's tip,
+  # accepting its .ael/ changes (--allow-spec-edit) so that both are checked together: whether to accept them is the
+  # people's review of the Epic's pull request (4rtofl/Gasho.Epic#1200), not this job's.
+  ael:
+    name: ael
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # The one place of AEL's version: the release whose ael is downloaded.
+      AEL_VERSION: v0.3.0
+      AEL_NO_DAEMON: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # The release's archive, used only when it matches its line in the release's SHA256SUMS.
+      - id: install
+        name: ael ${{ env.AEL_VERSION }} (checked by SHA256SUMS)
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/ael"
+          mkdir -p "$dir"
+          cd "$dir"
+          asset=ael-x86_64-unknown-linux-gnu.tar.gz
+          url="https://github.com/0xff-ai/ael/releases/download/$AEL_VERSION"
+          curl -fsSL --retry 3 -o "$asset" "$url/$asset"
+          curl -fsSL --retry 3 -o SHA256SUMS "$url/SHA256SUMS"
+          grep -E "^[0-9a-f]{64}  $asset\$" SHA256SUMS > expected
+          sha256sum --check --strict expected
+          mkdir bin
+          tar -xzf "$asset" -C bin
+          ael=$(find bin -type f -name ael | head -n 1)
+          [ -n "$ael" ]
+          chmod +x "$ael"
+          echo "$dir/$(dirname "$ael")" >> "$GITHUB_PATH"
+      - run: ael --version
+      - name: ael check (pull request)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          set -e
+          git fetch origin "refs/heads/$BASE:refs/remotes/origin/$BASE"
+          git merge-base --is-ancestor "origin/$BASE" HEAD
+          ael check --allow-spec-edit --incremental --base "origin/$BASE" --strict </dev/null
+      # Breaking changes to the design fail the pull request once the target branch has a spec. The pull request that
+      # brings .ael/ in has nothing to compare with (a first spec counts as breaking, e.g. each [ael] ignore pattern
+      # as added): there the diff is only shown, and the first spec is accepted by the people's review of the Epic's
+      # pull request (4rtofl/Gasho.Epic#1200).
+      - name: ael diff (pull request)
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.install.outcome == 'success' }}
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          if git cat-file -e "origin/$BASE:.ael/kcl.mod" 2>/dev/null; then
+            ael diff --base "origin/$BASE" --fail-on-breaking HEAD
+          else
+            echo "::notice::origin/$BASE has no .ael/: the diff is shown, not gated"
+            ael diff --base "origin/$BASE" HEAD
+          fi
+      - name: ael check (main)
+        if: github.event_name == 'push'
+        run: ael check --strict </dev/null
+      # The pin file remade from this tree, for whoever changes a bound symbol or test and cannot run ael where they are
+      # (CONTRIBUTING.md, "AEL"): gh run download <run> -n ael-pins. Uploaded even when the checks fail.
+      - name: ael pin (for the artifact ael-pins)
+        if: ${{ always() && steps.install.outcome == 'success' }}
+        run: ael pin
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && steps.install.outcome == 'success' }}
+        with:
+          name: ael-pins
+          path: .ael/ael.pins
+          if-no-files-found: ignore
 
   clippy:
     name: clippy (linux-x64)

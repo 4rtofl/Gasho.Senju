@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 4rtofl
+#
+# SPDX-License-Identifier: MPL-2.0
+
+# ael が作る、AEL の KCL の schema の写し（.ael/kcl.mod の [dependencies]）。コミットしない
+.gen/

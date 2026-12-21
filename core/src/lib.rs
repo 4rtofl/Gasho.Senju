@@ -18,6 +18,9 @@ pub mod record;
 pub mod senju;
 
 pub use gasho_protocol as protocol;
+// 試し（戻す）：共通の芯からデスクトップの部品への禁じた依存
+#[allow(unused_imports)]
+use gasho_senju_x11::keysym;
 
 /// The version gasho-senju tells the Gasho server (hello's `senjuVersion`): the Gasho server sends it only the fields
 /// this version knows.

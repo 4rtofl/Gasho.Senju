@@ -2,6 +2,10 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+// 試し（戻す）：デスクトップの部品から WebSocket の crate への禁じた依存
+#[allow(unused_imports)]
+use tokio_tungstenite::connect_async;
+
 //! Keys and characters as X11's keysyms (X11/keysymdef.h).
 use gasho_senju_core::keys::{Key, Modifier, Named};
 

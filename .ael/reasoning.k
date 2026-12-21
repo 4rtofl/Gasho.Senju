@@ -30,9 +30,9 @@ ael.Decision("only_core_reaches_the_server") {
 ael.Decision("testhub_only_in_tests") {
     title = "仮の Gasho サーバーは試験だけ"
     statement = "仮の Gasho サーバー（testhub）は試験だけが使い、共通の芯、デスクトップの部品、実行ファイルの本体は import しない。"
-    description = "4rtofl/Gasho.Epic#782 の X11 の sub PR（4rtofl/Gasho.Senju#6）で、Xvfb の上の試験のために足した。Cargo.toml でも dev-dependencies にだけ置く。試験のファイル（core/src/*/tests.rs、senju/tests/）は、.ael/kcl.mod の ignore で持ち主の検査から外している。"
+    description = "4rtofl/Gasho.Epic#782 の X11 の sub PR（4rtofl/Gasho.Senju#6）で、Xvfb の上の試験のために足した。Cargo.toml でも dev-dependencies にだけ置く。試験だけのファイル（core/src/*/tests.rs、senju/tests/）は、コンポーネント tests が持つ。"
     rationale = "仮のサーバーは、登録の答えを試験の都合で返す。本体から使えると、本当の Gasho サーバーの確かめを通らない登録や命令が入り得る。"
-    governs = [ref.component("testhub"), ref.component("core"), ref.component("desktop"), ref.component("senju")]
+    governs = [ref.component("testhub"), ref.component("tests"), ref.component("core"), ref.component("desktop"), ref.component("senju")]
 }
 
 ael.Decision("protocol_from_daemon") {

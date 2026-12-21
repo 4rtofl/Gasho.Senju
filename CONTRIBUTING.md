@@ -174,7 +174,7 @@ Linux から macOS の target の型だけを確かめるときは、`rustup tar
 
 `.ael/` には、gasho-senju の設計を [AEL](https://ael.sh/docs/)（Agentic Engineering Language。[0xff-ai/ael](https://github.com/0xff-ai/ael) の v0.3.0）の KCL で書いています（[4rtofl/Gasho.Epic#1200](https://github.com/4rtofl/Gasho.Epic/issues/1200)）。主なコンポーネントとその持ち主のファイル（`impl.Bind` の `owns`）、禁じる依存（`forbids`）とその理由の Decision、守っている不変条件と、それを確かめる試験（`verified_by`）です。CI の `ael` の job が、`ael check` で、構文木からコードと突き合わせます。禁じた依存を破る `use` を足すと、理由の Decision を添えて落ちます。
 
-- `.ael/system.k`：コンポーネントと持ち主、禁じる依存。`.ael/intent.k`：要求と不変条件、試験との結び。`.ael/reasoning.k`：Decision と Assumption。`.ael/kcl.mod`：持ち主を決めないファイル（試験）の `ignore`。`.ael/ael.pins`：結んだ記号と試験のハッシュ（`ael pin` が作る。手で書かない）
+- `.ael/system.k`：コンポーネントと持ち主、禁じる依存。`.ael/intent.k`：要求と不変条件、試験との結び。`.ael/reasoning.k`：Decision と Assumption。`.ael/kcl.mod`：AEL の KCL の package。`.ael/ael.pins`：結んだ記号と試験のハッシュ（`ael pin` が作る。手で書かない）
 - ワークスペースの crate には、その crate のコンポーネントの子に、package 名で import されるときの外のコンポーネント（`core_crate` など）を置いています。AEL v0.3.0 が crate の名前をディレクトリ名から引くためです（`.ael/reasoning.k` の `crate_alias_components`）
 
 ### `.ael/` を変える PR

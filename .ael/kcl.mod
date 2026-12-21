@@ -12,12 +12,3 @@ version = "0.1.0"
 ael = { path = ".gen/ael" }
 packs = { path = ".gen/packs" }
 
-[ael]
-# 持ち主（owns）を決めないファイル。試験（verified_by で結ぶものは、ここに挙げても読まれる）と、試験の画面の道具
-ignore = [
-  "core/src/*/tests.rs",
-  "senju/tests/**",
-  "wayland/tests/**",
-  "scripts/*.test.ts",
-  "infra/install/test/**",
-]

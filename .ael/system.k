@@ -82,7 +82,7 @@ ael.Component("x11") {
     statement = "X11 で、RandR で画面を知り、GetImage で撮り、XTest で送り、XInput2 で人の入力を見分ける。"
     parent = ref.component("desktop")
     runtime = "in_process_rust_crate"
-    uses = [ael.Use(ref.component("core")) {purpose = "Platform の trait を実装し、命令を受ける"}]
+    uses = [ael.Use(ref.component("core_crate")) {purpose = "Platform の trait を実装し、命令を受ける"}]
 }
 
 ael.Component("x11_crate") {
@@ -104,8 +104,8 @@ ael.Component("wayland_portal") {
     statement = "RemoteDesktop と ScreenCast のポータルで同意を得て、PipeWire で撮り、入力を送り、日本語を貼る。"
     parent = ref.component("wayland")
     uses = [
-        ael.Use(ref.component("core")) {purpose = "Platform の trait を実装し、命令を受ける"}
-        ael.Use(ref.component("x11")) {purpose = "字と keysym の表（x11 の keysym）を、キーを送るときに使う"}
+        ael.Use(ref.component("core_crate")) {purpose = "Platform の trait を実装し、命令を受ける"}
+        ael.Use(ref.component("x11_crate")) {purpose = "字と keysym の表（x11 の keysym）を、キーを送るときに使う"}
     ]
 }
 
@@ -113,7 +113,10 @@ ael.Component("hyprland") {
     title = "Hyprland の部品"
     statement = "RemoteDesktop のポータルの無い Hyprland で、screencopy と仮想の入力のプロトコルを直に使って撮り、送る。"
     parent = ref.component("wayland")
-    uses = [ael.Use(ref.component("core")) {purpose = "Platform の trait を実装し、命令を受ける"}]
+    uses = [
+        ael.Use(ref.component("core_crate")) {purpose = "Platform の trait を実装し、命令を受ける"}
+        ael.Use(ref.component("wayland_portal")) {purpose = "止めるキーを GlobalShortcuts のポータルに頼み、.desktop のファイルを置く"}
+    ]
 }
 
 ael.Component("wayland_crate") {
@@ -128,7 +131,7 @@ ael.Component("windows") {
     statement = "Windows で、DXGI で撮り、SendInput で送り、低レベルのフックで人の入力を見分け、通知領域に印とメニューを出す。"
     parent = ref.component("desktop")
     runtime = "in_process_rust_crate"
-    uses = [ael.Use(ref.component("core")) {purpose = "Platform の trait を実装し、命令を受ける"}]
+    uses = [ael.Use(ref.component("core_crate")) {purpose = "Platform の trait を実装し、命令を受ける"}]
 }
 
 ael.Component("windows_crate") {
@@ -143,7 +146,7 @@ ael.Component("macos") {
     statement = "macOS で、ScreenCaptureKit で撮り、CGEventPost で送り、event tap で人の入力を見分け、メニューバーに印を出す。"
     parent = ref.component("desktop")
     runtime = "in_process_rust_crate"
-    uses = [ael.Use(ref.component("core")) {purpose = "Platform の trait を実装し、命令を受ける"}]
+    uses = [ael.Use(ref.component("core_crate")) {purpose = "Platform の trait を実装し、命令を受ける"}]
 }
 
 ael.Component("macos_crate") {
@@ -161,11 +164,11 @@ ael.Component("senju") {
     runtime = "rust_binary"
     satisfies = [ref.requirement("screen_for_sessions"), ref.requirement("every_desktop")]
     uses = [
-        ael.Use(ref.component("core")) {purpose = "登録、Gasho サーバーとのつなぎ、命令を任せる"}
-        ael.Use(ref.component("x11")) {purpose = "X11 のデスクトップで使う"}
-        ael.Use(ref.component("wayland")) {purpose = "Wayland と Hyprland のデスクトップで使う"}
-        ael.Use(ref.component("windows")) {purpose = "Windows で使い、通知領域のメニューを出す"}
-        ael.Use(ref.component("macos")) {purpose = "macOS で使う"}
+        ael.Use(ref.component("core_crate")) {purpose = "登録、Gasho サーバーとのつなぎ、命令を任せる"}
+        ael.Use(ref.component("x11_crate")) {purpose = "X11 のデスクトップで使う"}
+        ael.Use(ref.component("wayland_crate")) {purpose = "Wayland と Hyprland のデスクトップで使う"}
+        ael.Use(ref.component("windows_crate")) {purpose = "Windows で使い、通知領域のメニューを出す"}
+        ael.Use(ref.component("macos_crate")) {purpose = "macOS で使う"}
     ]
     forbids = [
         ael.Forbid(ref.component("websocket_client")) {per = [ref.decision("only_core_reaches_the_server")]}
@@ -188,6 +191,21 @@ ael.Component("testhub_crate") {
     statement = "仮の Gasho サーバーを、試験が package 名 gasho_senju_testhub で import するときの名前。"
     parent = ref.component("testhub")
     external = True
+}
+
+# ---- 試験 ----
+
+ael.Component("tests") {
+    title = "試験"
+    statement = "共通の芯の通しの試験と、gasho-senju を画面で動かす試験。仮の Gasho サーバーを使ってよいのは、ここだけ。"
+    description = "各 crate のファイルの中の #[cfg(test)] の試験は、その crate のコンポーネントが持つ。ここは、試験だけのファイル（core/src/<mod>/tests.rs、senju/tests/、wayland/tests/ の試験の画面）を持つ。"
+    uses = [
+        ael.Use(ref.component("testhub_crate")) {purpose = "仮の Gasho サーバーを立て、登録と命令を送る"}
+        ael.Use(ref.component("core")) {purpose = "共通の芯の中を、親のモジュールから試す"}
+        ael.Use(ref.component("x11_crate")) {purpose = "X11 の試験の窓で、keysym を字に戻す"}
+        ael.Use(ref.component("wayland_crate")) {purpose = "Wayland の試験で、app ID を読む"}
+        ael.Use(ref.component("windows_crate")) {purpose = "Windows の試験で、登録のときの窓を探す"}
+    ]
 }
 
 # ---- 配る ----
@@ -252,6 +270,13 @@ impl.Bind(ref.component("macos")) {owns = [impl.glob("macos/**")]}
 impl.Bind(ref.component("macos_crate")) {packages = ["gasho_senju_macos"]}
 impl.Bind(ref.component("senju")) {owns = [impl.glob("senju/**")]}
 impl.Bind(ref.component("testhub")) {owns = [impl.glob("testhub/**")]}
+impl.Bind(ref.component("tests")) {
+    owns = [
+        impl.glob("core/src/*/tests.rs", purpose = "共通の芯のモジュールの、仮の Gasho サーバーを使う試験")
+        impl.glob("senju/tests/**", purpose = "gasho-senju を X11・Wayland・Windows・macOS の画面で動かす試験")
+        impl.glob("wayland/tests/**", purpose = "Wayland の試験の画面（コンテナーの GNOME と KDE）")
+    ]
+}
 impl.Bind(ref.component("testhub_crate")) {packages = ["gasho_senju_testhub"]}
 impl.Bind(ref.component("release_scripts")) {owns = [impl.glob("scripts/**")]}
 impl.Bind(ref.component("install_worker")) {owns = [impl.glob("infra/install/**")]}

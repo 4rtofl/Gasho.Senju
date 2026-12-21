@@ -112,11 +112,21 @@ jobs:
           git fetch origin "refs/heads/$BASE:refs/remotes/origin/$BASE"
           git merge-base --is-ancestor "origin/$BASE" HEAD
           ael check --allow-spec-edit --incremental --base "origin/$BASE" --strict </dev/null
+      # Breaking changes to the design fail the pull request once the target branch has a spec. The pull request that
+      # brings .ael/ in has nothing to compare with (a first spec counts as breaking, e.g. each [ael] ignore pattern
+      # as added): there the diff is only shown, and the first spec is accepted by the people's review of the Epic's
+      # pull request (4rtofl/Gasho.Epic#1200).
       - name: ael diff (pull request)
         if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.install.outcome == 'success' }}
         env:
           BASE: ${{ github.base_ref }}
-        run: ael diff --base "origin/$BASE" --fail-on-breaking HEAD
+        run: |
+          if git cat-file -e "origin/$BASE:.ael/kcl.mod" 2>/dev/null; then
+            ael diff --base "origin/$BASE" --fail-on-breaking HEAD
+          else
+            echo "::notice::origin/$BASE has no .ael/: the diff is shown, not gated"
+            ael diff --base "origin/$BASE" HEAD
+          fi
       - name: ael check (main)
         if: github.event_name == 'push'
         run: ael check --strict </dev/null

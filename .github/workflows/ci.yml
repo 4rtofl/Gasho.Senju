@@ -94,7 +94,6 @@ jobs:
           url="https://github.com/0xff-ai/ael/releases/download/$AEL_VERSION"
           curl -fsSL --retry 3 -o "$asset" "$url/$asset"
           curl -fsSL --retry 3 -o SHA256SUMS "$url/SHA256SUMS"
-          printf x >> "$asset"   # 試し（戻す）：落とした物を 1 byte 変える
           grep -E "^[0-9a-f]{64}  $asset\$" SHA256SUMS > expected
           sha256sum --check --strict expected
           mkdir bin
@@ -131,14 +130,6 @@ jobs:
       - name: ael check (main)
         if: github.event_name == 'push'
         run: ael check --strict </dev/null
-      # TEMPORARY (draft): how AEL reads this repository.
-      - name: ael scan, vet and map (draft)
-        if: ${{ always() && steps.install.outcome == 'success' }}
-        run: |
-          ael scan --limit 0 || true
-          ael scan --section external --limit 0 || true
-          ael vet || true
-          ael map || true
       # The pin file remade from this tree, for whoever changes a bound symbol or test and cannot run ael where they are
       # (CONTRIBUTING.md, "AEL"): gh run download <run> -n ael-pins. Uploaded even when the checks fail.
       - name: ael pin (for the artifact ael-pins)

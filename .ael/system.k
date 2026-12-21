@@ -195,16 +195,14 @@ ael.Component("testhub_crate") {
 
 # ---- 試験 ----
 
-ael.Component("tests") {
-    title = "試験"
-    statement = "共通の芯の通しの試験と、gasho-senju を画面で動かす試験。仮の Gasho サーバーを使ってよいのは、ここだけ。"
-    description = "各 crate のファイルの中の #[cfg(test)] の試験は、その crate のコンポーネントが持つ。ここは、試験だけのファイル（core/src/<mod>/tests.rs、senju/tests/、wayland/tests/ の試験の画面）を持つ。"
+ael.Component("core_tests") {
+    title = "共通の芯の試験のファイル"
+    statement = "共通の芯のモジュールが #[cfg(test)] で読み込む、試験だけのファイル。仮の Gasho サーバーを使う。"
+    description = "例外のコンポーネント（decision.core_test_files_apart）。ファイルは共通の芯のモジュールの子（mod tests）だが、AEL v0.3.0 はこれを本体のファイルと読むので、共通の芯の forbids の外に置く。senju/tests/ と wayland/tests/ は、AEL が試験のファイルとして持ち主の検査から外す。"
     uses = [
+        ael.Use(ref.component("core")) {purpose = "親のモジュールの中を試す"}
         ael.Use(ref.component("testhub_crate")) {purpose = "仮の Gasho サーバーを立て、登録と命令を送る"}
-        ael.Use(ref.component("core")) {purpose = "共通の芯の中を、親のモジュールから試す"}
-        ael.Use(ref.component("x11_crate")) {purpose = "X11 の試験の窓で、keysym を字に戻す"}
-        ael.Use(ref.component("wayland_crate")) {purpose = "Wayland の試験で、app ID を読む"}
-        ael.Use(ref.component("windows_crate")) {purpose = "Windows の試験で、登録のときの窓を探す"}
+        ael.Use(ref.component("gasho_protocol")) {purpose = "送る命令と、待つ答えの型"}
     ]
 }
 
@@ -246,7 +244,9 @@ ael.Component("http_client") {
 
 # ---- 持ち主と結び ----
 
-impl.Bind(ref.component("core")) {owns = [impl.glob("core/**")]}
+impl.Bind(ref.component("core")) {
+    owns = [impl.glob("core/src/*.rs", purpose = "共通の芯のモジュール。モジュールの下のディレクトリには、試験だけのファイル（core_tests）を置く")]
+}
 impl.Bind(ref.component("core_crate")) {packages = ["gasho_senju_core"]}
 impl.Bind(ref.component("core").operation("run_command")) {
     code = [
@@ -270,12 +270,8 @@ impl.Bind(ref.component("macos")) {owns = [impl.glob("macos/**")]}
 impl.Bind(ref.component("macos_crate")) {packages = ["gasho_senju_macos"]}
 impl.Bind(ref.component("senju")) {owns = [impl.glob("senju/**")]}
 impl.Bind(ref.component("testhub")) {owns = [impl.glob("testhub/**")]}
-impl.Bind(ref.component("tests")) {
-    owns = [
-        impl.glob("core/src/*/tests.rs", purpose = "共通の芯のモジュールの、仮の Gasho サーバーを使う試験")
-        impl.glob("senju/tests/**", purpose = "gasho-senju を X11・Wayland・Windows・macOS の画面で動かす試験")
-        impl.glob("wayland/tests/**", purpose = "Wayland の試験の画面（コンテナーの GNOME と KDE）")
-    ]
+impl.Bind(ref.component("core_tests")) {
+    owns = [impl.glob("core/src/*/tests.rs", purpose = "core/src/hub.rs と core/src/senju.rs の mod tests")]
 }
 impl.Bind(ref.component("testhub_crate")) {packages = ["gasho_senju_testhub"]}
 impl.Bind(ref.component("release_scripts")) {owns = [impl.glob("scripts/**")]}

@@ -30,9 +30,29 @@ ael.Decision("only_core_reaches_the_server") {
 ael.Decision("testhub_only_in_tests") {
     title = "仮の Gasho サーバーは試験だけ"
     statement = "仮の Gasho サーバー（testhub）は試験だけが使い、共通の芯、デスクトップの部品、実行ファイルの本体は import しない。"
-    description = "4rtofl/Gasho.Epic#782 の X11 の sub PR（4rtofl/Gasho.Senju#6）で、Xvfb の上の試験のために足した。Cargo.toml でも dev-dependencies にだけ置く。試験だけのファイル（core/src/*/tests.rs、senju/tests/）は、コンポーネント tests が持つ。"
+    description = "4rtofl/Gasho.Epic#782 の X11 の sub PR（4rtofl/Gasho.Senju#6）で、Xvfb の上の試験のために足した。Cargo.toml でも dev-dependencies にだけ置く。試験だけのファイルのうち、senju/tests/ は AEL が持ち主の検査から外し、core/src/*/tests.rs は例外のコンポーネント core_tests が持つ（decision.core_test_files_apart）。"
     rationale = "仮のサーバーは、登録の答えを試験の都合で返す。本体から使えると、本当の Gasho サーバーの確かめを通らない登録や命令が入り得る。"
-    governs = [ref.component("testhub"), ref.component("tests"), ref.component("core"), ref.component("desktop"), ref.component("senju")]
+    governs = [ref.component("testhub"), ref.component("core_tests"), ref.component("core"), ref.component("desktop"), ref.component("senju")]
+}
+
+ael.Decision("core_test_files_apart") {
+    title = "共通の芯の試験のファイルを分ける"
+    statement = "共通の芯のモジュールが #[cfg(test)] で読み込む試験だけのファイルは、共通の芯でなく、例外のコンポーネント core_tests に持たせる。"
+    description = "4rtofl/Gasho.Epic#1200。core/src/hub.rs と core/src/senju.rs は、試験を #[cfg(test)] mod tests; で別のファイル（core/src/hub/tests.rs・core/src/senju/tests.rs）に置き、そこで仮の Gasho サーバー（gasho_senju_testhub）を使う。AEL v0.3.0 は、Cargo の tests/ の下は試験として持ち主の検査から外すが、src の下のこのファイルは本体と読むので、共通の芯が持つと、decision.testhub_only_in_tests の forbids に当たる。動くコードには入らない試験なので、破れでなく、設計として許す。"
+    rationale = "共通の芯の本体が仮のサーバーを import すると落ちる forbids を、そのまま保つため。持ち主を分けないと、試験のファイルのために、共通の芯の forbids を外すか、Waiver で覆うことになる。"
+    governs = [ref.component("core_tests"), ref.component("core")]
+    assumes = [ref.assumption("ael_reads_cfg_test_files_as_production")]
+    rejected_alternatives = {
+        ael_ignore = "[ael] ignore で外すと、初めて .ael/ を入れたあと、ignore を変えるたびに ael diff が破る変更と数える。持ち主を決めておく方が、新しい試験のファイルにも同じ扱いが効く。"
+        waiver = "Waiver は直すべき破れのためのもので、直す予定の無い試験のファイルには合わない。"
+    }
+}
+
+ael.Assumption("ael_reads_cfg_test_files_as_production") {
+    title = "AEL は試験のファイルを本体と読む"
+    statement = "AEL は、src の下に #[cfg(test)] mod tests; で読み込む別のファイルを、試験でなく本体のファイルと読む。"
+    description = "AEL がこのファイルを試験と見分けるようになったら、core_tests を外し、共通の芯の owns を core/src/** に戻す。"
+    if_broken = "このファイルは持ち主の検査から外れ、core_tests の owns は何にも当たらなくなる（bind/broken-anchor）。"
 }
 
 ael.Decision("protocol_from_daemon") {

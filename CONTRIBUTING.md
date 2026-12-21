@@ -203,9 +203,11 @@ gh run view <run の ID> -R 4rtofl/Gasho.Senju --log-failed
 `code`・`verified_by` で結んだ記号や試験を変えると、`.ael/ael.pins` を作り直す必要があります（無い・古いと、`ael check --strict` が `pin/needs-update` か `drift/*` で落ちます）。pin のハッシュは `ael pin` でしか作れないので、`ael` の job が最後に（check が落ちても）`ael pin` を流し、作り直した `.ael/ael.pins` を Artifact `ael-pins` に上げます。
 
 ```sh
-gh run download <run の ID> -R 4rtofl/Gasho.Senju -n ael-pins -D ael-pins
-git diff --no-index .ael/ael.pins ael-pins/ael.pins   # 結び先が意図どおりかを読む
-cp ael-pins/ael.pins .ael/ael.pins
+# .ael/ に直に落とすと、ael.pins があるとき file exists で落ちるので、一時のフォルダーに落とす
+pins=$(mktemp -d)
+gh run download <run の ID> -R 4rtofl/Gasho.Senju -n ael-pins -D "$pins"
+git diff --no-index .ael/ael.pins "$pins/ael.pins"   # 結び先が意図どおりかを読む
+cp "$pins/ael.pins" .ael/ael.pins
 ```
 
 届いたものと手元の差分を読み、変わった記号と試験が、変えたつもりのものだけかを確かめてからコミットします。試験の中身を弱めて pin を合わせることはしません（ael-edit の「Verify and pin」）。

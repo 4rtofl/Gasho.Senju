@@ -9,7 +9,11 @@
 #
 #   curl -fsSL https://gasho.4rtofl.org/senju/install.sh | sh -s -- --server URL --code CODE [--name NAME]
 #
-# Without --server and --code, it updates a gasho-senju registered before (GASHO_SENJU_CONFIG, else
+# The code may be given in GASHO_SENJU_CODE instead of --code, and is then in no program's arguments:
+#
+#   curl -fsSL https://gasho.4rtofl.org/senju/install.sh | GASHO_SENJU_CODE=CODE sh -s -- --server URL [--name NAME]
+#
+# Without --server and a code, it updates a gasho-senju registered before (GASHO_SENJU_CONFIG, else
 # ~/.config/gasho/senju.json), which keeps its registration.
 #
 # It downloads the release of this machine into a temporary folder, checks its SHA-256, unpacks it and registers with
@@ -38,7 +42,8 @@ APP="Gasho Senju.app"
 AGENT="org.4rtofl.gasho-senju.login"
 # gasho-senju's app ID on Linux (wayland/src/lib.rs): the portals know it by its .desktop file of that name.
 APP_ID="local.gasho.senju"
-USAGE="usage: curl -fsSL https://gasho.4rtofl.org/senju/install.sh | sh -s -- [--server <url> --code <code> [--name <name>]]"
+USAGE="usage: curl -fsSL https://gasho.4rtofl.org/senju/install.sh | sh -s -- [--server <url> --code <code> [--name <name>]]
+  GASHO_SENJU_CODE gives the code too: curl ... | GASHO_SENJU_CODE=<code> sh -s -- --server <url>"
 
 say() {
   printf '%s\n' "$*"
@@ -177,7 +182,9 @@ main() {
     @*) fail "this is the template of install.sh; a release writes its version into it (scripts/pack.ts)" ;;
   esac
   server=""
-  code=""
+  # Taken out of the environment: of the programs run here, only gasho-senju register is given it.
+  code="${GASHO_SENJU_CODE:-}"
+  unset GASHO_SENJU_CODE
   name=""
   named=0
   while [ $# -gt 0 ]; do
@@ -199,9 +206,9 @@ main() {
     esac
   done
   if { [ -n "$server" ] && [ -z "$code" ]; } || { [ -z "$server" ] && [ -n "$code" ]; }; then
-    usage "give both --server and --code, or neither"
+    usage "give both --server and a code (--code or GASHO_SENJU_CODE), or neither"
   fi
-  [ -n "$server" ] || [ "$named" = 0 ] || usage "--name goes with --server and --code"
+  [ -n "$server" ] || [ "$named" = 0 ] || usage "--name goes with --server and a code"
 
   p=$(platform)
   case "$p" in
@@ -258,9 +265,9 @@ main() {
   # Not from this script's stdin (curl … | sh reads the script from it).
   if [ -n "$server" ]; then
     if [ "$named" = 1 ]; then
-      "$program" register --server "$server" --code "$code" --name "$name" </dev/null || fail "could not register gasho-senju with $server, so nothing was changed"
+      GASHO_SENJU_CODE="$code" "$program" register --server "$server" --name "$name" </dev/null || fail "could not register gasho-senju with $server, so nothing was changed"
     else
-      "$program" register --server "$server" --code "$code" </dev/null || fail "could not register gasho-senju with $server, so nothing was changed"
+      GASHO_SENJU_CODE="$code" "$program" register --server "$server" </dev/null || fail "could not register gasho-senju with $server, so nothing was changed"
     fi
     say "registered gasho-senju with $server"
   fi

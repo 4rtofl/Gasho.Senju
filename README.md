@@ -32,7 +32,7 @@ macOS と Linux では、下の「[install.sh で入れる](#installsh-で入れ
 ### 使う前に：Gasho の側
 
 1. **Beta 機能 `senju` を On にします。** gasho-senju は Beta 機能「Senju で画面を見て操作する」（ID `senju`）で、Gasho サーバーは、チャネルが Beta で、この機能が On のときだけ、gasho-senju の接続を受けます。Gasho の設定の「Beta を有効にする」を On にし、サイドバーの「Beta 機能」で「Senju で画面を見て操作する」が On になっていることを確かめます（既定で On）。Off のときや Stable のときは、登録も接続も断られ、画面の道具も出ません
-2. **登録のコードを作ります。** Gasho の「端末」の画面の「＋」（「端末を登録」）で、コードを発行します
+2. **登録のコードを作ります。** Gasho の「端末」の画面の「＋」（「端末を登録」）で、コードを発行します。下の install.sh と `gasho-senju register` は、`--code <コード>` のほかに、環境変数 `GASHO_SENJU_CODE` でもコードを受けます（両方あるときは `--code` を使う）
 
 ### Gasho サーバーの URL
 
@@ -63,7 +63,13 @@ install.sh は、最新のリリースのその機械のアーカイブを取り
 | ログインのたびに動かす | LaunchAgent `~/Library/LaunchAgents/org.4rtofl.gasho-senju.login.plist` が `open -a` で開く | XDG の autostart `~/.config/autostart/local.gasho.senju.desktop` をデスクトップが起動する |
 
 - `--name <名前>` で、Gasho の端末の一覧に出す名前を変えられます（省くと、macOS はコンピューターの名前、Linux はホスト名）
-- `--server`・`--code` を省くと、前に登録した gasho-senju（`~/.config/gasho/senju.json`、`GASHO_SENJU_CONFIG`）を、登録はそのままで新しい版に置き換えます。登録が無ければ、何もせずに終わります
+- コードを引数に書かずに渡すときは、`--code` のかわりに `GASHO_SENJU_CODE` を `sh` に付けます。install.sh は、コードを `gasho-senju register` だけに渡します
+
+  ```sh
+  curl -fsSL https://gasho.4rtofl.org/senju/install.sh | GASHO_SENJU_CODE=<コード> sh -s -- --server http://<Gasho サーバー>:7740
+  ```
+
+- `--server` とコードを省くと、前に登録した gasho-senju（`~/.config/gasho/senju.json`、`GASHO_SENJU_CONFIG`）を、登録はそのままで新しい版に置き換えます。登録が無ければ、何もせずに終わります
 - macOS では、初めて開いたときに、画面収録とアクセシビリティの許可を聞かれます。「[macOS の許可](#macos-の許可)」のとおりに許し、メニューバーの印 →「gasho-senju を終わる」で終わらせて、`open -a "Gasho Senju"` でもう一度開きます。`/Applications` に書ける人（Mac の管理者）が流します
 - Linux では、先に PipeWire のライブラリを入れておきます（下の「[Linux](#linux)」の表）。入っていないと、install.sh は何も変えずに終わります。Wayland では、初めての起動で、デスクトップが画面を見せて操作させてよいかを聞きます。Hyprland は XDG の autostart を読まないので、`~/.config/hypr/hyprland.conf` に `exec-once = ~/.local/bin/gasho-senju run` を足します
 - Windows には install.sh がありません。下の「[Windows](#windows)」のとおりに入れます
@@ -160,7 +166,8 @@ gasho-senju run
 - 初めて起動すると、デスクトップが、gasho-senju に画面を見せて入力させてよいかを人に聞きます（GNOME は「リモートデスクトップ」の、KDE は「リモート コントロール」の問いの窓）。人が答えるまで、gasho-senju は「人の操作が要る」として命令を断り、人を呼びます（`needsHuman`）。gasho-senju は、この問いを越えません
 - 人が許すと、gasho-senju は restore token を残し、次の起動からは聞かれずに戻ります（ポータルの `persist_mode` 2：人が取り消すまで）。もう一度聞かせるときは、token のファイルを消して起動し直します
 - 人が断ると、命令を断ったままになります。許すときは、人が gasho-senju を起動し直して、問いに答えます
-- 画面がロックされているあいだも、「人の操作が要る」として命令を断ります
+- 画面がロックされているあいだも、「人の操作が要る」として命令を断ります。GNOME は、ロックすると共有のセッションを閉じます。gasho-senju は、人がロックを解くのを待ち、restore token で共有を開き直します。起動し直す必要はありません
+- 動いているあいだに画面の構成（解像度・拡大率・向き・並び・枚数）が変わると、gasho-senju は restore token で共有を開き直し、変わったあとの画面を撮って押します。開き直しているあいだは命令を断り、変わる前の絵は返しません。人が選んだ画面が無くなったときなど、デスクトップが同意を戻せないと、もう一度人に聞きます。そのときは、起動したときと同じように人を待ちます
 - 止めるキー（`Ctrl+Alt+Shift+S`。`--stop-key` で変えられる）は、デスクトップの GlobalShortcuts のポータルに頼みます（GNOME 48 以降と KDE Plasma 6）。押すと止まり、止まっているあいだ命令をすべて断り、もう一度押すとまた動きます。初めて頼むとき、デスクトップがその組み合わせを使わせてよいかを人に聞きます（GNOME は GNOME 設定の窓、KDE はシステム設定のショートカットの画面）。人は、ほかの組み合わせを選べます。そのときは、選ばれた組み合わせが止めるキーになり、gasho-senju はそれを記録に書きます（`the stop key is ...`）。次からは、デスクトップが覚えた組み合わせを使います
 - GlobalShortcuts のポータルが無いデスクトップ（GNOME 45〜47、古いポータル）や、人が組み合わせを断ったときは、止めるキーはありません。その理由を記録に書き、かわりに、次の「共有を止める」で止めます
 - GNOME 48.0 の xdg-desktop-portal-gnome は、組み合わせを結べたときにも「失敗」と答えることがあります（上流の 27511907 で直りました）。そのときは、結ばれた組み合わせをポータルに問い直して使います
@@ -397,7 +404,7 @@ node scripts/release.ts plan      # 次に公開する版を見る（gh が要�
 
 - `core/`：どの OS でも同じところ。Gasho サーバーとのつなぎ（登録・WebSocket・つなぎ直し）、命令、止めるスイッチ、「人の操作が要る」の状態、座標の換算、画像、記録
 - `x11/`：X11 の部品。RandR で画面を、GetImage で撮り、XTest で送り、XInput2 で人の入力を見分ける
-- `wayland/`：Wayland の部品。xdg-desktop-portal の RemoteDesktop と ScreenCast（D-Bus。ashpd）で同意を得て入力を送り、PipeWire で撮り、日本語は wl_data_device のクリップボードから貼る。止めるキーは GlobalShortcuts のポータルに頼む。`wayland/src/hyprland/` に Hyprland 向けのネイティブ Wayland プロトコル実装（screencopy・virtual pointer・virtual keyboard・data-control）を置く。`wayland/tests/` に、試験の画面（コンテナーの中の GNOME と KDE）と、仮のコンポジターを相手にするクリップボードの試験
+- `wayland/`：Wayland の部品。xdg-desktop-portal の RemoteDesktop と ScreenCast（D-Bus。ashpd）で同意を得て入力を送り、PipeWire で撮り、日本語は wl_data_device のクリップボードから貼る。画面の構成が変わったことは、映像の終わりと wl_output・xdg_output で知る。止めるキーは GlobalShortcuts のポータルに頼む。`wayland/src/hyprland/` に Hyprland 向けのネイティブ Wayland プロトコル実装（screencopy・virtual pointer・virtual keyboard・data-control）を置く。`wayland/tests/` に、試験の画面（コンテナーの中の GNOME と KDE）と、仮のコンポジターを相手にするクリップボードの試験
 - `windows/`：Windows の部品。DXGI Desktop Duplication で撮り、SendInput で送り、低レベルのフックで人の入力を見分ける。止めるキーはホットキー、印は通知領域のアイコンで、そのメニューで設定を変える（`app.rs`・`settings.rs`・`stop_key.rs`）。登録のウィンドウ（`register.rs`・`theme.rs`）は、egpui と gpui で描く。この 2 つは Windows のものにだけ入り（`scripts/dependencies.test.ts` が確かめる）、exe のマニフェスト（Per-Monitor DPI v2・asInvoker・Common Controls 6）も gpui が埋め込む
 - `macos/`：macOS の部品。ScreenCaptureKit で撮り、CGEventPost で送り、event tap で人の入力と止めるキーを見分ける。印はメニューバー。`macos/scripts/` に .app の組み立て・署名・公証、`macos/ci/` に CI の試験の準備
 - `senju/`：実行ファイル `gasho-senju`

@@ -67,7 +67,7 @@ struct Stop {
 #[derive(Default)]
 struct State {
     stopped: Option<Stop>,
-    /// What the desktop said it waits for: by Event::NeedsHuman, and when asked before the last command.
+    /// What the desktop said it waits for: by Event::NeedsHuman, and when asked before the last command or since.
     told_needs_human: Option<String>,
     asked_needs_human: Option<String>,
     displays: Vec<Display>,
@@ -331,6 +331,16 @@ impl Senju {
             self.record.event("needsHuman", now.as_deref());
             self.bump();
         }
+    }
+
+    /// The desktop waited for the person when it was last asked.
+    pub(crate) fn found_waiting(&self) -> bool {
+        self.state().asked_needs_human.is_some()
+    }
+
+    /// Asks the desktop whether it still waits for the person: once they are done, `status` changes without a command.
+    pub(crate) fn ask_again(&self) {
+        self.set_needs_human(false, self.platform.still_needs_human());
     }
 
     fn stop_key_name(&self) -> String {

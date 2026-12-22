@@ -448,6 +448,16 @@ impl Shared {
         (self.events)(Event::Touched);
     }
 
+    fn saver_is_on(&self) -> bool {
+        self.saver
+            && self
+                .conn
+                .screensaver_query_info(self.root)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some_and(|r| r.state == u8::from(screensaver::State::ON))
+    }
+
     fn sync(&self) -> Result<()> {
         self.conn.get_input_focus().map_err(x)?.reply().map_err(x)?;
         Ok(())
@@ -743,24 +753,20 @@ impl Platform for X11 {
 
     fn needs_human(&self) -> Option<String> {
         let s = &self.s;
-        if !s.saver {
-            return None;
-        }
-        let on = || {
-            s.conn
-                .screensaver_query_info(s.root)
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .is_some_and(|r| r.state == u8::from(screensaver::State::ON))
-        };
-        if !on() {
+        if !s.saver_is_on() {
             return None;
         }
         // The screen saver of the X server goes off as it does for any input; a lock screen keeps it on.
         let _ = s.conn.force_screen_saver(xproto::ScreenSaver::RESET);
         let _ = s.sync();
         sleep(Duration::from_millis(300));
-        on().then(|| "画面が消えているか、ロックされています。人が画面を戻してください。".to_string())
+        self.still_needs_human()
+    }
+
+    fn still_needs_human(&self) -> Option<String> {
+        self.s
+            .saver_is_on()
+            .then(|| "画面が消えているか、ロックされています。人が画面を戻してください。".to_string())
     }
 
     fn stop_key(&self) -> Option<Combo> {

@@ -14,12 +14,13 @@
 //! A Wayland clipboard is served by the client that set it: gasho-senju keeps what it put back for as long as it
 //! runs, on a thread of its own (until another client sets the clipboard).
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use wayland_client::backend::WaylandError;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_compositor::WlCompositor;
@@ -187,7 +188,10 @@ impl Client {
             if left.is_zero() {
                 return Ok(false);
             }
-            self.queue.flush().map_err(|e| format!("Wayland: {e}"))?;
+            match self.queue.flush() {
+                Err(e) if would_block(&e) => {}
+                r => r.map_err(|e| format!("Wayland: {e}"))?,
+            }
             let Some(guard) = self.queue.prepare_read() else {
                 continue;
             };
@@ -198,7 +202,12 @@ impl Client {
                 poll(&mut fds, Some(&t)).map_err(|e| e.to_string())? > 0
             };
             if ready {
-                guard.read().map_err(|e| format!("Wayland: {e}"))?;
+                match guard.read() {
+                    Err(e) if would_block(&e) => {}
+                    r => {
+                        r.map_err(|e| format!("Wayland: {e}"))?;
+                    }
+                }
             }
         }
     }
@@ -208,7 +217,10 @@ impl Client {
             if let Err(e) = self
                 .queue
                 .dispatch_pending(&mut self.st)
-                .and_then(|_| self.queue.flush().map_err(wayland_client::DispatchError::Backend))
+                .and_then(|_| match self.queue.flush() {
+                    Err(e) if would_block(&e) => Ok(()),
+                    r => r.map_err(wayland_client::DispatchError::Backend),
+                })
             {
                 eprintln!("gasho-senju: the Wayland display's connection ended: {e}");
                 return;
@@ -226,7 +238,9 @@ impl Client {
                 }
             };
             if display {
-                if let Err(e) = guard.read() {
+                if let Err(e) = guard.read()
+                    && !would_block(&e)
+                {
                     eprintln!("gasho-senju: the Wayland display's connection ended: {e}");
                     return;
                 }
@@ -415,6 +429,12 @@ impl Client {
         }
         self.leave(parts)
     }
+}
+
+/// The display had nothing to read (or write) just then. `read` and `flush` say so as an error that is not final: the
+/// connection goes on, and the caller asks again.
+fn would_block(e: &WaylandError) -> bool {
+    matches!(e, WaylandError::Io(io) if io.kind() == ErrorKind::WouldBlock)
 }
 
 /// Reads a pipe until its end, for up to `wait`: None when it takes longer or is longer than `limit`.

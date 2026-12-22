@@ -12,14 +12,14 @@
 //!   (`Cancelled`), restore is skipped so the user's new copy is never overwritten.
 //! - Primary selection offers are destroyed immediately, and `Finished` disables the device.
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use wayland_client::backend::ObjectId;
+use wayland_client::backend::{ObjectId, WaylandError};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_client::protocol::wl_seat::WlSeat;
@@ -356,7 +356,9 @@ impl Client {
                 }
             } else if conn_ready
                 && let Some(g) = guard
-                && g.read().is_err()
+                && let Err(e) = g.read()
+                // Nothing to read just then: the connection goes on (as in wayland/src/clipboard.rs).
+                && !matches!(&e, WaylandError::Io(io) if io.kind() == ErrorKind::WouldBlock)
             {
                 return;
             }

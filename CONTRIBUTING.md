@@ -101,8 +101,6 @@ Xvfb を入れられない機械では、Xvfb の入ったコンテナー（`ubu
 
 `senju/tests/wayland.rs` は、Wayland の画面で gasho-senju を実際に動かし、デスクトップの同意を待つこと（同意の前は `needsHuman` で命令を断る）、全画面の試験の窓を撮り、押し、ASCII の字を打ち、日本語を貼って元のクリップボードに戻すこと、止めるキーをデスクトップに頼めて（記録に `the stop key is ...`）、命令からは押せず、外から押すと止まり、もう一度押すとまた動くこと、restore token で次の起動から聞かれずに戻ることを確かめます。止めるキーは、gasho-senju のセッションではなく、試験が自分で開く RemoteDesktop のセッション（キーボードだけ）から、人のキーボードのように押します。Gasho サーバーは仮のもの（`testhub/`）です。
 
-日本語を貼るときに、コピーしてあった中身を消さないことは、`wayland/tests/clipboard.rs` でも確かめます。試験の中に仮のコンポジター（`wayland/tests/fake_compositor/`）を立て、GNOME・KDE 用と Hyprland 用のクリップボードの両方を、中身を渡さないアプリや、貼っているあいだにコピーするアプリを相手に動かします。画面は要らず、CI の `test (linux-x64)` で流れます。
-
 この試験は画面に入力を送るので、`GASHO_SENJU_TEST_WAYLAND` で名前を挙げた Wayland の画面でだけ動き、`WAYLAND_DISPLAY` の画面では動きません。名前が無いときは飛ばします。CI は `GASHO_SENJU_REQUIRE_WAYLAND=1` を付けるので、飛ばさずに落ちます。
 
 CI の `test (linux-wayland-gnome)`・`test (linux-wayland-kde)` が、下のコンテナーの画面でこの試験を流します。手元で流すのは、利用者が頼んだときと、GitHub Actions が使えないときだけです（上の「手元で確かめる」）。
@@ -131,6 +129,8 @@ docker run --rm --init --device /dev/dri -v "$PWD:/work" -w /work -e GASHO_SENJU
 CI の `test (linux-wayland-kde)` は、`ubuntu-22.04` のランナーで流します。kwin の画面の配信は OpenGL で描くので DRM の装置が要り、CI では vgem（仮の装置）を使います。ところが Linux 6.15 から、vgem は faux のバスに載り、Debian trixie の libdrm と kwin 6.3 はそれを見つけません。`ubuntu-24.04` 以降のランナーのカーネルは、それより新しい版です。`ubuntu-22.04` のランナーが無くなったら、この job は、画面の配信の要らない所（同意を待つ・`needsHuman`）だけを確かめる形に移し、KDE で撮る・押す・貼るのは、DRM の装置のある機械のコンテナーで確かめます。必須のチェックのまま、ランナーが無くなると、すべての PR が止まるからです。
 
 `GASHO_SENJU_SHOT_DIR` にフォルダーを渡すと、試験で撮った画面を PNG で残します。CI では、artifact `wayland-gnome-shots`・`wayland-kde-shots` に置きます。試験が落ちると、`desktop.sh` が画面の記録（コンポジターとポータルの出力）の末尾を出します。
+
+日本語を貼るときに、コピーしてあった中身を消さないことは、`wayland/tests/clipboard.rs` でも確かめます。試験の中に仮のコンポジター（`wayland/tests/fake_compositor/`）を立て、GNOME・KDE 用と Hyprland 用のクリップボードの両方を、中身を渡さないアプリや、貼っているあいだにコピーするアプリを相手に動かします。画面は要らず、CI の `test (linux-x64)` で流れます。
 
 ### Windows の試験
 

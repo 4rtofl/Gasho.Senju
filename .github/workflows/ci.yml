@@ -67,9 +67,10 @@ jobs:
 
   # The design in .ael/ against the code, with AEL (https://ael.sh/, 4rtofl/Gasho.Epic#1200): ownership, forbidden
   # dependencies, bound tests and pins, from the syntax trees, with no model calls. Not a required check yet (to be decided
-  # after two weeks, in an issue of its own). A pull request checks its merge tree against the target branch's tip,
-  # accepting its .ael/ changes (--allow-spec-edit) so that both are checked together: whether to accept them is the
-  # people's review of the Epic's pull request (4rtofl/Gasho.Epic#1200), not this job's.
+  # after two weeks, in an issue of its own). A pull request checks its merge tree against the merge commit's first
+  # parent (HEAD^1), the target branch as it was when that merge was made: the branch may move on while the run waits
+  # (4rtofl/Gasho.Epic#1456). Its .ael/ changes are accepted (--allow-spec-edit) so that both are checked together:
+  # whether to accept them is the people's review of the Epic's pull request (4rtofl/Gasho.Epic#1200), not this job's.
   ael:
     name: ael
     runs-on: ubuntu-latest
@@ -105,27 +106,19 @@ jobs:
       - run: ael --version
       - name: ael check (pull request)
         if: github.event_name == 'pull_request'
-        env:
-          BASE: ${{ github.base_ref }}
-        run: |
-          set -e
-          git fetch origin "refs/heads/$BASE:refs/remotes/origin/$BASE"
-          git merge-base --is-ancestor "origin/$BASE" HEAD
-          ael check --allow-spec-edit --incremental --base "origin/$BASE" --strict </dev/null
+        run: ael check --allow-spec-edit --incremental --base "HEAD^1" --strict </dev/null
       # Breaking changes to the design fail the pull request once the target branch has a spec. The pull request that
       # brings .ael/ in has nothing to compare with (a first spec counts as breaking, e.g. each [ael] ignore pattern
       # as added): there the diff is only shown, and the first spec is accepted by the people's review of the Epic's
       # pull request (4rtofl/Gasho.Epic#1200).
       - name: ael diff (pull request)
         if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.install.outcome == 'success' }}
-        env:
-          BASE: ${{ github.base_ref }}
         run: |
-          if git cat-file -e "origin/$BASE:.ael/kcl.mod" 2>/dev/null; then
-            ael diff --base "origin/$BASE" --fail-on-breaking HEAD
+          if git cat-file -e "HEAD^1:.ael/kcl.mod" 2>/dev/null; then
+            ael diff --base "HEAD^1" --fail-on-breaking HEAD
           else
-            echo "::notice::origin/$BASE has no .ael/: the diff is shown, not gated"
-            ael diff --base "origin/$BASE" HEAD
+            echo "::notice::HEAD^1 (the target branch) has no .ael/: the diff is shown, not gated"
+            ael diff --base "HEAD^1" HEAD
           fi
       - name: ael check (main)
         if: github.event_name == 'push'

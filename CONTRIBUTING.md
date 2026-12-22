@@ -196,7 +196,7 @@ gh pr checks <PR の番号> -R 4rtofl/Gasho.Senju
 gh run view <run の ID> -R 4rtofl/Gasho.Senju --log-failed
 ```
 
-`ael` の job は、v0.3.0 のリリースの `ael-x86_64-unknown-linux-gnu.tar.gz` を落とし、リリースの `SHA256SUMS` と合うときだけ使います。合わなければ落ちます。版は `ci.yml` の `AEL_VERSION` の 1 か所です。PR では `ael check --allow-spec-edit --incremental --base origin/<base> --strict` と `ael diff --base origin/<base> --fail-on-breaking HEAD` を、main の push では `ael check --strict` を流します。
+`ael` の job は、v0.3.0 のリリースの `ael-x86_64-unknown-linux-gnu.tar.gz` を落とし、リリースの `SHA256SUMS` と合うときだけ使います。合わなければ落ちます。版は `ci.yml` の `AEL_VERSION` の 1 か所です。PR では `ael check --allow-spec-edit --incremental --base HEAD^1 --strict` と `ael diff --base HEAD^1 --fail-on-breaking HEAD` を、main の push では `ael check --strict` を流します。PR で比べる相手の `HEAD^1` は、checkout したマージのコミットの 1 つめの親で、そのマージを作ったときの base です。CI を待つあいだに base が進んでも、比べる相手は変わりません（[4rtofl/Gasho.Epic#1456](https://github.com/4rtofl/Gasho.Epic/issues/1456)）。
 
 ### pin のファイルを受け取る
 

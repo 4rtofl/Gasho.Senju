@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! gasho-senju on an X display of its own (Xvfb), with a fake Gasho server: it registers, connects, and a test window
-//! is captured, clicked and typed into (Japanese too); the person's touch and the stop key stop it, and a command it
-//! cannot read is answered by its requestId.
+//! is captured, clicked and typed into (Japanese too); it waits for the person while the screen is locked, their touch
+//! and the stop key stop it, and a command it cannot read is answered by its requestId.
 //!
 //! It sends input to the display, so it runs only on the one GASHO_SENJU_TEST_DISPLAY names (":99"), never on
 //! DISPLAY. Without it, it is skipped; with GASHO_SENJU_REQUIRE_X11=1 (CI), it fails instead.
@@ -21,6 +21,7 @@ use gasho_senju_testhub::{Answer, CODE, DEVICE_ID, TestHub};
 use serde_json::{Value, json};
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
+use x11rb::protocol::screensaver::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{self, ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask, Rectangle};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
@@ -194,6 +195,36 @@ impl TestWindow {
     }
 }
 
+/// The X server's screen saver, kept on as a lock screen keeps it: whatever turns it off, it goes on again.
+struct Locked {
+    end: std::sync::mpsc::Sender<()>,
+    keeper: std::thread::JoinHandle<()>,
+}
+
+impl Locked {
+    fn start(display: &str) -> Locked {
+        let (conn, _) = x11rb::connect(Some(display)).unwrap();
+        let on = move || {
+            conn.force_screen_saver(xproto::ScreenSaver::ACTIVE).unwrap();
+            conn.sync().unwrap();
+        };
+        on();
+        let (end, ended) = std::sync::mpsc::channel();
+        let keeper = std::thread::spawn(move || {
+            while ended.recv_timeout(Duration::from_millis(20)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                on();
+            }
+        });
+        Locked { end, keeper }
+    }
+
+    /// Keeps it on no more: it is on until something turns it off.
+    fn leave(self) {
+        drop(self.end);
+        self.keeper.join().unwrap();
+    }
+}
+
 /// The person, at the X server: input through XTest, from a connection of their own.
 struct Person {
     conn: RustConnection,
@@ -211,6 +242,16 @@ impl Person {
         self.conn
             .xtest_fake_input(xproto::MOTION_NOTIFY_EVENT, 0, 0, self.root, x, y, 0)
             .unwrap();
+        self.conn.sync().unwrap();
+    }
+
+    fn screen_saver_is_on(&self) -> bool {
+        let info = self.conn.screensaver_query_info(self.root).unwrap().reply().unwrap();
+        info.state == u8::from(screensaver::State::ON)
+    }
+
+    fn turns_the_screen_saver_off(&self) {
+        self.conn.force_screen_saver(xproto::ScreenSaver::RESET).unwrap();
         self.conn.sync().unwrap();
     }
 
@@ -378,6 +419,24 @@ async fn on_xvfb_it_captures_clicks_and_types_japanese_and_the_person_stops_it()
     .await;
     assert_eq!(conn.result("unknown-field").await["refused"]["kind"], "unsupported");
     assert_eq!(window.seen.lock().unwrap().clicks.len(), 1);
+
+    // The screen is locked: it waits for the person. It asks again whether they are done, and leaves the screen saver
+    // on for that.
+    let locked = Locked::start(&display);
+    let r = conn.request("locked", json!({ "type": "screenshot" })).await;
+    assert_eq!(r["refused"]["kind"], "needsHuman", "{r}");
+    conn.status_until(|s| s.get("needsHuman").is_some()).await;
+    locked.leave();
+    let end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < end {
+        assert!(person.screen_saver_is_on(), "gasho-senju turned the screen saver off");
+        sleep(Duration::from_millis(100));
+    }
+    // Once they are, the Gasho server is told without a command.
+    person.turns_the_screen_saver_off();
+    conn.status_until(|s| s.get("needsHuman").is_none()).await;
+    let r = conn.request("unlocked", json!({ "type": "screenshot" })).await;
+    assert!(r.get("refused").is_none(), "{r}");
 
     // The person moves the mouse: gasho-senju stops, tells the Gasho server, and refuses everything.
     sleep(Duration::from_millis(800));

@@ -378,7 +378,8 @@ async fn on_a_mac_it_captures_clicks_and_types_japanese_and_the_person_stops_it(
     assert_eq!(r["refused"]["kind"], "stopped", "{r}");
     assert_eq!(window.clicks().len(), clicks_before);
 
-    // The person presses the stop key: gasho-senju starts again, and the key does not reach the window.
+    // The person presses the stop key: gasho-senju starts again, stays so as they let the keys go, and the key does
+    // not reach the window.
     sleep(Duration::from_millis(1200));
     window.person("stopkey");
     conn.status_until(|s| s["stopped"] == false).await;
@@ -390,6 +391,15 @@ async fn on_a_mac_it_captures_clicks_and_types_japanese_and_the_person_stops_it(
         "{:?}",
         window.text()
     );
+
+    // Another key of theirs stops it, and so does the mouse.
+    for touch in ["arrow", "move 710 510"] {
+        window.person(touch);
+        conn.status_until(|s| s["stopped"] == true).await;
+        sleep(Duration::from_millis(1200));
+        window.person("stopkey");
+        conn.status_until(|s| s["stopped"] == false).await;
+    }
 
     // And presses it again: it stops.
     window.person("stopkey");

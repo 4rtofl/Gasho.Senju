@@ -29,6 +29,24 @@ use crate::senju::{Options, Senju};
 /// A desktop of one small screen that does whatever it is told.
 struct Small {
     _events: Mutex<Option<Events>>,
+    waits: Arc<Waits>,
+}
+
+/// What the desktop waits for the person for, and how many times it was asked.
+#[derive(Default)]
+struct Waits {
+    what: Mutex<Option<String>>,
+    asked: AtomicUsize,
+}
+
+impl Waits {
+    fn set(&self, what: Option<&str>) {
+        *self.what.lock().unwrap() = what.map(str::to_string);
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
 }
 
 type R<T> = crate::platform::Result<T>;
@@ -70,6 +88,10 @@ impl Platform for Small {
     fn typing_time(&self, _: &str) -> Duration {
         Duration::ZERO
     }
+    fn needs_human(&self) -> Option<String> {
+        self.waits.asked.fetch_add(1, Ordering::SeqCst);
+        self.waits.what.lock().unwrap().clone()
+    }
 }
 
 fn senju() -> Arc<Senju> {
@@ -77,10 +99,15 @@ fn senju() -> Arc<Senju> {
 }
 
 fn senju_with(record: Record) -> Arc<Senju> {
+    senju_on(Arc::default(), record)
+}
+
+fn senju_on(waits: Arc<Waits>, record: Record) -> Arc<Senju> {
     Senju::start(
         |events| {
             Ok(Small {
                 _events: Mutex::new(Some(events)),
+                waits,
             })
         },
         Options {
@@ -207,6 +234,138 @@ async fn it_connects_again_when_the_connection_drops() {
     let r = second.request("r1", json!({ "type": "screenshot" })).await;
     assert_eq!(r["image"]["height"], 48);
     assert_eq!(hub.hellos().len(), 2);
+}
+
+/// Moves tokio's clock on by `d`. It runs again at once: left paused, it would run ahead of the sockets.
+async fn time_passes(d: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(d).await;
+    tokio::time::resume();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn once_the_person_is_done_the_gasho_server_is_told_without_a_command() {
+    let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
+    let waits = Arc::<Waits>::default();
+    let s = senju_on(waits.clone(), Record::none());
+    let _run = connect(&s, &hub.url, None);
+    let mut conn = hub.next().await;
+    conn.status().await;
+
+    waits.set(Some("画面がロックされています。"));
+    let r = conn.request("r1", json!({ "type": "screenshot" })).await;
+    assert_eq!(r["refused"]["kind"], "needsHuman", "{r}");
+    conn.status_until(|s| s["needsHuman"] == "画面がロックされています。")
+        .await;
+
+    // The Gasho server sends no command while it is told so.
+    waits.set(None);
+    conn.status_until(|s| s.get("needsHuman").is_none()).await;
+    let r = conn.request("r2", json!({ "type": "screenshot" })).await;
+    assert!(r.get("refused").is_none(), "{r}");
+}
+
+#[tokio::test]
+async fn the_desktop_is_asked_again_only_while_it_waits_for_the_person() {
+    /// Longer than the desktop is left alone between two questions, several times.
+    async fn a_while() {
+        for _ in 0..5 {
+            time_passes(Duration::from_secs(3)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
+    let waits = Arc::<Waits>::default();
+    let s = senju_on(waits.clone(), Record::none());
+    let _run = connect(&s, &hub.url, None);
+    let mut conn = hub.next().await;
+    conn.status().await;
+    a_while().await;
+    assert_eq!(waits.asked(), 0);
+
+    waits.set(Some("画面がロックされています。"));
+    conn.request("r1", json!({ "type": "screenshot" })).await;
+    conn.status_until(|s| s.get("needsHuman").is_some()).await;
+    assert_eq!(waits.asked(), 1);
+    a_while().await;
+    assert!(waits.asked() > 2, "{}", waits.asked());
+
+    waits.set(None);
+    conn.status_until(|s| s.get("needsHuman").is_none()).await;
+    let asked = waits.asked();
+    a_while().await;
+    assert_eq!(waits.asked(), asked);
+}
+
+#[tokio::test]
+async fn a_gasho_server_that_falls_silent_is_connected_to_again() {
+    let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
+    let s = senju();
+    let _run = connect(&s, &hub.url, None);
+    let mut first = hub.next().await;
+    first.status().await;
+
+    time_passes(Duration::from_secs(90)).await;
+    let mut second = hub.next().await;
+    second.status().await;
+    let r = second.request("r1", json!({ "type": "screenshot" })).await;
+    assert!(r.get("refused").is_none(), "{r}");
+}
+
+#[tokio::test]
+async fn a_gasho_server_that_falls_silent_while_an_answer_is_sent_to_it_is_connected_to_again() {
+    let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
+    let waits = Arc::<Waits>::default();
+    let s = senju_on(waits.clone(), Record::none());
+    let _run = connect(&s, &hub.url, None);
+    let mut first = hub.next().await;
+    first.status().await;
+
+    // The answer has the requestId, more than the sockets hold: the rest waits for the Gasho server to read.
+    first
+        .send(json!({
+            "type": "screen.request",
+            "requestId": "r".repeat(12 << 20),
+            "session": { "machine": "m1", "sessionId": "s1" },
+            "command": { "type": "move", "x": 1, "y": 1, "screenshot": false },
+        }))
+        .await;
+    until("the command", || (waits.asked() > 0).then_some(())).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    time_passes(Duration::from_secs(90)).await;
+    let mut second = hub.next().await;
+    second.status().await;
+}
+
+#[tokio::test]
+async fn a_gasho_server_that_only_pings_is_kept() {
+    let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
+    let s = senju();
+    let _run = connect(&s, &hub.url, None);
+    let mut conn = hub.next().await;
+    conn.status().await;
+    // The Gasho server pings every 30 seconds; the last one comes after two that were missed.
+    for wait in [30, 30, 30, 30, 85] {
+        time_passes(Duration::from_secs(wait)).await;
+        conn.ping().await;
+    }
+    let r = conn.request("r1", json!({ "type": "screenshot" })).await;
+    assert!(r.get("refused").is_none(), "{r}");
+    assert_eq!(hub.hellos().len(), 1);
+}
+
+#[tokio::test]
+async fn a_gasho_server_that_does_not_open_the_connection_or_welcome_it_is_connected_to_again() {
+    let answers = vec![Answer::Unopened, Answer::Unwelcomed, Answer::Welcome];
+    let mut hub = TestHub::start(answers, None).await;
+    let s = senju();
+    let _run = connect(&s, &hub.url, None);
+    hub.until("a connection, not opened", |h| !h.paths().is_empty()).await;
+    time_passes(Duration::from_secs(30)).await;
+    hub.until("a hello, not answered", |h| !h.hellos().is_empty()).await;
+    time_passes(Duration::from_secs(30)).await;
+    hub.next().await.status().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

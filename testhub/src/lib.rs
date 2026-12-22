@@ -23,9 +23,13 @@ pub const CODE: &str = "ABCD-1234";
 pub const DEVICE_ID: &str = "senju-1";
 pub const TOKEN: &str = "token-of-senju-1";
 
-/// How a connection is answered after its hello.
+/// How a connection is answered: after its hello, but for one that is not opened.
 #[derive(Clone, Debug)]
 pub enum Answer {
+    /// Its WebSocket is not opened: the connection is kept, and nothing is said on it.
+    Unopened,
+    /// Its hello is not answered: the connection is kept, and nothing is said on it.
+    Unwelcomed,
     /// Welcomed when its hello has the device's id and token (closed with 4001 otherwise), and handed to the test.
     Welcome,
     /// Closed with this code and reason.
@@ -175,6 +179,10 @@ impl TestHub {
                         let tx = tx.clone();
                         let record = record.clone();
                         tokio::spawn(async move {
+                            if matches!(answer, Answer::Unopened) {
+                                let _kept = s;
+                                return std::future::pending::<()>().await;
+                            }
                             let Ok(mut ws) = tokio_tungstenite::accept_async(s).await else {
                                 return;
                             };
@@ -184,6 +192,8 @@ impl TestHub {
                             let hello: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
                             record.lock().unwrap().hellos.push(hello.clone());
                             match answer {
+                                Answer::Unopened => unreachable!("its WebSocket was opened"),
+                                Answer::Unwelcomed => while let Some(Ok(_)) = ws.next().await {},
                                 Answer::Close(code, reason) => {
                                     let _ = ws.send(close_frame(code, reason)).await;
                                     while let Some(Ok(_)) = ws.next().await {}
@@ -309,6 +319,23 @@ impl Senju {
 
     pub async fn send_text(&mut self, t: &str) {
         self.ws.send(Message::text(t.to_string())).await.expect("sent");
+    }
+
+    /// Pings it, as the Gasho server does every 30 seconds, and waits for its pong.
+    pub async fn ping(&mut self) {
+        self.ws.send(Message::Ping(Default::default())).await.expect("sent");
+        loop {
+            let frame = tokio::time::timeout(WAIT, self.ws.next())
+                .await
+                .expect("gasho-senju answers the ping")
+                .expect("the connection is open")
+                .expect("a frame");
+            match frame {
+                Message::Pong(_) => return,
+                Message::Text(t) => self.pending.push(serde_json::from_str(&t).expect("JSON")),
+                _ => {}
+            }
+        }
     }
 
     /// Sends a command (as a session's) and waits for its answer: the `result`.

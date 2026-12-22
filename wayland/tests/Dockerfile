@@ -13,11 +13,13 @@ ENV DEBIAN_FRONTEND=noninteractive
 # questions with. kbuildsycoca6 (with kwin) finds the portal's .desktop file, which gives it kwin's restricted
 # interfaces. libgl1-mesa-dri renders kwin's output with OpenGL, which its screencast needs. gnome-shell asks
 # systemd-logind for its session: python3-dbusmock stands in for it, in the test's desktop. python3-dbus runs the
-# stand-in for GNOME Settings' dialog of the shortcuts (shortcuts-provider.py).
+# stand-ins for GNOME Settings' dialog of the shortcuts (shortcuts-provider.py) and for GNOME's lock (screensaver.py).
+# libkscreen-bin's kscreen-doctor changes KDE's screen.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl build-essential pkg-config clang libclang-dev libpipewire-0.3-dev \
     dbus dbus-bin libglib2.0-bin pipewire pipewire-bin wireplumber \
     kwin-wayland kwin-common kwin-data xdg-desktop-portal xdg-desktop-portal-kde qt6-wayland libgl1-mesa-dri \
+    libkscreen-bin \
     gnome-shell xdg-desktop-portal-gnome gnome-settings-daemon-common python3-dbusmock python3-dbus python3-gi \
     locales-all git procps psmisc \
     && rm -rf /var/lib/apt/lists/*

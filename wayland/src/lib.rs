@@ -890,6 +890,40 @@ mod tests {
     }
 
     #[test]
+    fn screens_without_a_place_do_not_overlap_and_a_point_goes_to_the_stream_it_is_on() {
+        let stream = |node, position, size| StreamInfo { node, position, size };
+        // Neither says where it is: side by side, in the order they came.
+        let ds = displays_of(&[stream(7, None, None), stream(8, None, Some((1280, 1024)))], |n| {
+            (n == 7).then_some((800, 600))
+        });
+        assert_eq!(
+            ds.iter().map(|(d, n)| (*n, d.x, d.y, d.primary)).collect::<Vec<_>>(),
+            [(7, 0, 0, true), (8, 800, 0, false)]
+        );
+        assert_eq!(stream_at(&ds, 799, 599), Some((7, 799.0, 599.0)));
+        assert_eq!(stream_at(&ds, 800, 0), Some((8, 0.0, 0.0)));
+        assert_eq!(stream_at(&ds, 1000, 1000), Some((8, 200.0, 1000.0)));
+
+        // One of them says: the other is beside it.
+        let ds = displays_of(
+            &[
+                stream(7, None, Some((800, 600))),
+                stream(9, Some((1440, -100)), Some((1280, 1024))),
+                stream(8, Some((0, 0)), Some((1440, 900))),
+            ],
+            |_| None,
+        );
+        assert_eq!(
+            ds.iter().map(|(d, n)| (*n, d.x, d.y, d.primary)).collect::<Vec<_>>(),
+            [(9, 1440, -100, false), (8, 0, 0, true), (7, 2720, 0, false)]
+        );
+        assert_eq!(stream_at(&ds, 2730, 20), Some((7, 10.0, 20.0)));
+        // On none of them: the nearest edge of the first.
+        assert_eq!(stream_at(&ds, 0, 5000), Some((9, 0.0, 1023.0)));
+        assert_eq!(stream_at(&[], 0, 0), None);
+    }
+
+    #[test]
     fn only_what_every_keyboard_has_is_typed_as_keys() {
         assert!("Hello, 1+1=2!\n\t~".chars().all(typeable));
         assert!(!typeable('あ') && !typeable('é') && !typeable('ｶ'));

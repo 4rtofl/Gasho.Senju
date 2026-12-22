@@ -363,6 +363,62 @@ mod tests {
         assert_eq!(SETTLE.decide(t, Some(ms(1990)), ms(2000)), Ok(()));
     }
 
+    fn one_color(width: u32, height: u32) -> Raw {
+        Raw {
+            width,
+            height,
+            stride: width as usize * 4,
+            format: VideoFormat::BGRx,
+            data: vec![7; (width * height * 4) as usize],
+            came: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn a_stream_that_ended_or_changed_its_size_gives_no_picture() {
+        let (over, mut said) = tokio::sync::mpsc::unbounded_channel();
+        let (quit, _asked) = pw::channel::channel();
+        let shared = Arc::new(Shared::new(over));
+        let c = Capture {
+            shared: shared.clone(),
+            quit,
+        };
+        for node in [5, 6, 7] {
+            shared.put(node, one_color(4, 2));
+        }
+        // A screen that does not change sends no frame: its last one is what is there.
+        assert_eq!(c.frame(5, Duration::ZERO).unwrap().width, 4);
+        assert!(said.try_recv().is_err());
+
+        shared.end(5, "the desktop ended it");
+        let Err(why) = c.frame(5, Duration::from_secs(9)) else {
+            panic!("the last picture of a stream that ended");
+        };
+        assert!(why.contains("the desktop ended it"), "{why}");
+        assert!(said.try_recv().is_ok());
+        // Nor does a frame that comes after (the stream may be linked to something else).
+        shared.put(5, one_color(4, 2));
+        assert!(c.frame(5, Duration::ZERO).is_err());
+        assert!(c.frame_after(5, Some(Instant::now()), Duration::from_secs(9)).is_err());
+
+        // Of another size, the screen is not the one the desktop told of.
+        shared.put(6, one_color(2, 4));
+        assert!(c.frame(6, Duration::ZERO).is_err());
+        assert!(said.try_recv().is_ok());
+        // The other screens go on.
+        assert!(c.frame(7, Duration::ZERO).is_ok());
+
+        // Who waits for a frame hears of the end at once.
+        let waits = std::thread::spawn(move || {
+            let start = Instant::now();
+            (c.frame(8, Duration::from_secs(60)).is_err(), start.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        shared.end(8, "the desktop ended it");
+        let (failed, waited) = waits.join().unwrap();
+        assert!(failed && waited < Duration::from_secs(30), "{waited:?}");
+    }
+
     #[test]
     fn frames_turn_into_rgb_whatever_their_layout() {
         // Two pixels a row, two rows, with a row longer than its pixels.

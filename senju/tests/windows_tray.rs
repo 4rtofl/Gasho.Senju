@@ -8,34 +8,58 @@
 //! not know the registration, and its icon's menu changes the stop key and the settings, which are kept. One runs for a
 //! registration: a second does not connect.
 //!
+//! The window to register is a process of its own, drawn by GPUI (4rtofl/Gasho.Epic#1453): it has no controls to find,
+//! so the tests find the window by its title among the windows of gasho-senju's children, and work it as the person
+//! does, with the keyboard and the mouse.
+//!
 //! A test binary of its own, apart from senju/tests/windows.rs: that one leaves a topmost window over the desktop. The
-//! test of the menu sends input to the desktop, so it runs only when GASHO_SENJU_TEST_WINDOWS=1 says so.
+//! tests of the windows send input to the desktop, so they run only when GASHO_SENJU_TEST_WINDOWS=1 says so, one at a
+//! time.
 #![cfg(windows)]
 
+use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use gasho_senju_testhub::{Answer, CODE, TestHub};
+use gasho_senju_testhub::{Answer, CODE, DEVICE_ID, TOKEN, TestHub};
 use gasho_senju_windows::app;
 use serde_json::{Value, json};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD,
+    THREADENTRY32, Thread32First, Thread32Next,
+};
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOBOBJECT_BASIC_LIMIT_INFORMATION,
+    JobObjectBasicLimitInformation, SetInformationJobObject,
+};
+use windows::Win32::System::Threading::{CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_LCONTROL,
-    VK_LMENU,
+    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
+    VIRTUAL_KEY, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_RETURN, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, FindWindowExW, FindWindowW, GetDlgItem, GetMenuItemRect, GetSystemMetrics, GetWindowRect,
-    GetWindowThreadProcessId, HMENU, IsWindowVisible, MN_GETHMENU, PostMessageW, SM_CXSCREEN, SM_CYSCREEN,
-    SendMessageW, SetCursorPos, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_SETTEXT,
+    AllowSetForegroundWindow, FindWindowExW, FindWindowW, GetClientRect, GetDlgItem, GetForegroundWindow,
+    GetMenuItemRect, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, HMENU, IsWindowVisible, MN_GETHMENU,
+    PostMessageW, SC_CLOSE, SM_CXSCREEN, SM_CYSCREEN, SendMessageW, SetCursorPos, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_CONTEXTMENU, WM_GETTEXT, WM_SYSCOMMAND,
 };
 use windows::core::{PCWSTR, w};
 
 const BIN: &str = env!("CARGO_BIN_EXE_gasho-senju");
 const WAIT: Duration = Duration::from_secs(20);
+const REGISTER_TITLE: &str = "gasho-senju を登録する";
+
+/// The desktop is one: a test that sends it input has it alone.
+static DESKTOP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -76,6 +100,23 @@ fn it_is_a_program_of_the_gui_subsystem_whose_commands_write_to_their_console() 
     assert!(err.contains("not found") && err.contains("register"), "{err}");
     let out = Command::new(BIN).args(["run", "--no-such-thing"]).output().unwrap();
     assert!(String::from_utf8_lossy(&out.stderr).contains("unknown argument --no-such-thing"));
+}
+
+/// GPUI brings a manifest of its own into every program it is in: the program has that one only (two do not link, or
+/// leave Windows to choose), and it says what gasho-senju needs.
+#[test]
+fn it_has_one_manifest_per_monitor_dpi_aware_not_elevated_with_the_common_controls_of_version_6() {
+    let exe = std::fs::read(BIN).unwrap();
+    let count = |s: &str| exe.windows(s.len()).filter(|w| *w == s.as_bytes()).count();
+    assert_eq!(count("urn:schemas-microsoft-com:asm.v1"), 1, "one manifest");
+    for said in [
+        "PerMonitorV2",
+        "level=\"asInvoker\"",
+        "Microsoft.Windows.Common-Controls",
+        "8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a",
+    ] {
+        assert_eq!(count(said), 1, "{said}");
+    }
 }
 
 fn wanted() -> bool {
@@ -206,16 +247,208 @@ fn shot_tray(name: &str) {
     eprintln!("{name}: {ok:?}");
 }
 
-fn set_text(form: HWND, id: i32, text: &str) {
-    let item = unsafe { GetDlgItem(Some(form), id) }.unwrap();
-    let text = wide(text);
-    unsafe { SendMessageW(item, WM_SETTEXT, Some(WPARAM(0)), Some(LPARAM(text.as_ptr() as isize))) };
-}
-
-/// Presses a window's button (as Enter does its default one).
+/// Presses a button of the window of the stop key (as Enter does its default one).
 fn press(form: HWND, id: i32) {
     let item = unsafe { GetDlgItem(Some(form), id) }.unwrap();
     unsafe { PostMessageW(Some(form), WM_COMMAND, WPARAM(id as usize), LPARAM(item.0 as isize)) }.unwrap();
+}
+
+/// The processes that `pid` started and that run.
+fn children(pid: u32) -> Vec<u32> {
+    let mut found = Vec::new();
+    unsafe {
+        let all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).unwrap();
+        let mut p = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut more = Process32FirstW(all, &mut p).is_ok();
+        while more {
+            if p.th32ParentProcessID == pid {
+                found.push(p.th32ProcessID);
+            }
+            more = Process32NextW(all, &mut p).is_ok();
+        }
+        let _ = CloseHandle(all);
+    }
+    found
+}
+
+/// The window to register, of a process of its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Form {
+    hwnd: HWND,
+    pid: u32,
+}
+
+/// The window to register that the gasho-senju `senju` opened, if it shows one.
+fn register_window(senju: u32) -> Option<Form> {
+    children(senju)
+        .into_iter()
+        .find_map(|pid| window(PCWSTR::null(), Some(REGISTER_TITLE), pid).map(|hwnd| Form { hwnd, pid }))
+}
+
+impl Form {
+    /// The window that `senju` opens, in front and drawn: the person's keys go to it.
+    fn wait(senju: u32) -> Form {
+        let form = until("the window to register", || register_window(senju));
+        assert_ne!(form.pid, senju, "a process of its own");
+        until("the window to register in front", || {
+            (unsafe { GetForegroundWindow() } == form.hwnd).then_some(())
+        });
+        sleep(Duration::from_millis(800));
+        form
+    }
+
+    /// Waits until the window and its process are gone.
+    fn gone(self, senju: u32) {
+        until("the window to register to close", || {
+            (!children(senju).contains(&self.pid)).then_some(())
+        });
+    }
+
+    /// The person clicks `right` and `bottom` (at 96 DPI) from the corner of what the window draws.
+    fn click(self, right: i32, bottom: i32) {
+        let mut r = RECT::default();
+        let mut at = POINT::default();
+        unsafe {
+            GetClientRect(self.hwnd, &mut r).unwrap();
+            let dpi = GetDpiForWindow(self.hwnd) as i32;
+            at.x = r.right - right * dpi / 96;
+            at.y = r.bottom - bottom * dpi / 96;
+            assert!(ClientToScreen(self.hwnd, &mut at).as_bool());
+        }
+        person_clicks(at.x, at.y);
+    }
+
+    /// 「登録する」, at the end of the window's last row.
+    fn click_register(self) {
+        self.click(60, 36);
+    }
+
+    /// 「やめる」, before it.
+    fn click_cancel(self) {
+        self.click(160, 36);
+    }
+}
+
+/// The person types `text` (as an IME gives it to the window), in place of what the field has.
+fn person_types(text: &str) {
+    person_presses(&[VK_LCONTROL, VIRTUAL_KEY(u16::from(b'A'))]);
+    for unit in text.encode_utf16() {
+        for up in [KEYBD_EVENT_FLAGS(0), KEYEVENTF_KEYUP] {
+            person_input(&[INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wScan: unit,
+                        dwFlags: KEYEVENTF_UNICODE | up,
+                        ..Default::default()
+                    },
+                },
+            }]);
+        }
+        sleep(Duration::from_millis(10));
+    }
+    sleep(Duration::from_millis(100));
+}
+
+/// The person pastes `text` in place of what the field has.
+fn person_pastes(text: &str) {
+    let copied = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &format!("Set-Clipboard -Value '{text}'")])
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    person_presses(&[VK_LCONTROL, VIRTUAL_KEY(u16::from(b'A'))]);
+    person_presses(&[VK_LCONTROL, VIRTUAL_KEY(u16::from(b'V'))]);
+    sleep(Duration::from_millis(300));
+}
+
+/// The command line that `pid` was started with.
+fn command_line(pid: u32) -> String {
+    let script = format!("(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine");
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Lets `child` start no process of its own: Windows refuses it (the job has room for `child` only).
+fn allow_no_children(child: &Child) {
+    unsafe {
+        let job = CreateJobObjectW(None, PCWSTR::null()).unwrap();
+        let limit = JOBOBJECT_BASIC_LIMIT_INFORMATION {
+            LimitFlags: JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+            ActiveProcessLimit: 1,
+            ..Default::default()
+        };
+        SetInformationJobObject(
+            job,
+            JobObjectBasicLimitInformation,
+            (&limit as *const JOBOBJECT_BASIC_LIMIT_INFORMATION).cast(),
+            size_of::<JOBOBJECT_BASIC_LIMIT_INFORMATION>() as u32,
+        )
+        .unwrap();
+        AssignProcessToJobObject(job, HANDLE(child.as_raw_handle())).unwrap();
+    }
+}
+
+/// Lets a process started with CREATE_SUSPENDED go on.
+fn resume(pid: u32) {
+    unsafe {
+        let all = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0).unwrap();
+        let mut t = THREADENTRY32 {
+            dwSize: size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        let mut more = Thread32First(all, &mut t).is_ok();
+        while more {
+            if t.th32OwnerProcessID == pid {
+                let thread = OpenThread(THREAD_SUSPEND_RESUME, false, t.th32ThreadID).unwrap();
+                ResumeThread(thread);
+                let _ = CloseHandle(thread);
+            }
+            more = Thread32Next(all, &mut t).is_ok();
+        }
+        let _ = CloseHandle(all);
+    }
+}
+
+/// What a message box says.
+fn message_text(message: HWND) -> String {
+    let mut text = String::new();
+    let mut after = None;
+    while let Ok(label) = unsafe { FindWindowExW(Some(message), after, w!("Static"), PCWSTR::null()) } {
+        let mut buf = [0u16; 2048];
+        let n = unsafe {
+            SendMessageW(
+                label,
+                WM_GETTEXT,
+                Some(WPARAM(buf.len())),
+                Some(LPARAM(buf.as_mut_ptr() as isize)),
+            )
+        };
+        text.push_str(&String::from_utf16_lossy(&buf[..n.0 as usize]));
+        after = Some(label);
+    }
+    text
+}
+
+/// The hidden window behind the icon of the gasho-senju of the registration in `config`.
+fn tray_window(config: &Path) -> HWND {
+    until("the hidden window", || {
+        let title = wide(&format!("gasho-senju {}", app::instance(config)));
+        unsafe { FindWindowW(w!("GashoSenju"), PCWSTR(title.as_ptr())) }.ok()
+    })
+}
+
+/// A registration with `server`, kept in `config`: as text.
+fn write_registration(config: &Path, server: &str) -> String {
+    let kept = json!({ "server": server, "deviceId": DEVICE_ID, "token": TOKEN, "name": "windows-tray" }).to_string();
+    std::fs::write(config, &kept).unwrap();
+    kept
 }
 
 fn person_input(inputs: &[INPUT]) {
@@ -304,6 +537,7 @@ const MARK: u32 = 5;
 const TOUCH_STOP: u32 = 6;
 const LOG: u32 = 7;
 const AT_LOGON: u32 = 8;
+const REGISTER: u32 = 10;
 const QUIT: u32 = 12;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -311,6 +545,7 @@ async fn double_clicked_it_registers_stays_in_the_tray_and_its_menu_changes_the_
     if !wanted() {
         return;
     }
+    let _desktop = DESKTOP.lock().await;
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let _no_logon = NoLogon;
     // The first connection is told the registration is not known: gasho-senju asks to register again.
@@ -330,57 +565,56 @@ async fn double_clicked_it_registers_stays_in_the_tray_and_its_menu_changes_the_
     let pid = child.id();
     let mut senju = Running(child);
     let form_class = w!("GashoSenjuForm");
-    let register_title = "gasho-senju を登録する";
 
-    // Without a registration, the window to register.
-    let form = until("the window to register", || {
-        window(form_class, Some(register_title), pid)
-    });
-    sleep(Duration::from_millis(500));
-    shot("tray-1-register", Some(rect(form)));
-    set_text(form, 101, &hub.url);
-    set_text(form, 102, "WRONG-CODE");
-    set_text(form, 103, "windows-tray");
-    press(form, 1);
+    // Without a registration, the window to register, a process of its own.
+    let form = Form::wait(pid);
+    shot("tray-1-register", Some(rect(form.hwnd)));
+    // The Gasho server's URL is pasted; Tab goes to the code, and to the name.
+    person_pastes(&hub.url);
+    person_presses(&[VK_TAB]);
+    person_types("WRONG-CODE");
+    person_presses(&[VK_TAB]);
+    person_types("登録の試験機");
+    form.click_register();
     // A wrong code: the window says why, and stays.
+    hub.until("the wrong code", |h| h.pairs().len() == 1).await;
     sleep(Duration::from_millis(1500));
-    shot("tray-2-register-failed", Some(rect(form)));
-    assert!(window(form_class, Some(register_title), pid).is_some());
-    set_text(form, 102, CODE);
-    press(form, 1);
-    // Closed: gone, or already the window opened again after the Gasho server's answer, which can come before this looks.
-    let first = form;
-    until("the window to close", || {
-        (window(form_class, Some(register_title), pid) != Some(first)).then_some(())
-    });
-    assert!(
-        hub.pairs()
-            .contains(&json!({ "code": CODE, "kind": "senju", "name": "windows-tray" })),
-        "{:?}",
-        hub.pairs()
-    );
+    shot("tray-2-register-failed", Some(rect(form.hwnd)));
+    assert_eq!(register_window(pid), Some(form));
+    assert!(!config.exists());
+    // What was filled in stays, and the code has the focus: only it is typed again, and Enter registers.
+    person_types(CODE);
+    person_presses(&[VK_RETURN]);
+    form.gone(pid);
+    let pair = |code: &str| json!({ "code": code, "kind": "senju", "name": "登録の試験機" });
+    assert_eq!(hub.pairs(), [pair("WRONG-CODE"), pair(CODE)]);
+    assert_eq!(settings(&config)["deviceId"], DEVICE_ID);
 
     // The Gasho server does not know it: the window opens again, saying so.
-    let form = until("the window to register again", || {
-        window(form_class, Some(register_title), pid).filter(|w| *w != first)
-    });
-    sleep(Duration::from_millis(800));
-    shot("tray-3-register-again", Some(rect(form)));
+    let form = Form::wait(pid);
+    shot("tray-3-register-again", Some(rect(form.hwnd)));
     shot("tray-3-register-again-screen", None);
-    set_text(form, 102, CODE);
-    press(form, 1);
+    // The Gasho server's URL and the name are filled in, and the code has the focus. Tab goes over the name and
+    // 「やめる」 to 「登録する」, which Enter presses.
+    person_types(CODE);
+    person_presses(&[VK_TAB]);
+    person_presses(&[VK_TAB]);
+    person_presses(&[VK_TAB]);
+    person_presses(&[VK_RETURN]);
     let mut conn = hub.next().await;
+    form.gone(pid);
+    assert_eq!(hub.pairs().last(), Some(&pair(CODE)));
     assert_eq!(conn.hello["platform"], "windows");
-    let status = conn.status().await;
-    assert_eq!(status["stopped"], false, "{status}");
+    // The person's keys in the window stopped it, as any touch does; the stop key starts it again.
+    conn.status_until(|s| s["stopped"] == true).await;
+    sleep(Duration::from_millis(1200));
+    person_presses(&[VK_LCONTROL, VK_LMENU, VK_LSHIFT, VIRTUAL_KEY(u16::from(b'S'))]);
+    conn.status_until(|s| s["stopped"] == false).await;
     assert_eq!(hub.hellos().len(), 2);
     shot_tray("tray-4-icon");
 
     // The icon's menu.
-    let tray = until("the hidden window", || {
-        let title = wide(&format!("gasho-senju {}", app::instance(&config)));
-        unsafe { FindWindowW(w!("GashoSenju"), PCWSTR(title.as_ptr())) }.ok()
-    });
+    let tray = tray_window(&config);
     let menu = open_menu(tray, pid);
     shot("tray-4-menu", Some(rect(menu)));
     shot("tray-4-menu-screen", None);
@@ -468,4 +702,180 @@ async fn double_clicked_it_registers_stays_in_the_tray_and_its_menu_changes_the_
         ),
         (json!("ctrl+alt+k"), json!(false), json!(false), json!(false))
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closed_or_ended_the_window_to_register_changes_nothing_and_gasho_senju_goes_on() {
+    if !wanted() {
+        return;
+    }
+    let _desktop = DESKTOP.lock().await;
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("senju.json");
+    let kept = write_registration(&config, &hub.url);
+    // The person's touch does not stop it here: the commands below tell that it goes on.
+    std::fs::write(dir.path().join("senju-settings.json"), r#"{"touchStop":false}"#).unwrap();
+    let mut senju = Running(
+        Command::new(BIN)
+            .env("GASHO_SENJU_CONFIG", &config)
+            .env("GASHO_SENJU_LOG", dir.path().join("senju.jsonl"))
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = senju.0.id();
+    let mut conn = hub.next().await;
+    let tray = tray_window(&config);
+    let open = || {
+        let menu = open_menu(tray, pid);
+        pick(menu, REGISTER);
+        Form::wait(pid)
+    };
+    let unchanged = || assert_eq!(std::fs::read_to_string(&config).unwrap(), kept);
+
+    // Esc, the window's own close and 「やめる」 leave the registration as it is.
+    let form = open();
+    shot("tray-9-register-from-menu", Some(rect(form.hwnd)));
+    person_types("NOT-SENT");
+    person_presses(&[VK_ESCAPE]);
+    form.gone(pid);
+    unchanged();
+    let form = open();
+    unsafe { PostMessageW(Some(form.hwnd), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0)) }.unwrap();
+    form.gone(pid);
+    unchanged();
+    let form = open();
+    form.click_cancel();
+    form.gone(pid);
+    unchanged();
+    assert!(hub.pairs().is_empty());
+
+    // Ended from outside with a code typed (and refused): gasho-senju stays connected and does its commands.
+    let form = open();
+    person_types("WRONG-CODE");
+    person_presses(&[VK_RETURN]);
+    hub.until("the wrong code", |h| h.pairs().len() == 1).await;
+    // The code is in no command line, where the machine's other programs would read it.
+    let line = command_line(form.pid);
+    assert!(line.contains("gasho-senju") && !line.contains("WRONG-CODE"), "{line}");
+    let ended = Command::new("taskkill")
+        .args(["/F", "/PID", &form.pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(ended.success());
+    form.gone(pid);
+    unchanged();
+    sleep(Duration::from_millis(500));
+    assert!(senju.0.try_wait().unwrap().is_none());
+    let shown = conn.request("after", json!({ "type": "screenshot" })).await;
+    assert!(shown.get("refused").is_none(), "{shown}");
+    assert!(shown["image"]["data"].is_string());
+    // Its stop key works, too.
+    person_presses(&[VK_LCONTROL, VK_LMENU, VK_LSHIFT, VIRTUAL_KEY(u16::from(b'S'))]);
+    conn.status_until(|s| s["stopped"] == true).await;
+    person_presses(&[VK_LCONTROL, VK_LMENU, VK_LSHIFT, VIRTUAL_KEY(u16::from(b'S'))]);
+    conn.status_until(|s| s["stopped"] == false).await;
+    assert_eq!(hub.hellos().len(), 1);
+
+    // The menu opens the window again, which goes with gasho-senju.
+    let form = open();
+    let menu = open_menu(tray, pid);
+    pick(menu, QUIT);
+    let code = until("gasho-senju to end", || senju.0.try_wait().ok().flatten());
+    assert!(code.success());
+    until("the window to register to end with it", || {
+        window(PCWSTR::null(), Some(REGISTER_TITLE), form.pid)
+            .is_none()
+            .then_some(())
+    });
+    unchanged();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closed_at_the_first_registration_gasho_senju_ends() {
+    if !wanted() {
+        return;
+    }
+    let _desktop = DESKTOP.lock().await;
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("senju.json");
+    let mut senju = Running(
+        Command::new(BIN)
+            .env("GASHO_SENJU_CONFIG", &config)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    Form::wait(senju.0.id());
+    // Enter with nothing filled in asks for it, and the window stays.
+    person_presses(&[VK_RETURN]);
+    sleep(Duration::from_millis(800));
+    let form = register_window(senju.0.id()).expect("the window stays");
+    shot("tray-10-register-empty", Some(rect(form.hwnd)));
+    person_presses(&[VK_ESCAPE]);
+    let code = until("gasho-senju to end", || senju.0.try_wait().ok().flatten());
+    assert!(code.success());
+    assert!(!config.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn when_the_window_to_register_does_not_open_it_tells_why_and_the_command() {
+    if !wanted() {
+        return;
+    }
+    let _desktop = DESKTOP.lock().await;
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let told = |text: &str| {
+        assert!(text.contains("登録のウィンドウを開けませんでした"), "{text}");
+        assert!(text.contains("register --server"), "{text}");
+        assert!(text.contains("--code"), "{text}");
+        // Windows' own words of why, with its number (ERROR_NOT_ENOUGH_QUOTA).
+        assert!(text.contains("os error 1816"), "{text}");
+    };
+
+    // At the first registration, it ends, saying so (in a window when it has no console: main.rs).
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("senju.json");
+    let child = Command::new(BIN)
+        .env("GASHO_SENJU_CONFIG", &config)
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_SUSPENDED.0)
+        .spawn()
+        .unwrap();
+    allow_no_children(&child);
+    resume(child.id());
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    told(&String::from_utf8_lossy(&out.stderr));
+
+    // From the menu, a window says so, and gasho-senju goes on.
+    let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
+    let kept = write_registration(&config, &hub.url);
+    let mut senju = Running(
+        Command::new(BIN)
+            .env("GASHO_SENJU_CONFIG", &config)
+            .env("GASHO_SENJU_LOG", dir.path().join("senju.jsonl"))
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = senju.0.id();
+    let _conn = hub.next().await;
+    allow_no_children(&senju.0);
+    let menu = open_menu(tray_window(&config), pid);
+    pick(menu, REGISTER);
+    let message = until("the message", || window(w!("#32770"), Some("gasho-senju"), pid));
+    sleep(Duration::from_millis(500));
+    shot("tray-11-register-not-opened", Some(rect(message)));
+    told(&message_text(message));
+    unsafe { PostMessageW(Some(message), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
+    until("the message to close", || {
+        window(w!("#32770"), Some("gasho-senju"), pid).is_none().then_some(())
+    });
+    assert!(senju.0.try_wait().unwrap().is_none());
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), kept);
 }

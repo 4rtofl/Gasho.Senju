@@ -58,6 +58,13 @@ if [ "$desktop" = gnome ]; then
 Name=org.gnome.Settings.GlobalShortcutsProvider
 Exec=$(cd "$(dirname "$0")" && pwd)/shortcuts-provider.py
 SERVICE
+    # Whether the screen is locked: gnome-shell has no lock screen without GDM, so another stand-in says what the test
+    # set (screensaver.py).
+    cat >"$XDG_DATA_HOME/dbus-1/services/org.gnome.ScreenSaver.service" <<SERVICE
+[D-BUS Service]
+Name=org.gnome.ScreenSaver
+Exec=$(cd "$(dirname "$0")" && pwd)/screensaver.py
+SERVICE
 fi
 dbus-daemon --session --nofork --nopidfile --address="unix:path=$XDG_RUNTIME_DIR/bus" >>"$log" 2>&1 &
 started $!
@@ -115,7 +122,9 @@ SYSTEM
     export GSETTINGS_BACKEND=keyfile
     mkdir -p "$XDG_CONFIG_HOME/glib-2.0/settings"
     printf '[org/gnome/desktop/notifications]\nshow-banners=false\n' >"$XDG_CONFIG_HOME/glib-2.0/settings/keyfile"
-    gnome-shell --headless --virtual-monitor 1440x900 --wayland-display "$WAYLAND_DISPLAY" --no-x11 >>"$log" 2>&1 &
+    # --unsafe-mode lets the test have gnome-shell close the sessions that see the screen, as its lock screen does
+    # (org.gnome.Shell.Eval).
+    gnome-shell --headless --unsafe-mode --virtual-monitor 1440x900 --wayland-display "$WAYLAND_DISPLAY" --no-x11 >>"$log" 2>&1 &
     started $!
     wait_for "$WAYLAND_DISPLAY"
     # It opens its overview over the windows once it has started (as GNOME does when a person logs in): closed, the
@@ -147,6 +156,8 @@ until gdbus introspect --session --dest org.freedesktop.portal.Desktop --object-
 done
 
 export GASHO_SENJU_TEST_WAYLAND="$WAYLAND_DISPLAY" GASHO_SENJU_TEST_DESKTOP="$desktop"
+# The tests share the desktop's one screen: one at a time.
+export RUST_TEST_THREADS=1
 # A failure shows what the desktop said.
 "$@" || {
     status=$?

@@ -5,7 +5,8 @@
 //! gasho-senju on a Wayland desktop of its own (wayland/tests/desktop.sh: KDE's kwin_wayland --virtual, or GNOME's
 //! mutter --headless, with the portals and PipeWire), with a fake Gasho server: without the consent, it says it waits
 //! for the person; with it, a test window is captured, clicked and typed into, Japanese is pasted and the clipboard
-//! put back; the restore token brings the session back without asking.
+//! put back; the restore token brings the session back without asking. It brings it back too when the desktop's screens
+//! change and when a lock ended it, while gasho-senju runs; the person's end of the sharing stops gasho-senju.
 //!
 //! It sends input to the desktop, so it runs only on the one GASHO_SENJU_TEST_WAYLAND names (which desktop.sh sets),
 //! never on WAYLAND_DISPLAY alone. Without it, it is skipped; with GASHO_SENJU_REQUIRE_WAYLAND=1 (CI), it fails
@@ -202,7 +203,7 @@ impl Window {
 }
 
 /// A window over the whole screen: white, with a square that is red until it is clicked, the text typed into it, and
-/// what is pasted (Ctrl+V reads the clipboard).
+/// what is pasted (Ctrl+V reads the clipboard). It closes when dropped.
 struct TestWindow {
     seen: Arc<Mutex<Seen>>,
     asks: mpsc::Sender<Ask>,
@@ -260,14 +261,17 @@ impl TestWindow {
                     w.seen.lock().unwrap().size = Some(size);
                     w.draw(&qh);
                 }
-                while let Ok(a) = rx.try_recv() {
-                    match a {
-                        Ask::Clipboard(tx) => match w.selection.clone() {
+                loop {
+                    match rx.try_recv() {
+                        Ok(Ask::Clipboard(tx)) => match w.selection.clone() {
                             Some(o) => read_offer(&w.conn, &o, tx),
                             None => {
                                 let _ = tx.send(None);
                             }
                         },
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        // Dropped: the window goes with its connection.
+                        Err(mpsc::TryRecvError::Disconnected) => return,
                     }
                 }
                 let _ = queue.flush();
@@ -978,4 +982,355 @@ async fn on_a_wayland_desktop_it_waits_for_the_consent_captures_clicks_and_paste
             .any(|l| l["kind"] == "command" && l["requestId"] == "paste")
     );
     assert!(lines.iter().all(|l| l["result"]["image"].get("data").is_none()));
+}
+
+/// Calls a method on the session bus (`method` with its interface); its answer, as gdbus writes it.
+fn call(dest: &str, path: &str, method: &str, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("gdbus")
+        .args(["call", "--session", "--dest", dest, "--object-path", path])
+        .args(["--method", method])
+        .args(args)
+        .output()
+        .expect("gdbus");
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(format!("{method}: {}", String::from_utf8_lossy(&out.stderr)))
+    }
+}
+
+/// Turns GNOME's monitor, as its settings do (`transform`: 0 as it was, 1 by 90 degrees), until the next change.
+fn turn_gnome_monitor(transform: u32) -> Result<(), String> {
+    let config = |method: &str, args: &[&str]| {
+        call(
+            "org.gnome.Mutter.DisplayConfig",
+            "/org/gnome/Mutter/DisplayConfig",
+            &format!("org.gnome.Mutter.DisplayConfig.{method}"),
+            args,
+        )
+    };
+    // (uint32 <serial>, [((<connector>, <vendor>, <product>, <serial>), [(<mode>, 1440, 900, ...
+    let state = config("GetCurrentState", &[])?;
+    let serial = state
+        .trim_start_matches("(uint32 ")
+        .split(',')
+        .next()
+        .unwrap_or_default();
+    let mut quoted = state.split('\'').skip(1).step_by(2);
+    let (Some(connector), Some(mode)) = (quoted.next(), quoted.find(|q| q.contains('@'))) else {
+        return Err(format!("no monitor in {state}"));
+    };
+    let serial = format!("uint32 {serial}");
+    let monitors = format!("[(0, 0, 1.0, uint32 {transform}, true, [('{connector}', '{mode}', @a{{sv}} {{}})])]");
+    // Method 1: for now, without asking the person to keep it.
+    config("ApplyMonitorsConfig", &[&serial, "uint32 1", &monitors, "@a{sv} {}"]).map(|_| ())
+}
+
+/// Scales KDE's output, as its settings do. Only its logical size changes: kwin's stream goes on as it was.
+fn scale_kde_output(scale: &str) -> Result<(), String> {
+    let out = Command::new("timeout")
+        .args(["20", "kscreen-doctor"])
+        .arg(format!("output.Virtual-0.scale.{scale}"))
+        .env("QT_QPA_PLATFORM", "wayland")
+        .output()
+        .expect("kscreen-doctor (libkscreen-bin)");
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "kscreen-doctor: {}: {}{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    }
+}
+
+/// The desktop's screen, changed as the person changes it in the desktop's settings, and put back when dropped.
+struct ScreenChange {
+    gnome: bool,
+    /// The screen's logical size now.
+    size: (i32, i32),
+}
+
+impl ScreenChange {
+    fn make(which: &str) -> ScreenChange {
+        let gnome = which == "gnome";
+        let (changed, size) = if gnome {
+            (turn_gnome_monitor(1), (900, 1440))
+        } else {
+            (scale_kde_output("1.25"), (1152, 720))
+        };
+        // Before the assert: a change half made is put back too.
+        let change = ScreenChange { gnome, size };
+        assert_eq!(changed, Ok(()));
+        change
+    }
+}
+
+impl Drop for ScreenChange {
+    fn drop(&mut self) {
+        let back = if self.gnome {
+            turn_gnome_monitor(0)
+        } else {
+            scale_kde_output("1")
+        };
+        if let Err(e) = back {
+            eprintln!("the screen is not put back: {e}");
+        }
+    }
+}
+
+/// GNOME lets no session see or use the screen, and closes those there are, until this is dropped: what its lock
+/// screen does as it comes.
+struct NoRemoteAccess;
+
+impl NoRemoteAccess {
+    fn eval(what: &str) -> Result<String, String> {
+        call(
+            "org.gnome.Shell",
+            "/org/gnome/Shell",
+            "org.gnome.Shell.Eval",
+            &[&format!("global.backend.get_remote_access_controller().{what}()")],
+        )
+    }
+
+    fn start() -> NoRemoteAccess {
+        let said = NoRemoteAccess::eval("inhibit_remote_access").unwrap();
+        assert!(said.starts_with("(true,"), "{said}");
+        NoRemoteAccess
+    }
+}
+
+impl Drop for NoRemoteAccess {
+    fn drop(&mut self) {
+        let _ = NoRemoteAccess::eval("uninhibit_remote_access");
+    }
+}
+
+/// GNOME says that its screen is locked (wayland/tests/screensaver.py), until this is dropped.
+struct SaysLocked;
+
+impl SaysLocked {
+    fn set(locked: &str) -> Result<String, String> {
+        call(
+            "org.gnome.ScreenSaver",
+            "/org/gnome/ScreenSaver",
+            "org.gnome.ScreenSaver.SetActive",
+            &[locked],
+        )
+    }
+
+    fn start() -> SaysLocked {
+        SaysLocked::set("true").unwrap();
+        SaysLocked
+    }
+}
+
+impl Drop for SaysLocked {
+    fn drop(&mut self) {
+        let _ = SaysLocked::set("false");
+    }
+}
+
+/// gasho-senju registered and running, its session up by the consent given beforehand.
+struct Started {
+    conn: Senju,
+    token: PathBuf,
+    // Dropped in this order: the program, then its files and its server.
+    _senju: Running,
+    _dir: tempfile::TempDir,
+    _hub: TestHub,
+}
+
+async fn started(display: &str, which: &str) -> Started {
+    // The desktop's question of the test before goes with its session.
+    sleep(Duration::from_secs(1));
+    let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("senju.json");
+    let state = dir.path().join("state");
+    let token = state.join("gasho/senju-wayland.token");
+    let bin = env!("CARGO_BIN_EXE_gasho-senju");
+    let out = Command::new(bin)
+        .args(["register", "--server", &hub.url, "--code", CODE, "--name", "wayland"])
+        .env("GASHO_SENJU_CONFIG", &config)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    give_consent(which, &token);
+    let senju = senju(bin, display, &config, &dir.path().join("senju.jsonl"), &state);
+    let mut conn = hub.next().await;
+    status_within(&mut conn, "the session", ready).await;
+    // From here, only the restore token brings the session back.
+    take_back_consent(which);
+    Started {
+        conn,
+        token,
+        _senju: senju,
+        _dir: dir,
+        _hub: hub,
+    }
+}
+
+/// The first screenshot `f` holds of, within 30 s. Commands are refused while the session is not there; a screenshot
+/// that is answered is of the screen as it is now: of `size`.
+async fn shot_within(conn: &mut Senju, what: &str, size: (i32, i32), f: impl Fn(&Frame) -> bool) -> Frame {
+    let end = Instant::now() + Duration::from_secs(30);
+    for n in 0.. {
+        let r = conn
+            .request(&format!("{what} {n}"), json!({ "type": "screenshot" }))
+            .await;
+        let last = match r.get("refused") {
+            Some(refused) => refused.to_string(),
+            None => {
+                let p = picture(&r);
+                assert_eq!((p.width as i32, p.height as i32), size, "{what}: the screen as it was");
+                if f(&p) {
+                    return p;
+                }
+                "a screenshot without it".to_string()
+            }
+        };
+        assert!(Instant::now() < end, "timed out waiting for {what}: {last}");
+        sleep(Duration::from_millis(100));
+    }
+    unreachable!()
+}
+
+fn red_square(f: &Frame) -> bool {
+    f.pixel(210, 160) == RED && f.pixel(60, 60) == WHITE
+}
+
+/// Clicks, and waits until the test window has the click, there.
+async fn click(conn: &mut Senju, window: &TestWindow, (x, y): (i32, i32)) -> Value {
+    let r = conn
+        .request(&format!("click {x},{y}"), json!({ "type": "click", "x": x, "y": y }))
+        .await;
+    assert!(r.get("refused").is_none(), "{r}");
+    // Within a pixel: a scaled screen's coordinates are rounded.
+    window.until(&format!("the click at {x},{y}"), |s| {
+        s.clicks
+            .iter()
+            .any(|(cx, cy, b)| (cx - x).abs() <= 1 && (cy - y).abs() <= 1 && *b == 0x110)
+    });
+    r
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn when_the_screens_change_the_screens_as_they_are_now_are_captured_and_clicked() {
+    let Some((display, which)) = desktop() else { return };
+    let window = TestWindow::open(&display);
+    let mut up = started(&display, &which).await;
+    shot_within(&mut up.conn, "the screen before", (1440, 900), red_square).await;
+
+    let change = ScreenChange::make(&which);
+    let (w, h) = change.size;
+    window.until("the test window over the changed screen", |s| s.size == Some((w, h)));
+    // The desktop tells gasho-senju and the test window at once, by ways of their own.
+    sleep(Duration::from_millis(200));
+    let f = shot_within(&mut up.conn, "the changed screen", (w, h), red_square).await;
+    keep("4-changed", &f);
+    let status = status_within(&mut up.conn, "the changed screens", |s| {
+        ready(s) && s["screens"][0]["width"] == w && s["screens"][0]["height"] == h
+    })
+    .await;
+    assert_eq!(status["stopped"], false, "{status}");
+
+    // GNOME's headless desktop makes a session's pointer as its first input comes, and that input goes to none.
+    let r = up
+        .conn
+        .request("wake-pointer", json!({ "type": "click", "x": 100, "y": 100 }))
+        .await;
+    assert!(r.get("refused").is_none(), "{r}");
+    sleep(Duration::from_millis(500));
+    let r = click(&mut up.conn, &window, (250, 200)).await;
+    assert_eq!(picture(&r).pixel(210, 160), GREEN);
+    // At the far corner, which the screen as it was has elsewhere or not at all.
+    click(&mut up.conn, &window, (w - 50, h - 50)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn when_the_consent_does_not_come_back_after_a_change_the_person_is_waited_for() {
+    let Some((display, which)) = desktop() else { return };
+    let _window = TestWindow::open(&display);
+    let mut up = started(&display, &which).await;
+
+    // A restore token the desktop knows nothing of: it asks the person.
+    std::fs::write(&up.token, "11111111-2222-4333-8444-555555555555").unwrap();
+    let _change = ScreenChange::make(&which);
+    let status = status_within(&mut up.conn, "the question", |s| s.get("needsHuman").is_some()).await;
+    assert!(
+        status["needsHuman"].as_str().unwrap().contains("問いに答えて"),
+        "{status}"
+    );
+    assert_eq!(status["stopped"], false, "{status}");
+    let r = up.conn.request("asking", json!({ "type": "screenshot" })).await;
+    assert_eq!(r["refused"]["kind"], "needsHuman", "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn when_gnome_locks_the_person_is_waited_for_and_commands_go_again_once_unlocked() {
+    let Some((display, which)) = desktop() else { return };
+    if which != "gnome" {
+        eprintln!("skipped: only GNOME closes the session as it locks");
+        return;
+    }
+    let window = TestWindow::open(&display);
+    let mut up = started(&display, &which).await;
+    shot_within(&mut up.conn, "the screen before", (1440, 900), red_square).await;
+
+    // GNOME closes the sessions first, and says that it is locked a moment after.
+    let closed = NoRemoteAccess::start();
+    sleep(Duration::from_millis(300));
+    let locked = SaysLocked::start();
+    let status = status_within(&mut up.conn, "the lock", |s| s.get("needsHuman").is_some()).await;
+    assert!(
+        status["needsHuman"].as_str().unwrap().contains("ロックされています"),
+        "{status}"
+    );
+    assert_eq!(status["stopped"], false, "{status}");
+    let r = up.conn.request("locked", json!({ "type": "screenshot" })).await;
+    assert_eq!(r["refused"]["kind"], "needsHuman", "{r}");
+
+    // Unlocked, it lets the sessions in before it says so.
+    drop(closed);
+    drop(locked);
+    let status = status_within(&mut up.conn, "the session after the lock", ready).await;
+    assert_eq!(status["stopped"], false, "{status}");
+    shot_within(&mut up.conn, "the screen after the lock", (1440, 900), red_square).await;
+    let r = up
+        .conn
+        .request("wake-pointer", json!({ "type": "click", "x": 100, "y": 100 }))
+        .await;
+    assert!(r.get("refused").is_none(), "{r}");
+    sleep(Duration::from_millis(500));
+    click(&mut up.conn, &window, (250, 200)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn when_the_sharing_ends_without_a_lock_it_stops() {
+    let Some((display, which)) = desktop() else { return };
+    if which != "gnome" {
+        eprintln!("skipped: the test ends the sharing by GNOME's shell");
+        return;
+    }
+    let _window = TestWindow::open(&display);
+    let mut up = started(&display, &which).await;
+
+    let closed = NoRemoteAccess::start();
+    let status = status_within(&mut up.conn, "the stop", |s| s["stopped"] == true).await;
+    assert!(status.get("needsHuman").is_none(), "{status}");
+    // It stays stopped when the desktop would let it in again.
+    drop(closed);
+    sleep(Duration::from_secs(2));
+    let r = up.conn.request("stopped", json!({ "type": "screenshot" })).await;
+    assert_eq!(r["refused"]["kind"], "stopped", "{r}");
+    assert!(
+        r["refused"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("画面の共有を止めました"),
+        "{r}"
+    );
 }

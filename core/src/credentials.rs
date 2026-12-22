@@ -10,7 +10,7 @@ use std::fs;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr};
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -58,6 +58,8 @@ pub fn load_credentials(file: &Path) -> Result<Credentials, String> {
     Ok(c)
 }
 
+/// Writes a file beside `file` and renames it over, so that a save that fails, or ends on the way, leaves the
+/// registration before. Through a link, the file it links to is replaced.
 pub fn save_credentials(file: &Path, c: &Credentials) -> std::io::Result<()> {
     if let Some(dir) = file.parent() {
         let mut d = fs::DirBuilder::new();
@@ -68,15 +70,26 @@ pub fn save_credentials(file: &Path, c: &Credentials) -> std::io::Result<()> {
     }
     let mut text = serde_json::to_string_pretty(c).map_err(std::io::Error::other)?;
     text.push('\n');
+    // A link to a file not there yet is written through too.
+    let file = fs::canonicalize(file).unwrap_or_else(|_| match (fs::read_link(file), file.parent()) {
+        (Ok(to), Some(dir)) => dir.join(to),
+        _ => file.to_path_buf(),
+    });
+    let mut tmp = file.clone().into_os_string();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    // What a save that ended on the way left, with whatever mode it has.
+    let _ = fs::remove_file(&tmp);
     let mut o = fs::OpenOptions::new();
-    o.write(true).create(true).truncate(true);
+    o.write(true).create_new(true);
     #[cfg(unix)]
     o.mode(0o600);
-    let mut f = o.open(file)?;
-    f.write_all(text.as_bytes())?;
-    #[cfg(unix)]
-    fs::set_permissions(file, fs::Permissions::from_mode(0o600))?;
-    Ok(())
+    let mut f = o.open(&tmp)?;
+    let written = f.write_all(text.as_bytes()).and_then(|()| f.sync_all());
+    drop(f);
+    written.and_then(|()| fs::rename(&tmp, &file)).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
 
 /// `URL.origin`: http(s)://host[:port], without the default port, the path, the query and the fragment.
@@ -320,6 +333,9 @@ pub fn move_server(file: &Path, device_id: &str, server: &str) -> Result<(), Str
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     /// The certificate of the tests' own https server (127.0.0.1 and localhost, until 2126), in DER: hub/tests.rs has

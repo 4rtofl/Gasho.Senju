@@ -12,17 +12,26 @@
 //! token the desktop gives, so that the next time it comes back without asking. gasho-senju never answers the
 //! question itself.
 //!
+//! A session is of the screens as they were when it started. When they change, the desktop ends the streams of those
+//! that did (GNOME) or goes on as before (KDE, when only the scale or the place changes: `outputs` tells): gasho-senju
+//! closes the session and opens another with the restore token, and refuses commands meanwhile. GNOME also closes every
+//! session as it locks: gasho-senju waits for the person to unlock it, and opens another. A session that the desktop
+//! closes otherwise is one the person ended, and stops gasho-senju.
+//!
 //! What X11's part has and this does not: Wayland lets no client see the person's input or take a key for itself, so
-//! there is no stop key and no stop on the person's touch. The person stops gasho-senju by ending the sharing where the
-//! desktop shows it (GNOME's top bar, KDE's notification), and the desktop's own mark says that the screen is shared.
+//! there is no stop on the person's touch, and the stop key is the desktop's to give (GlobalShortcuts). The person also
+//! stops gasho-senju by ending the sharing where the desktop shows it (GNOME's top bar, KDE's notification), and the
+//! desktop's own mark says that the screen is shared.
 #![cfg(target_os = "linux")]
 pub mod capture;
 pub mod clipboard;
 pub mod hyprland;
+pub mod outputs;
 pub mod portal;
 
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -33,6 +42,8 @@ use gasho_senju_core::keys::{self, Combo, Key, Modifier, Named};
 use gasho_senju_core::platform::{Button, Display, Event, Events, Failure, Platform, Result};
 use gasho_senju_core::protocol::SenjuPlatform;
 use gasho_senju_x11::keysym;
+use tokio::sync::mpsc::{self, UnboundedReceiver};
+use tokio::task::JoinSet;
 
 use crate::capture::Capture;
 use crate::clipboard::Clipboard;
@@ -69,23 +80,77 @@ impl Default for Options {
 }
 
 /// How far the session is.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone)]
 enum Phase {
     /// Asking the desktop; `asked`: long enough that the desktop must be asking the person.
     Starting {
         asked: bool,
     },
-    Ready,
+    Ready(Arc<Sharing>),
+    /// The session is over, and another is about to take its place. No one is waited for.
+    Reopening,
+    /// The session is over as the desktop locked, and another takes its place once the person unlocks it.
+    Locked,
     Denied,
     Failed(String),
     /// The session ended (the person ended the sharing).
     Ended,
 }
 
+impl Phase {
+    /// What the person is waited for to do, if they are.
+    fn waits_for(&self) -> Option<String> {
+        match self {
+            Phase::Ready(_) | Phase::Reopening => None,
+            Phase::Starting { .. } => Some(ASKING.into()),
+            Phase::Locked => Some(LOCKED.into()),
+            Phase::Denied => Some(DENIED.into()),
+            Phase::Ended => Some(ENDED.into()),
+            Phase::Failed(e) => Some(format!(
+                "デスクトップで画面の共有を始められませんでした（{e}）。人が gasho-senju を起動し直してください。"
+            )),
+        }
+    }
+}
+
+/// A session that started, with its screens.
+struct Sharing {
+    live: Live,
+    capture: Capture,
+    /// The screens, with their stream's PipeWire node.
+    displays: Vec<(Display, u32)>,
+    /// Which one it is of those there have been, from 1.
+    nth: u64,
+}
+
+/// How a session came to its end.
+enum End {
+    /// The desktop's screens changed.
+    Changed,
+    /// The desktop closed it.
+    Closed,
+    /// It did not start: the person said no.
+    Denied,
+    /// It did not start.
+    Failed(String),
+}
+
+impl From<NotStarted> for End {
+    fn from(e: NotStarted) -> End {
+        match e {
+            NotStarted::Denied => End::Denied,
+            NotStarted::Failed(e) => End::Failed(e),
+        }
+    }
+}
+
 const ASKING: &str = "デスクトップが、gasho-senju に画面を見せて操作させてよいかを人に聞いています。人がデスクトップの問いに答えてください（次からは聞かずに戻ります）。";
 const DENIED: &str = "デスクトップの問いで、gasho-senju に画面を見せて操作させることが許されませんでした。許すときは、人が gasho-senju を起動し直して、問いに答えてください。";
 const ENDED: &str =
     "人がデスクトップで画面の共有を止めました。また使わせるときは、人が gasho-senju を起動し直してください。";
+const REOPENING: &str = "画面の構成が変わったか、画面の共有が途切れたので、共有を開き直しています。少し待って、今の画面を撮り直してください。";
+const CHANGED: &str =
+    "命令の途中で画面の構成が変わったので、続きをしませんでした。今の画面を撮り直してから、やり直してください。";
 /// What the desktop shows the person of the stop key.
 pub(crate) const STOP_DESCRIPTION: &str = "gasho-senju を止める（止まっているときは、また動かす）";
 /// The stop key pressed this soon after gasho-senju's own input may be that input's doing: it stops, but does not
@@ -94,14 +159,26 @@ pub(crate) const OWN_INPUT: Duration = Duration::from_millis(500);
 
 pub(crate) const LOCKED: &str = "画面がロックされています。人が画面のロックを解いてください。";
 
+/// The outputs of one change are told one after another, and so are a session's end and its streams': all of it is
+/// there once nothing more has been told for this long.
+const QUIET: Duration = Duration::from_millis(500);
+/// GNOME closes the sessions as its lock comes, and says that it is locked some 300 ms later, with its animation. Not
+/// much longer than that: the person who ends the sharing may lock the screen right after, and has ended it.
+const LOCK_SEEN: Duration = Duration::from_millis(1500);
+/// How often a session that does not start again is tried once more.
+const REOPEN_TRIES: u32 = 10;
+
 struct Inner {
     rt: tokio::runtime::Runtime,
     phase: Mutex<Phase>,
     changed: Condvar,
-    live: OnceLock<Live>,
-    capture: OnceLock<Capture>,
-    /// The screens, with their stream's PipeWire node.
-    displays: Mutex<Vec<(Display, u32)>>,
+    /// The screens as the last session had them.
+    displays: Mutex<Vec<Display>>,
+    /// How many sessions have started.
+    opened: AtomicU64,
+    /// The session that was there as the command under way began (`Sharing::nth`): what it points at is on the screens
+    /// of that one.
+    began_with: AtomicU64,
     clipboard: Mutex<Option<Clipboard>>,
     bus: Option<ashpd::zbus::Connection>,
     events: Events,
@@ -114,6 +191,8 @@ struct Inner {
     sent_at: Mutex<Option<Instant>>,
     /// The stop key the desktop gave (GlobalShortcuts), when it gave one gasho-senju can read.
     stop_key: Mutex<Option<Combo>>,
+    /// It is asked for once: its session is apart from the screens'.
+    stop_key_asked: AtomicBool,
 }
 
 /// The Wayland part.
@@ -150,10 +229,12 @@ pub(crate) fn put_desktop_file() -> std::result::Result<(), String> {
     std::fs::write(&file, want).map_err(|e| format!("{}: {e}", file.display()))
 }
 
-/// The screens of the streams, in the order of where they are (top to bottom, left to right).
+/// The screens of the streams, in the order of where they are (top to bottom, left to right). Those the desktop says
+/// no place of come after them, side by side: input goes to a stream, so where they are only has to tell them apart.
 fn displays_of(streams: &[StreamInfo], frame_size: impl Fn(u32) -> Option<(u32, u32)>) -> Vec<(Display, u32)> {
     let mut sorted: Vec<&StreamInfo> = streams.iter().collect();
-    sorted.sort_by_key(|s| s.position.map(|(x, y)| (y, x)).unwrap_or_default());
+    sorted.sort_by_key(|s| s.position.map_or((true, 0, 0), |(x, y)| (false, y, x)));
+    let mut right = 0;
     let mut out: Vec<(Display, u32)> = sorted
         .iter()
         .enumerate()
@@ -165,7 +246,8 @@ fn displays_of(streams: &[StreamInfo], frame_size: impl Fn(u32) -> Option<(u32, 
                 .map(|(w, h)| (w as u32, h as u32))
                 .or(frame)
                 .unwrap_or((1, 1));
-            let (x, y) = s.position.unwrap_or_default();
+            let (x, y) = s.position.unwrap_or((right, 0));
+            right = right.max(x + w as i32);
             let scale = frame
                 .map(|(fw, _)| f64::from(fw) / f64::from(w))
                 .filter(|sc| (sc - 1.0).abs() > 0.01);
@@ -195,6 +277,15 @@ fn displays_of(streams: &[StreamInfo], frame_size: impl Fn(u32) -> Option<(u32, 
         }
     }
     out
+}
+
+/// The stream a point is on, and where on its screen: on the nearest edge of the first one when it is on none.
+fn stream_at(displays: &[(Display, u32)], x: i32, y: i32) -> Option<(u32, f64, f64)> {
+    let inside = |d: &Display| (d.x..d.x + d.width as i32).contains(&x) && (d.y..d.y + d.height as i32).contains(&y);
+    let (d, node) = displays.iter().find(|(d, _)| inside(d)).or(displays.first())?;
+    let lx = (x - d.x).clamp(0, d.width as i32 - 1);
+    let ly = (y - d.y).clamp(0, d.height as i32 - 1);
+    Some((*node, f64::from(lx), f64::from(ly)))
 }
 
 /// Characters typed as keys: the keyboard has these everywhere. A text with any other is pasted.
@@ -323,9 +414,9 @@ impl Wayland {
             rt,
             phase: Mutex::new(Phase::Starting { asked: false }),
             changed: Condvar::new(),
-            live: OnceLock::new(),
-            capture: OnceLock::new(),
             displays: Mutex::default(),
+            opened: AtomicU64::new(0),
+            began_with: AtomicU64::new(0),
             clipboard: Mutex::default(),
             bus,
             events,
@@ -334,9 +425,14 @@ impl Wayland {
             input_at: Mutex::new(None),
             sent_at: Mutex::new(None),
             stop_key: Mutex::new(None),
+            stop_key_asked: AtomicBool::new(false),
         });
+        let (changed, outputs) = mpsc::unbounded_channel();
+        if let Err(e) = outputs::watch(changed) {
+            eprintln!("gasho-senju: cannot see the desktop's outputs change ({e}): only the ends of their streams");
+        }
         let me = s.clone();
-        s.rt.spawn(async move { me.start().await });
+        s.rt.spawn(async move { me.run(outputs).await });
         Ok(Wayland { s })
     }
 }
@@ -351,34 +447,94 @@ impl Inner {
         self.changed.notify_all();
     }
 
-    async fn start(self: Arc<Inner>) {
+    /// Keeps a session of the desktop's: opens another when the screens changed and when a lock is over, until the
+    /// person ends the sharing or has to start gasho-senju again.
+    async fn run(self: Arc<Inner>, mut outputs: UnboundedReceiver<()>) {
+        let (mut failed, mut short) = (0, 0);
+        loop {
+            let began = Instant::now();
+            let end = self.share(&mut outputs).await;
+            match end {
+                End::Changed => {
+                    eprintln!("gasho-senju: the desktop's screens changed: opening the session again");
+                    failed = 0;
+                    // Screens that keep changing are not asked for one time after another.
+                    short = if began.elapsed() < Duration::from_secs(10) {
+                        short + 1
+                    } else {
+                        0
+                    };
+                    if short > 3 {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                }
+                End::Closed => {
+                    if self.locked_within(LOCK_SEEN).await {
+                        self.until_unlocked().await;
+                        failed = 0;
+                        continue;
+                    }
+                    eprintln!("gasho-senju: the desktop ended the sharing");
+                    self.set_phase(Phase::Ended);
+                    (self.events)(Event::Stop("人がデスクトップで画面の共有を止めました".into()));
+                    return;
+                }
+                End::Denied => {
+                    eprintln!("gasho-senju: the desktop did not let gasho-senju see and use the screen");
+                    self.set_phase(Phase::Denied);
+                    (self.events)(Event::NeedsHuman(Some(DENIED.into())));
+                    return;
+                }
+                End::Failed(e) if self.opened.load(Ordering::SeqCst) == 0 || failed == REOPEN_TRIES => {
+                    return self.fail(e);
+                }
+                End::Failed(e) => {
+                    eprintln!("gasho-senju: the desktop's session did not start again: {e}");
+                    failed += 1;
+                    // GNOME starts none while it is locked.
+                    if self.locked_within(LOCK_SEEN).await {
+                        self.until_unlocked().await;
+                        failed = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    /// One session of the desktop's, from its start to its end.
+    async fn share(self: &Arc<Inner>, outputs: &mut UnboundedReceiver<()>) -> End {
+        // The session starts with the screens as they are now.
+        while outputs.try_recv().is_ok() {}
+        let asking = self.say_asking();
+        let (remote, session) = match portal::create().await {
+            Ok((remote, session)) => (remote, Arc::new(session)),
+            Err(e) => return e.into(),
+        };
+        // Heard from the first: the desktop may close it while it asks the person, or before the first frames.
+        let closed = match session.receive_closed().await {
+            Ok(closed) => closed,
+            Err(e) => return End::Failed(format!("the session's Closed: {e}")),
+        };
+        let mut closed = std::pin::pin!(closed);
         let token_path = self.token_path();
         let token = portal::load_token(&token_path);
-        // The desktop asks the person when it has no consent kept: it takes a while, so it is said.
-        let me = self.clone();
-        let asking = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(1500)).await;
-            let mut p = me.phase.lock().unwrap_or_else(|e| e.into_inner());
-            if *p == (Phase::Starting { asked: false }) {
-                *p = Phase::Starting { asked: true };
-                drop(p);
-                me.changed.notify_all();
-                (me.events)(Event::NeedsHuman(Some(ASKING.into())));
+        let mut start = std::pin::pin!(portal::start(remote, session.clone(), token.as_deref()));
+        let started = tokio::select! {
+            biased;
+            started = &mut start => started,
+            _ = closed.next() => {
+                // A session that does not start is closed too, right after the answer that says why.
+                match tokio::time::timeout(Duration::from_millis(200), &mut start).await {
+                    Ok(Err(e)) => Err(e),
+                    _ => return End::Closed,
+                }
             }
-        });
-        let started = portal::start(token.as_deref()).await;
+        };
         let (live, new_token, fd) = match started {
             Ok(s) => s,
-            Err(NotStarted::Denied) => {
-                asking.abort();
-                eprintln!("gasho-senju: the desktop did not let gasho-senju see and use the screen");
-                self.set_phase(Phase::Denied);
-                (self.events)(Event::NeedsHuman(Some(DENIED.into())));
-                return;
-            }
-            Err(NotStarted::Failed(e)) => {
-                asking.abort();
-                return self.fail(e);
+            Err(e) => {
+                let _ = session.close().await;
+                return e.into();
             }
         };
         match new_token {
@@ -393,49 +549,113 @@ impl Inner {
             None => eprintln!("gasho-senju: the desktop gave no restore token: it will ask again next time"),
         }
         // The stop key: the desktop may ask the person too.
-        let stop = self.take_stop_key().await;
-        asking.abort();
-        let nodes: Vec<u32> = live.streams.iter().map(|s| s.node).collect();
-        let streams = live.streams.clone();
-        let capture = match tokio::task::spawn_blocking(move || Capture::start(fd, nodes)).await {
-            Ok(Ok(c)) => c,
-            Ok(Err(e)) => return self.fail(e),
-            Err(e) => return self.fail(e.to_string()),
-        };
-        // The first frames say the screens' sizes in pixels.
-        let first = streams.clone();
-        let capture = tokio::task::spawn_blocking(move || {
-            for s in &first {
-                let _ = capture.frame(s.node, Duration::from_secs(3));
-            }
-            capture
-        })
-        .await
-        .expect("the first frames are waited for");
-        *self.displays.lock().unwrap_or_else(|e| e.into_inner()) = displays_of(&streams, |n| capture.size(n));
-        let _ = self.capture.set(capture);
-        let _ = self.live.set(live);
-        self.set_phase(Phase::Ready);
-        eprintln!(
-            "gasho-senju: the desktop shares {} screen(s) with gasho-senju",
-            streams.len()
-        );
-        (self.events)(Event::NeedsHuman(None));
-        (self.events)(Event::ScreensChanged);
-        if let Some(stop) = stop {
+        if !self.stop_key_asked.swap(true, Ordering::SeqCst)
+            && let Some(stop) = self.take_stop_key().await
+        {
             let me = self.clone();
             tokio::spawn(async move { me.listen(stop).await });
         }
+        drop(asking);
+        let (over, mut changed) = mpsc::unbounded_channel();
+        let streams = live.streams.clone();
+        let captured = tokio::task::spawn_blocking(move || {
+            let capture = Capture::start(fd, streams.iter().map(|s| s.node).collect(), over)?;
+            // The first frames say the screens' sizes in pixels.
+            for s in &streams {
+                let _ = capture.frame(s.node, Duration::from_secs(3));
+            }
+            let displays = displays_of(&streams, |n| capture.size(n));
+            Ok::<_, String>((capture, displays))
+        });
+        let (capture, displays) = match captured.await.unwrap_or_else(|e| Err(e.to_string())) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = session.close().await;
+                return End::Failed(e);
+            }
+        };
+        eprintln!(
+            "gasho-senju: the desktop shares {} screen(s) with gasho-senju",
+            displays.len()
+        );
+        *self.displays.lock().unwrap_or_else(|e| e.into_inner()) = displays.iter().map(|(d, _)| d.clone()).collect();
+        self.set_phase(Phase::Ready(Arc::new(Sharing {
+            live,
+            capture,
+            displays,
+            nth: self.opened.fetch_add(1, Ordering::SeqCst) + 1,
+        })));
+        (self.events)(Event::NeedsHuman(None));
+        (self.events)(Event::ScreensChanged);
 
-        // Until the session ends: the person ended the sharing (or the desktop did).
-        let live = self.live.get().expect("the session is there");
-        if let Ok(closed) = live.session.receive_closed().await {
-            let mut closed = std::pin::pin!(closed);
-            closed.next().await;
+        // Until the desktop closes the session or a screen changes.
+        let (mut ended, mut moved) = (false, false);
+        tokio::select! {
+            _ = closed.next() => ended = true,
+            _ = changed.recv() => {}
+            Some(()) = outputs.recv() => moved = true,
         }
-        eprintln!("gasho-senju: the desktop ended the sharing");
-        self.set_phase(Phase::Ended);
-        (self.events)(Event::Stop("人がデスクトップで画面の共有を止めました".into()));
+        // No picture and no input of the screens as they were, from here on.
+        self.set_phase(Phase::Reopening);
+        loop {
+            tokio::select! {
+                _ = closed.next(), if !ended => ended = true,
+                Some(()) = changed.recv() => {}
+                Some(()) = outputs.recv() => moved = true,
+                () = tokio::time::sleep(QUIET) => break,
+            }
+        }
+        // A session that is no more has no Close to answer with.
+        let ended = ended || session.close().await.is_err();
+        // KDE's portal closes the session itself when the last of its screens goes: no one ended the sharing.
+        if ended && !(self.kde && moved) {
+            End::Closed
+        } else {
+            End::Changed
+        }
+    }
+
+    /// Says that the desktop asks the person, once it takes as long as only a question does. It does so when it has no
+    /// consent kept, or cannot bring it back (a screen the person chose is gone). Not once the answer is dropped.
+    fn say_asking(self: &Arc<Inner>) -> JoinSet<()> {
+        let me = self.clone();
+        let mut later = JoinSet::new();
+        later.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            {
+                let mut p = me.phase.lock().unwrap_or_else(|e| e.into_inner());
+                if !matches!(*p, Phase::Starting { asked: false } | Phase::Reopening) {
+                    return;
+                }
+                *p = Phase::Starting { asked: true };
+            }
+            me.changed.notify_all();
+            (me.events)(Event::NeedsHuman(Some(ASKING.into())));
+        });
+        later
+    }
+
+    /// Whether the desktop says that it is locked, now or within `wait`.
+    async fn locked_within(&self, wait: Duration) -> bool {
+        let Some(bus) = &self.bus else { return false };
+        let locked = async {
+            while !portal::locked(bus).await {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
+        tokio::time::timeout(wait, locked).await.is_ok()
+    }
+
+    /// Waits for the person to unlock the desktop.
+    async fn until_unlocked(&self) {
+        let Some(bus) = &self.bus else { return };
+        eprintln!("gasho-senju: the desktop is locked: the session opens again once it is unlocked");
+        self.set_phase(Phase::Locked);
+        (self.events)(Event::NeedsHuman(Some(LOCKED.into())));
+        while portal::locked(bus).await {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        self.set_phase(Phase::Reopening);
     }
 
     /// Asks the desktop for the stop key. Without one (no GlobalShortcuts portal, as on GNOME 45 to 47, or the person
@@ -454,7 +674,7 @@ impl Inner {
         got.ok()
     }
 
-    /// Until the session ends: the stop key pressed is the core's.
+    /// For as long as gasho-senju runs: the stop key pressed is the core's.
     async fn listen(&self, stop: portal::StopKey) {
         let activated = match stop.portal.receive_activated().await {
             Ok(a) => a,
@@ -480,10 +700,10 @@ impl Inner {
 
     fn fail(&self, e: String) {
         eprintln!("gasho-senju: the desktop's session did not start: {e}");
-        let why =
-            format!("デスクトップで画面の共有を始められませんでした（{e}）。人が gasho-senju を起動し直してください。");
-        self.set_phase(Phase::Failed(e));
-        (self.events)(Event::NeedsHuman(Some(why)));
+        let failed = Phase::Failed(e);
+        let why = failed.waits_for();
+        self.set_phase(failed);
+        (self.events)(Event::NeedsHuman(why));
     }
 
     /// Waits a moment for a session that is starting (without asking the person) to be there.
@@ -491,33 +711,30 @@ impl Inner {
         let p = self.phase.lock().unwrap_or_else(|e| e.into_inner());
         let (p, _) = self
             .changed
-            .wait_timeout_while(p, Duration::from_secs(3), |p| *p == Phase::Starting { asked: false })
+            .wait_timeout_while(p, Duration::from_secs(3), |p| {
+                matches!(p, Phase::Starting { asked: false })
+            })
             .unwrap_or_else(|e| e.into_inner());
         p.clone()
     }
 
-    fn waiting(&self) -> Option<String> {
-        match self.settled_phase() {
-            Phase::Ready => None,
-            Phase::Starting { .. } => Some(ASKING.into()),
-            Phase::Denied => Some(DENIED.into()),
-            Phase::Ended => Some(ENDED.into()),
-            Phase::Failed(e) => Some(format!(
-                "デスクトップで画面の共有を始められませんでした（{e}）。人が gasho-senju を起動し直してください。"
-            )),
-        }
-    }
-
-    fn live(&self) -> Result<&Live> {
-        if let Some(why) = self.waiting() {
+    /// The session there is, for the command under way: not one that took the place of the one it began with, whose
+    /// screens may be elsewhere.
+    fn sharing(&self) -> Result<Arc<Sharing>> {
+        let phase = self.settled_phase();
+        if let Some(why) = phase.waits_for() {
             return Err(Failure::NeedsHuman(why));
         }
-        self.live.get().ok_or_else(|| Failure::NeedsHuman(ASKING.into()))
+        match phase {
+            Phase::Ready(s) if s.nth == self.began_with.load(Ordering::SeqCst) => Ok(s),
+            Phase::Ready(_) => Err(Failure::Failed(CHANGED.into())),
+            _ => Err(Failure::Failed(REOPENING.into())),
+        }
     }
 
     fn input(&self, f: impl AsyncFnOnce(&Live) -> ashpd::Result<()>) -> Result<()> {
-        let live = self.live()?;
-        let sent = self.rt.block_on(f(live));
+        let sharing = self.sharing()?;
+        let sent = self.rt.block_on(f(&sharing.live));
         // When the desktop has it: what it shows of it comes after.
         let now = Some(Instant::now());
         *self.input_at.lock().unwrap_or_else(|e| e.into_inner()) = now;
@@ -577,47 +794,32 @@ impl Platform for Wayland {
     }
 
     fn displays(&self) -> Result<Vec<Display>> {
-        Ok(self
-            .s
-            .displays
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .map(|(d, _)| d.clone())
-            .collect())
+        Ok(self.s.displays.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
     fn capture(&self, display: &Display) -> Result<Frame> {
-        self.s.live()?;
-        let node = self
-            .s
+        let sharing = self.s.sharing()?;
+        let node = sharing
             .displays
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .find(|(d, _)| d.id == display.id)
             .map(|(_, n)| *n)
             .ok_or_else(|| Failure::Failed(format!("画面 {} はもうありません。", display.id)))?;
-        let capture = self.s.capture.get().ok_or_else(|| Failure::NeedsHuman(ASKING.into()))?;
         // After an input, the first screenshot waits for the screen to settle (the frames that show what the input did
         // to stop coming); the next ones take the last frame.
         let after = self.s.input_at.lock().unwrap_or_else(|e| e.into_inner()).take();
-        capture
+        let frame = sharing
+            .capture
             .frame_after(node, after, Duration::from_secs(2))
-            .map_err(Failure::Failed)
+            .map_err(Failure::Failed)?;
+        // The screens may have changed while it waited.
+        self.s.sharing()?;
+        Ok(frame)
     }
 
     fn move_to(&self, x: i32, y: i32) -> Result<()> {
-        let (node, lx, ly) = {
-            let ds = self.s.displays.lock().unwrap_or_else(|e| e.into_inner());
-            let inside =
-                |d: &Display| (d.x..d.x + d.width as i32).contains(&x) && (d.y..d.y + d.height as i32).contains(&y);
-            let Some((d, n)) = ds.iter().find(|(d, _)| inside(d)).or(ds.first()) else {
-                return Err(Failure::Failed("画面が見つかりません。".into()));
-            };
-            let lx = (x - d.x).clamp(0, d.width as i32 - 1);
-            let ly = (y - d.y).clamp(0, d.height as i32 - 1);
-            (*n, f64::from(lx), f64::from(ly))
+        let Some((node, lx, ly)) = stream_at(&self.s.sharing()?.displays, x, y) else {
+            return Err(Failure::Failed("画面が見つかりません。".into()));
         };
         self.s.input(async |l| l.motion(node, lx, ly).await)
     }
@@ -687,7 +889,11 @@ impl Platform for Wayland {
     }
 
     fn needs_human(&self) -> Option<String> {
-        if let Some(why) = self.s.waiting() {
+        // The core asks as each command begins.
+        let phase = self.s.settled_phase();
+        let nth = if let Phase::Ready(s) = &phase { s.nth } else { 0 };
+        self.s.began_with.store(nth, Ordering::SeqCst);
+        if let Some(why) = phase.waits_for() {
             return Some(why);
         }
         let bus = self.s.bus.as_ref()?;

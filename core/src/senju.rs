@@ -321,6 +321,11 @@ impl Senju {
         let mut s = self.state();
         let before = s.needs_human();
         if told {
+            // The desktop waits no more: nor does what the last command was refused for, and the next one asks again.
+            // The Gasho server sends none while the status says that the person is waited for.
+            if what.is_none() {
+                s.asked_needs_human = None;
+            }
             s.told_needs_human = what;
         } else {
             s.asked_needs_human = what;

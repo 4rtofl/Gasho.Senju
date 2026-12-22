@@ -3,11 +3,13 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! The ScreenCast's frames, by PipeWire (on the remote the portal opened): one stream for each screen, read on a
-//! thread of its own. The desktop sends a frame whenever the screen changes, so the last one is what is there now.
+//! thread of its own. The desktop sends a frame whenever the screen changes, so the last one is what is there now, for
+//! as long as the stream is there: the desktop ends it when the screen goes or changes, and its last frame goes with
+//! it. That no frame comes says nothing: the screen may just be as it was.
 //! Frames come in memory (no DMA-BUF: no modifier is offered), and are turned into RGB only when one is asked for.
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use gasho_senju_core::image::Frame;
@@ -15,6 +17,7 @@ use pipewire as pw;
 use pw::spa;
 use pw::spa::param::video::{VideoFormat, VideoInfoRaw};
 use pw::spa::pod::Pod;
+use tokio::sync::mpsc::UnboundedSender;
 
 /// A frame as the desktop sent it.
 struct Raw {
@@ -30,13 +33,76 @@ struct Raw {
 #[derive(Default)]
 struct Frames {
     raw: HashMap<u32, Raw>,
-    /// A stream that failed, and why.
-    failed: HashMap<u32, String>,
+    /// A stream that ended, and why: it has no frame any more.
+    ended: HashMap<u32, String>,
 }
 
-/// The last frame of each stream.
+/// The last frame of each stream, between PipeWire's thread and those who ask for them.
+struct Shared {
+    frames: Mutex<Frames>,
+    changed: Condvar,
+    /// Told when a stream ends.
+    over: UnboundedSender<()>,
+}
+
+impl Shared {
+    fn new(over: UnboundedSender<()>) -> Shared {
+        Shared {
+            frames: Mutex::default(),
+            changed: Condvar::new(),
+            over,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Frames> {
+        self.frames.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Keeps a frame of `node` that came. One of another size than the last ends the stream: the screen is not as
+    /// large as the desktop said when the session started, and clicks would go elsewhere than the picture shows.
+    fn put(&self, node: u32, raw: Raw) {
+        let mut f = self.lock();
+        // What comes after the end is not the screen's: PipeWire's session manager may link the stream to another.
+        if f.ended.contains_key(&node) {
+            return;
+        }
+        if let Some(last) = f.raw.get(&node)
+            && (last.width, last.height) != (raw.width, raw.height)
+        {
+            drop(f);
+            return self.end(node, "the screen's size changed");
+        }
+        f.raw.insert(node, raw);
+        self.changed.notify_all();
+    }
+
+    fn end(&self, node: u32, why: &str) {
+        let mut f = self.lock();
+        if f.ended.contains_key(&node) {
+            return;
+        }
+        f.raw.remove(&node);
+        f.ended.insert(
+            node,
+            format!("この画面の映像が終わりました（{why}）。少し待って、今の画面を撮り直してください。"),
+        );
+        drop(f);
+        eprintln!("gasho-senju: the stream {node} of a screen is over: {why}");
+        self.changed.notify_all();
+        let _ = self.over.send(());
+    }
+}
+
+/// The last frame of each stream. PipeWire's thread ends when this is dropped.
 pub struct Capture {
-    frames: Arc<(Mutex<Frames>, Condvar)>,
+    shared: Arc<Shared>,
+    quit: pw::channel::Sender<()>,
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        let _ = self.quit.send(());
+    }
 }
 
 /// Where red, green and blue are in a pixel of a format, and its bytes.
@@ -131,15 +197,19 @@ fn format_param() -> Vec<u8> {
 }
 
 impl Capture {
-    /// Reads `nodes` from the PipeWire remote `fd`, on a thread of its own.
-    pub fn start(fd: OwnedFd, nodes: Vec<u32>) -> Result<Capture, String> {
-        let frames: Arc<(Mutex<Frames>, Condvar)> = Arc::default();
-        let to = frames.clone();
+    /// Reads `nodes` from the PipeWire remote `fd`, on a thread of its own. `over` is told when one of them ends.
+    pub fn start(fd: OwnedFd, nodes: Vec<u32>, over: UnboundedSender<()>) -> Result<Capture, String> {
+        let shared = Arc::new(Shared::new(over));
+        let (quit, asked) = pw::channel::channel();
+        let capture = Capture {
+            shared: shared.clone(),
+            quit,
+        };
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("wayland-pipewire".into())
             .spawn(move || {
-                if let Err(e) = run(fd, &nodes, &to, &ready_tx) {
+                if let Err(e) = run(fd, &nodes, &shared, asked, &ready_tx) {
                     let _ = ready_tx.send(Err(e));
                 }
             })
@@ -147,7 +217,7 @@ impl Capture {
         ready_rx
             .recv_timeout(Duration::from_secs(10))
             .map_err(|_| "PipeWire did not answer".to_string())??;
-        Ok(Capture { frames })
+        Ok(capture)
     }
 
     /// The last frame of `node`, waiting up to `wait` for the first one.
@@ -156,12 +226,15 @@ impl Capture {
     }
 
     /// The last frame of `node`, waiting up to `wait` for one. With `after` (an input), the frame once the screen
-    /// has settled after it (`Settle`).
+    /// has settled after it (`Settle`). None of a stream that ended.
     pub fn frame_after(&self, node: u32, after: Option<Instant>, wait: Duration) -> Result<Frame, String> {
-        let (lock, cv) = &*self.frames;
+        let cv = &self.shared.changed;
         let end = Instant::now() + wait;
-        let mut f = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut f = self.shared.lock();
         loop {
+            if let Some(why) = f.ended.get(&node) {
+                return Err(why.clone());
+            }
             let now = Instant::now();
             let raw = f.raw.get(&node);
             let wake = match after {
@@ -172,9 +245,6 @@ impl Capture {
             match (wake, raw) {
                 (None, Some(raw)) => return raw.rgb(),
                 (Some(at), _) if at > now && now < end => {
-                    if let Some(why) = f.failed.get(&node) {
-                        return Err(why.clone());
-                    }
                     f = cv
                         .wait_timeout(f, at.min(end) - now)
                         .unwrap_or_else(|e| e.into_inner())
@@ -182,9 +252,6 @@ impl Capture {
                 }
                 (_, Some(raw)) => return raw.rgb(),
                 (_, None) => {
-                    if let Some(why) = f.failed.get(&node) {
-                        return Err(why.clone());
-                    }
                     if now >= end {
                         return Err("the desktop has sent no frame of this screen yet".into());
                     }
@@ -196,8 +263,7 @@ impl Capture {
 
     /// The size of the last frame of `node`, if one came.
     pub fn size(&self, node: u32) -> Option<(u32, u32)> {
-        let f = self.frames.0.lock().unwrap_or_else(|e| e.into_inner());
-        f.raw.get(&node).map(|r| (r.width, r.height))
+        self.shared.lock().raw.get(&node).map(|r| (r.width, r.height))
     }
 }
 
@@ -238,15 +304,43 @@ impl Settle {
 fn run(
     fd: OwnedFd,
     nodes: &[u32],
-    frames: &Arc<(Mutex<Frames>, Condvar)>,
+    shared: &Arc<Shared>,
+    quit: pw::channel::Receiver<()>,
     ready: &std::sync::mpsc::Sender<Result<(), String>>,
 ) -> Result<(), String> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None).map_err(|e| format!("PipeWire: {e}"))?;
+    let quits = mainloop.clone();
+    let _quit = quit.attach(mainloop.loop_(), move |()| quits.quit());
     let context = pw::context::ContextRc::new(&mainloop, None).map_err(|e| format!("PipeWire: {e}"))?;
     let core = context
         .connect_fd_rc(fd, None)
         .map_err(|e| format!("PipeWire's remote: {e}"))?;
+    let (to, all) = (shared.clone(), nodes.to_vec());
+    let _errors = core
+        .add_listener_local()
+        .error(move |id, _seq, res, message| {
+            // The remote itself went, and every stream with it.
+            if id == pw::core::PW_ID_CORE && res == -rustix::io::Errno::PIPE.raw_os_error() {
+                for &node in &all {
+                    to.end(node, &format!("PipeWire went: {message}"));
+                }
+            }
+        })
+        .register();
+    // To a stream, its node's going looks the same as a screen that does not change. The registry tells it.
+    let registry = core
+        .get_registry_rc()
+        .map_err(|e| format!("PipeWire's registry: {e}"))?;
+    let (to, all) = (shared.clone(), nodes.to_vec());
+    let _removed = registry
+        .add_listener_local()
+        .global_remove(move |id| {
+            if all.contains(&id) {
+                to.end(id, "the desktop ended it");
+            }
+        })
+        .register();
     let mut keep = Vec::new();
     for &node in nodes {
         let stream = pw::stream::StreamRc::new(
@@ -259,18 +353,13 @@ fn run(
             },
         )
         .map_err(|e| format!("PipeWire's stream: {e}"))?;
-        let to = frames.clone();
-        let failed_to = frames.clone();
+        let to = shared.clone();
+        let failed_to = shared.clone();
         let listener = stream
             .add_local_listener_with_user_data(VideoInfoRaw::default())
             .state_changed(move |_, _, _, new| {
                 if let pw::stream::StreamState::Error(why) = new {
-                    let (lock, cv) = &*failed_to;
-                    lock.lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .failed
-                        .insert(node, format!("the screen's stream failed: {why}"));
-                    cv.notify_all();
+                    failed_to.end(node, &format!("it failed: {why}"));
                 }
             })
             .param_changed(|_, info, id, param| {
@@ -313,11 +402,7 @@ fn run(
                     data: bytes[offset..end].to_vec(),
                     came: Instant::now(),
                 };
-                let (lock, cv) = &*to;
-                let mut f = lock.lock().unwrap_or_else(|e| e.into_inner());
-                f.failed.remove(&node);
-                f.raw.insert(node, raw);
-                cv.notify_all();
+                to.put(node, raw);
             })
             .register()
             .map_err(|e| format!("PipeWire's stream: {e}"))?;
@@ -331,7 +416,8 @@ fn run(
                 &mut params,
             )
             .map_err(|e| format!("PipeWire: cannot connect to the screen's stream {node}: {e}"))?;
-        keep.push((stream, listener));
+        // Dropped in this order: a listener is part of its stream.
+        keep.push((listener, stream));
     }
     let _ = ready.send(Ok(()));
     mainloop.run();

@@ -101,6 +101,11 @@ Xvfb を入れられない機械では、Xvfb の入ったコンテナー（`ubu
 
 `senju/tests/wayland.rs` は、Wayland の画面で gasho-senju を実際に動かし、デスクトップの同意を待つこと（同意の前は `needsHuman` で命令を断る）、全画面の試験の窓を撮り、押し、ASCII の字を打ち、日本語を貼って元のクリップボードに戻すこと、止めるキーをデスクトップに頼めて（記録に `the stop key is ...`）、命令からは押せず、外から押すと止まり、もう一度押すとまた動くこと、restore token で次の起動から聞かれずに戻ることを確かめます。止めるキーは、gasho-senju のセッションではなく、試験が自分で開く RemoteDesktop のセッション（キーボードだけ）から、人のキーボードのように押します。Gasho サーバーは仮のもの（`testhub/`）です。
 
+動いているあいだにデスクトップが変わったときのことも確かめます。
+
+- 画面の構成が変わると（GNOME は向き、KDE は拡大率）、変わったあとの大きさの、今の絵が返り、変わったあとの座標で押すと届くこと。restore token が使えないと、人を待つこと
+- GNOME がロックでセッションを閉じると、人を待ち、解けると、また命令が通ること。ロックされていないのにセッションが閉じると、止まること（この 2 つは GNOME だけ）
+
 この試験は画面に入力を送るので、`GASHO_SENJU_TEST_WAYLAND` で名前を挙げた Wayland の画面でだけ動き、`WAYLAND_DISPLAY` の画面では動きません。名前が無いときは飛ばします。CI は `GASHO_SENJU_REQUIRE_WAYLAND=1` を付けるので、飛ばさずに落ちます。
 
 CI の `test (linux-wayland-gnome)`・`test (linux-wayland-kde)` が、下のコンテナーの画面でこの試験を流します。手元で流すのは、利用者が頼んだときと、GitHub Actions が使えないときだけです（上の「手元で確かめる」）。
@@ -112,6 +117,9 @@ GNOME の画面は、次のように立てます。どれも試験の画面の�
 - gnome-shell は、セッションを systemd-logind に問います。そのため、試験の画面に自分の system bus（サービスを起動しない設定）を立て、logind を python3-dbusmock の仮のもの（`--template logind`）にします
 - GNOME の GlobalShortcuts のポータルは、組み合わせを人に聞く窓を GNOME 設定（`org.gnome.Settings.GlobalShortcutsProvider`）に頼みます。試験の画面では、`wayland/tests/shortcuts-provider.py` が GNOME 設定のかわりに答え、頼まれた組み合わせを人が許した形で返します。セッションの bus は、GNOME 設定のかわりにこれを起動します（`$XDG_DATA_HOME/dbus-1/services` の .service）
 - gnome-shell は、立ち上がると overview を開きます。`desktop.sh` が、それが開いてから閉じ（`org.gnome.Shell` の `OverviewActive`）、試験の窓が画面に出るようにします。root で動くので出る知らせの帯は、試験の画面の設定（`GSETTINGS_BACKEND=keyfile`）で出さないようにします
+- `gnome-shell --headless` は、ロックの画面を持ちません。ロックのときに gnome-shell がする「画面の共有を禁じる」ことは、試験が `org.gnome.Shell.Eval` で頼みます（そのために `--unsafe-mode` を付けます）。ロックされているかの問い（`org.gnome.ScreenSaver`）には、`wayland/tests/screensaver.py` が答えます
+
+KDE の画面の拡大率は、試験が `kscreen-doctor` で変えます。どの試験も同じ 1 つの画面を使うので、`desktop.sh` は `RUST_TEST_THREADS=1` を付けて、1 つずつ流します。
 
 止めるキーの組み合わせを使わせてよいかの、実機での問い（GNOME は GNOME 設定の窓、KDE はシステム設定のショートカットの画面）は、この試験では確かめません。実機で確かめます（PR の「実機での確かめ方」）。KDE の画面には、システム設定が無いので、問いの画面は開きません。
 

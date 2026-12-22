@@ -291,7 +291,8 @@ jobs:
   # them even when they fail, as when each was a job of its own, and each fails as a step of its own.
   #
   # Not on a draft pull request (4rtofl/Gasho.Epic#1435). GitHub counts a skipped job as a success of the check of its
-  # name, so there it has another name: darwin-arm64 is on a commit only when the job ran.
+  # name, so there it has another name: darwin-arm64 is on a commit only when the job ran. (GitHub does not evaluate the
+  # name of a skipped job: the check of a draft is named by the text of the expression below.)
   darwin:
     name: ${{ github.event.pull_request.draft && 'darwin (skipped on a draft)' || 'darwin-arm64' }}
     if: ${{ !github.event.pull_request.draft }}

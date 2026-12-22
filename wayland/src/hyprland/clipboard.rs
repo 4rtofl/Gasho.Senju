@@ -69,6 +69,11 @@ pub struct Clipboard {
 impl Clipboard {
     pub fn open() -> Result<Clipboard, String> {
         let conn = Connection::connect_to_env().map_err(|e| format!("cannot connect to the Wayland display: {e}"))?;
+        Clipboard::on(conn)
+    }
+
+    /// The clipboard of the display `conn` is connected to.
+    pub fn on(conn: Connection) -> Result<Clipboard, String> {
         let (wake_rx, wake) = rustix::pipe::pipe().map_err(|e| e.to_string())?;
         let (jobs, rx) = mpsc::channel();
         let mut client = Client::new(conn)?;

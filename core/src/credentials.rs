@@ -193,8 +193,28 @@ pub fn move_server(file: &Path, device_id: &str, server: &str) -> Result<(), Str
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// The certificate of the tests' own https server (127.0.0.1 and localhost, until 2126), in DER: hub/tests.rs has
+    /// its key.
+    pub(crate) const CERTIFICATE: &str = "\
+        MIIBvjCCAWSgAwIBAgIUH/XWypHPdmQQsh62LCp7yxO+MWwwCgYIKoZIzj0EAwIwHDEaMBgGA1UEAwwRZ2FzaG8tc2VuanUgdGVz\
+        dHMwIBcNMjYxMjIyMTM0OTQ3WhgPMjEyNjExMjgxMzQ5NDdaMBwxGjAYBgNVBAMMEWdhc2hvLXNlbmp1IHRlc3RzMFkwEwYHKoZI\
+        zj0CAQYIKoZIzj0DAQcDQgAE2UhaZAajQNkmPc+7g76agsTbh9ovhCwSVelVK/m1tN/YXolXspIa2rOLdUSFLPVITYh8Nkms0m4c\
+        jvnr2Jzc/aOBgTB/MB0GA1UdDgQWBBQgmr7kbQNb2VNkMF0VhUeki+Z0GjAfBgNVHSMEGDAWgBQgmr7kbQNb2VNkMF0VhUeki+Z0\
+        GjAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwDAYDVR0TAQH/BAIwADATBgNVHSUEDDAKBggrBgEFBQcDATAKBggqhkjOPQQD\
+        AgNIADBFAiEAgBG9xndRma4akQss6GDVWjEjgK0FEByy8hEEfGAkVgECID3kYOTg0ztf3bWyQ3LxlIcd6PnKQLO8HrIewIjuq1TO";
+
+    /// Trusts the tests' own https server.
+    pub(crate) fn trusting() -> ureq::tls::TlsConfig {
+        use base64::Engine;
+        let der = base64::engine::general_purpose::STANDARD.decode(CERTIFICATE).unwrap();
+        let root = ureq::tls::Certificate::from_der(&der).to_owned();
+        ureq::tls::TlsConfig::builder()
+            .root_certs(ureq::tls::RootCerts::new_with_certs(&[root]))
+            .build()
+    }
 
     #[test]
     fn urls_are_made_as_gasho_daemon_makes_them() {
@@ -204,6 +224,91 @@ mod tests {
         assert!(origin("h:7740").is_err());
         assert_eq!(senju_url("http://h:7740").unwrap(), "ws://h:7740/ws/senju");
         assert_eq!(senju_url("https://h").unwrap(), "wss://h/ws/senju");
+    }
+
+    #[test]
+    fn it_goes_by_itself_to_the_same_host_and_from_http_to_https_only() {
+        let goes = |from: &str, to: &str| may_go(&origin(from).unwrap(), &origin(to).unwrap()).is_ok();
+        // Another port of the same host.
+        assert!(goes("http://h:7740", "http://h:7742"));
+        assert!(goes("http://h:7740", "http://H"));
+        assert!(goes("https://h", "https://h:7742"));
+        assert!(goes("http://192.168.1.10:7740", "http://192.168.1.10:7742"));
+        assert!(goes("http://[fd00::1]:7740", "http://[fd00::1]:7742"));
+        assert!(goes("http://[fd00::1]", "http://[fd00::1]:7742"));
+        // From http to https, not back.
+        assert!(goes("http://h:7740", "https://h"));
+        assert!(!goes("https://h", "http://h"));
+        assert!(!goes("https://h:7740", "http://h:7742"));
+        // Another host.
+        assert!(!goes("http://h:7740", "http://other:7742"));
+        assert!(!goes("http://h:7740", "https://other"));
+        assert!(!goes("http://h:7740", "http://h.other:7742"));
+        assert!(!goes("http://192.168.1.10:7740", "http://192.168.1.11:7740"));
+        assert!(!goes("http://[fd00::1]:7740", "http://[fd00::2]:7740"));
+        assert!(!goes("http://h:7740", "http://h:7742.other"));
+        // A user name.
+        assert!(!goes("http://h:7740", "http://user@h:7742"));
+        assert!(!goes("http://h:7740", "http://user:pass@h:7742"));
+        assert!(!goes("http://h:7740", "http://h:7742@other"));
+        // A registration that has one already stays as it is, and goes on.
+        assert!(goes("http://user@h:7740", "http://user@h:7740"));
+        assert!(goes("http://user@h:7740", "http://h:7742"));
+    }
+
+    #[test]
+    fn a_redirect_leads_where_its_location_says() {
+        let to = |location: &str| redirected("https://h:1", "/.well-known/gasho-hub", location);
+        let at = |base: &str, path: &str| -> Result<(String, String), String> { Ok((base.into(), path.into())) };
+        assert_eq!(to("http://Other:2/a?b#c"), at("http://other:2", "/a?b"));
+        assert_eq!(to("https://h"), at("https://h", "/"));
+        assert_eq!(to("https://h?b"), at("https://h", "/?b"));
+        assert_eq!(to("//other/a"), at("https://other", "/a"));
+        assert_eq!(to("/a/b"), at("https://h:1", "/a/b"));
+        assert_eq!(to("a"), at("https://h:1", "/.well-known/a"));
+        assert!(to("ftp://h/a").is_err());
+        assert!(to("https:///a").is_err());
+    }
+
+    #[test]
+    fn plain_http_is_warned_of_except_to_this_machine_and_tailscale() {
+        for quiet in [
+            "https://hub.example",
+            "https://192.168.1.10:7742",
+            "http://localhost:7742",
+            "http://gasho.localhost:7742",
+            "http://127.0.0.1:7742",
+            "http://127.1.2.3",
+            "http://[::1]:7742",
+            "http://[::ffff:127.0.0.1]:7742",
+            "http://100.64.0.1:7742",
+            "http://100.127.255.254:7742",
+            "http://[fd7a:115c:a1e0::1]:7742",
+            "http://desk.tail1234.ts.net:7742",
+            "http://desk.tail1234.ts.net.:7742",
+        ] {
+            assert_eq!(http_warning(quiet), None, "{quiet}");
+        }
+        for warned in [
+            "http://192.168.1.10:7742",
+            "http://10.0.0.1:7742",
+            "http://172.16.0.1",
+            "http://203.0.113.1:7742",
+            "http://100.63.255.255:7742",
+            "http://100.128.0.1:7742",
+            "http://[fd00::1]:7742",
+            "http://[2001:db8::1]:7742",
+            "http://desk:7742",
+            "http://desk.local:7742",
+            "http://hub.example",
+            "http://localhost.example:7742",
+            "http://tail.ts.net.example:7742",
+        ] {
+            assert!(http_warning(warned).is_some(), "{warned}");
+        }
+        // A password in the URL is not told.
+        let told = http_warning("http://user:pass@desk:7742").unwrap();
+        assert!(told.contains("http://desk") && !told.contains("pass"), "{told}");
     }
 
     #[test]

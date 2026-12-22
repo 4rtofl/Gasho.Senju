@@ -57,12 +57,15 @@ interface Made {
   log: string;
 }
 
+/** What each program made up here does first: it writes down that it was given the code (GASHO_SENJU_CODE), if so. */
+const noteCode = (log: string, name: string) => `[ -z "\${GASHO_SENJU_CODE+set}" ] || echo "${name} $GASHO_SENJU_CODE" >> "${log}.code"`;
+
 /** The programs install.sh may run, put first in PATH: they write down how they were run, in `log`. */
 function fakeTools(dir: string, machine: string, log: string): string {
   const bin = path.join(dir, "bin");
   fs.mkdirSync(bin);
   const [os_, arch] = UNAME[machine]!.split(" ");
-  const tool = (name: string, body: string) => fs.writeFileSync(path.join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  const tool = (name: string, body: string) => fs.writeFileSync(path.join(bin, name), `#!/bin/sh\n${noteCode(log, name)}\n${body}\n`, { mode: 0o755 });
   tool("uname", `case "$1" in -s) echo ${os_} ;; -m) echo ${arch} ;; *) echo ${os_} ;; esac`);
   tool("open", `echo "open $*" >> "${log}"`);
   tool("pkill", `echo "pkill $*" >> "${log}"`);
@@ -73,12 +76,17 @@ function fakeTools(dir: string, machine: string, log: string): string {
   return bin;
 }
 
-/** A gasho-senju that writes down how it was run; register writes the registration where gasho-senju keeps it. */
+/**
+ * A gasho-senju that writes down how it was run; register takes the code from --code, else from GASHO_SENJU_CODE, and
+ * writes the registration where gasho-senju keeps it.
+ */
 function fakeSenju(log: string, o: { registerExit?: number; versionExit?: number }): string {
   return `#!/bin/sh
+${noteCode(log, "gasho-senju $1")}
 echo "gasho-senju $*" >> "${log}"
 case "$1" in
   register)
+    case " $* " in *" --code "*) ;; *) [ -n "\${GASHO_SENJU_CODE:-}" ] || { echo "gasho-senju: register needs a code" >&2; exit 1; } ;; esac
     [ ${o.registerExit ?? 0} = 0 ] || { echo "gasho-senju: the Gasho server refused the code" >&2; exit ${o.registerExit}; }
     mkdir -p "$HOME/.config/gasho" && echo '{"server":"x","deviceId":"d","token":"t","name":"n"}' > "$HOME/.config/gasho/senju.json" ;;
   version)
@@ -125,7 +133,7 @@ function runScript(m: Made, machine: string, args: string[], o: { desktop?: bool
   const bin = fs.existsSync(path.join(m.dir, "bin")) ? path.join(m.dir, "bin") : fakeTools(m.dir, machine, m.log);
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) {
-    if (v !== undefined && !/^(DISPLAY|WAYLAND_DISPLAY|XDG_CONFIG_HOME|GASHO_SENJU_CONFIG)$/.test(k)) env[k] = v;
+    if (v !== undefined && !/^(DISPLAY|WAYLAND_DISPLAY|XDG_CONFIG_HOME|GASHO_SENJU_CONFIG|GASHO_SENJU_CODE)$/.test(k)) env[k] = v;
   }
   Object.assign(env, {
     PATH: `${bin}:${process.env.PATH}`,
@@ -141,6 +149,11 @@ function runScript(m: Made, machine: string, args: string[], o: { desktop?: bool
 
 function ran(m: Made): string[] {
   return fs.existsSync(m.log) ? fs.readFileSync(m.log, "utf8").split("\n").filter(Boolean) : [];
+}
+
+/** The programs that were given the code in GASHO_SENJU_CODE, and the code: "<program> <code>". */
+function givenCode(m: Made): string[] {
+  return fs.existsSync(`${m.log}.code`) ? fs.readFileSync(`${m.log}.code`, "utf8").split("\n").filter(Boolean) : [];
 }
 
 /** Waits for gasho-senju started in the background to write down that it ran. */
@@ -165,10 +178,11 @@ test("on Linux, install.sh checks the release, registers it, puts it in ~/.local
   const lines = await ranEventually(m, "gasho-senju run");
   assert.deepEqual(lines, [
     "gasho-senju version",
-    "gasho-senju register --server http://gasho:7740 --code ABCD-1234 --name my desk",
+    "gasho-senju register --server http://gasho:7740 --name my desk",
     "pkill -x gasho-senju",
     "gasho-senju run",
   ]);
+  assert.deepEqual(givenCode(m), ["gasho-senju register ABCD-1234"]);
   assert.match(r.stdout, /started gasho-senju/);
   // The temporary folder is gone.
   assert.deepEqual(fs.readdirSync(path.join(m.dir, "tmp")), []);
@@ -190,7 +204,8 @@ test("on macOS, install.sh puts Gasho Senju.app in /Applications, registers it, 
   assert.match(r.stdout, /downloading gasho-senju 1\.0\.0 for darwin-arm64 from file:\/\/.*\/1\.0\.0\/gasho-senju-darwin-arm64\.zip/);
   const app = path.join(m.apps, APP);
   assert.ok(fs.statSync(path.join(app, "Contents/MacOS/gasho-senju")).mode & 0o100);
-  assert.deepEqual(ran(m), ["gasho-senju register --server http://gasho:7740 --code ABCD-1234", "pkill -x gasho-senju", `open -a ${app}`]);
+  assert.deepEqual(ran(m), ["gasho-senju register --server http://gasho:7740", "pkill -x gasho-senju", `open -a ${app}`]);
+  assert.deepEqual(givenCode(m), ["gasho-senju register ABCD-1234"]);
   const agent = fs.readFileSync(path.join(m.home, "Library/LaunchAgents/org.4rtofl.gasho-senju.login.plist"), "utf8");
   assert.match(agent, /<key>Label<\/key>\s*<string>org\.4rtofl\.gasho-senju\.login<\/string>/);
   assert.match(agent, new RegExp(`<key>ProgramArguments</key>\\s*<array>\\s*<string>/usr/bin/open</string>\\s*<string>-a</string>\\s*<string>${app}</string>\\s*</array>`));
@@ -209,6 +224,38 @@ test("on macOS, an app there is replaced by the new one", () => {
   assert.ok(!fs.existsSync(path.join(old, "old-file")));
   assert.ok(fs.existsSync(path.join(old, "MacOS/gasho-senju")));
   assert.deepEqual(fs.readdirSync(m.apps), [APP]);
+});
+
+test("GASHO_SENJU_CODE registers without --code: the code is in no argument, and only gasho-senju register is given it", async () => {
+  for (const machine of ["linux-x64", "darwin-arm64"] as const) {
+    const m = makeRelease(machine);
+    const r = runScript(m, machine, ["--server", "http://gasho:7740"], { desktop: true, env: { GASHO_SENJU_CODE: "ABCD-1234" } });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /registered gasho-senju with http:\/\/gasho:7740/, machine);
+    assert.ok(fs.existsSync(path.join(m.home, ".config/gasho/senju.json")), machine);
+    const last = machine === "linux-x64" ? "gasho-senju run" : `open -a ${path.join(m.apps, APP)}`;
+    const lines = await ranEventually(m, last);
+    assert.ok(lines.includes("gasho-senju register --server http://gasho:7740"), lines.join("\n"));
+    assert.ok(lines.includes(last), lines.join("\n"));
+    assert.ok(!lines.some((l) => l.includes("ABCD-1234")), lines.join("\n"));
+    assert.deepEqual(givenCode(m), ["gasho-senju register ABCD-1234"], machine);
+  }
+});
+
+test("--code is used rather than GASHO_SENJU_CODE", () => {
+  const m = makeRelease("linux-x64");
+  const r = runScript(m, "linux-x64", REGISTER, { env: { GASHO_SENJU_CODE: "WXYZ-9876" } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(givenCode(m), ["gasho-senju register ABCD-1234"]);
+});
+
+test("GASHO_SENJU_CODE without --server is refused before anything is downloaded, as --code is", () => {
+  const m = makeRelease("linux-x64");
+  const r = runScript(m, "linux-x64", [], { env: { GASHO_SENJU_CODE: "ABCD-1234" } });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /give both --server and .*GASHO_SENJU_CODE/);
+  assert.doesNotMatch(r.stdout, /downloading/);
+  assert.deepEqual(ran(m), []);
 });
 
 test("without --server and --code, install.sh updates a gasho-senju registered before, and refuses one never registered", async () => {

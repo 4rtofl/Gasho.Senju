@@ -24,3 +24,5 @@ ureq.workspace = true
 [dev-dependencies]
 gasho-senju-testhub = { path = "../testhub" }
 tempfile = "3"
+# The https server of the tests: the one tokio-tungstenite uses.
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }

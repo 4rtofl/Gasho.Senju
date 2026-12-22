@@ -458,4 +458,90 @@ pub(crate) mod tests {
         assert!(move_server(&file, "d2", "http://x").is_err());
         assert!(load_credentials(&dir.path().join("none.json")).is_err());
     }
+
+    fn registration(server: &str) -> Credentials {
+        Credentials {
+            server: server.into(),
+            device_id: "d1".into(),
+            token: "t".into(),
+            name: "desk".into(),
+        }
+    }
+
+    /// The names of the files in `dir`.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The Gasho server's URL changes in a process that may write nothing into a file (`ulimit -f 0`): the write fails,
+    /// as on a full disk, or, where SIGXFSZ is not ignored, the process ends there.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_that_fails_or_ends_on_the_way_leaves_the_registration_before() {
+        const MOVES: &str = "GASHO_SENJU_TEST_MOVES";
+        if let Some(file) = std::env::var_os(MOVES) {
+            // The process started below.
+            assert!(move_server(Path::new(&file), "d1", "http://h:7742").is_err());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("senju.json");
+        let before = registration("http://h:7740");
+        save_credentials(&file, &before).unwrap();
+        for (ignore, code) in [("trap '' XFSZ; ", Some(0)), ("", None)] {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("{ignore}ulimit -f 0; exec \"$0\" \"$@\""))
+                .arg(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("credentials::tests::a_save_that_fails_or_ends_on_the_way_leaves_the_registration_before")
+                .env(MOVES, &file)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), code, "{out:?}");
+            assert_eq!(load_credentials(&file), Ok(before.clone()));
+            if code.is_some() {
+                assert_eq!(names(dir.path()), ["senju.json"]);
+            }
+        }
+        move_server(&file, "d1", "http://h:7742").unwrap();
+        assert_eq!(load_credentials(&file), Ok(registration("http://h:7742")));
+        assert_eq!(names(dir.path()), ["senju.json"]);
+    }
+
+    #[test]
+    fn a_save_replaces_the_registration_and_what_a_save_before_it_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("senju.json");
+        for f in [&file, &dir.path().join("senju.json.tmp")] {
+            fs::write(f, "x".repeat(4096)).unwrap();
+            #[cfg(unix)]
+            fs::set_permissions(f, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        save_credentials(&file, &registration("http://h:7740")).unwrap();
+        assert_eq!(load_credentials(&file), Ok(registration("http://h:7740")));
+        #[cfg(unix)]
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(names(dir.path()), ["senju.json"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_registration_that_is_a_link_stays_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, kept) = (dir.path().join("senju.json"), dir.path().join("kept.json"));
+        std::os::unix::fs::symlink("kept.json", &file).unwrap();
+        // The file it links to is not there yet, then is.
+        save_credentials(&file, &registration("http://h:7740")).unwrap();
+        assert_eq!(load_credentials(&kept), Ok(registration("http://h:7740")));
+        move_server(&file, "d1", "http://h:7742").unwrap();
+        assert_eq!(load_credentials(&kept), Ok(registration("http://h:7742")));
+        assert!(fs::symlink_metadata(&file).unwrap().is_symlink());
+        assert_eq!(names(dir.path()), ["kept.json", "senju.json"]);
+    }
 }

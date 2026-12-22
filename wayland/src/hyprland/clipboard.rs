@@ -118,6 +118,7 @@ enum Device {
     Wlr(ZwlrDataControlDeviceV1),
 }
 
+#[derive(Clone)]
 enum Offer {
     Ext(ExtDataControlOfferV1),
     Wlr(ZwlrDataControlOfferV1),
@@ -418,28 +419,23 @@ impl Client {
             let sel_id = self.state.selection.as_ref().map(Offer::id);
             return Ok((sel_id, content.clone()));
         }
-        let Some(offer) = self.state.selection.take() else {
+        // The offer stays the selection until the compositor replaces it: after a failure here, the next `put()` must
+        // find the clipboard's contents again, not take it for empty.
+        let Some(offer) = self.state.selection.clone() else {
             return Ok((None, Vec::new()));
         };
         let offer_id = offer.id();
-        let mimes = self.state.offers.remove(&offer_id).unwrap_or_default();
+        let mimes = self.state.offers.get(&offer_id).cloned().unwrap_or_default();
         let mut saved = Vec::new();
         let mut total = 0usize;
         for mime in mimes {
             if mime == "TARGETS" || mime == "MULTIPLE" || mime == "TIMESTAMP" || mime == "SAVE_TARGETS" {
                 continue;
             }
-            let bytes = match self.read_offer(&offer, &mime, KEEP_AT_MOST.saturating_sub(total), deadline) {
-                Ok(b) => b,
-                Err(e) => {
-                    offer.destroy();
-                    return Err(e);
-                }
-            };
+            let bytes = self.read_offer(&offer, &mime, KEEP_AT_MOST.saturating_sub(total), deadline)?;
             total += bytes.len();
             saved.push((mime, bytes));
         }
-        offer.destroy();
         Ok((Some(offer_id), saved))
     }
 
@@ -476,12 +472,9 @@ impl Client {
         if Instant::now() >= expires {
             return Err("clipboard paste request expired before replacing selection".into());
         }
-        // Check if another client replaced the selection while we were saving it.
-        self.queue
-            .dispatch_pending(&mut self.state)
-            .map_err(|e| e.to_string())?;
-        let current_offer_id = self.state.selection.as_ref().map(Offer::id);
-        if orig_offer_id.is_some() && current_offer_id.is_some() && current_offer_id != orig_offer_id {
+        // Check if another client replaced the selection while we were saving it (reading its pipes reads no events).
+        self.queue.roundtrip(&mut self.state).map_err(|e| e.to_string())?;
+        if self.state.selection.as_ref().map(Offer::id) != orig_offer_id {
             return Err("clipboard changed while saving previous contents".into());
         }
         self.saved = Some(saved);

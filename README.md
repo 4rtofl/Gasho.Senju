@@ -174,6 +174,7 @@ ASCII の字（と改行・タブ）は、キーとして送ります。日本�
 
 - クリップボードには、Wayland の wl_data_device で置きます。Wayland では、フォーカスのある窓しかクリップボードを変えられないので、置くときと戻すときに一瞬だけ、1×1 の透明な窓を出してフォーカスを取ります（`wl-copy` と同じ形）。そのあと、フォーカスは前の窓に戻ります
 - ポータルの Clipboard（RemoteDesktop の上のクリップボード）は使いません。KDE Plasma 6.3 には、まだ無いからです
+- 元の中身を 1 つも読めないとき（中身を渡すのが遅いアプリからコピーしたとき、32 MiB より大きいとき）と、読んでいるあいだに人が新しくコピーしたときは、クリップボードを置き換えずに、命令を断ります。貼っているあいだにほかのアプリがクリップボードに置いたものは、元の中身で上書きしません
 - `Ctrl+V` で貼れない所（`Ctrl+Shift+V` で貼る端末など）には、日本語を打てません
 
 ## 使い方（Linux・Hyprland）
@@ -189,7 +190,7 @@ gasho-senju run
 - `HYPRLAND_INSTANCE_SIGNATURE` または `XDG_CURRENT_DESKTOP` に `Hyprland` が含まれていて、`RemoteDesktop` ポータルが無い環境では、自動でこのバックエンドを使います。`--desktop hyprland` で明示指定もできます（従来のポータル実装を強制するときは `--desktop wayland`）
 - 登録（`~/.config/gasho/senju.json`）と記録（`~/.local/state/gasho/senju.jsonl`）の置き場は X11・Wayland と同じです
 - 仮想キーボードには US QWERTY の最小 XKB keymap を渡し、`libxkbcommon` などの追加ライブラリは要りません
-- ASCII の字（と改行・タブ）はキーとして送り、日本語などそれ以外の字を含む文は `ext_data_control_manager_v1`（無ければ `zwlr_data_control_manager_v1`）でクリップボードに置いて `Ctrl+V` で貼り、貼ったあとに元の中身（すべての型、最大 32 MiB）へ戻します。窓を出さず、フォーカスも奪いません。`Ctrl+V` で貼れない端末などには日本語を打てません
+- ASCII の字（と改行・タブ）はキーとして送り、日本語などそれ以外の字を含む文は `ext_data_control_manager_v1`（無ければ `zwlr_data_control_manager_v1`）でクリップボードに置いて `Ctrl+V` で貼り、貼ったあとに元の中身（すべての型、最大 32 MiB）へ戻します。窓を出さず、フォーカスも奪いません。元の中身を読みきれないときと、読んでいるあいだに人が新しくコピーしたときは、置き換えずに命令を断り、貼っているあいだにほかのアプリがクリップボードに置いたものは上書きしません。`Ctrl+V` で貼れない端末などには日本語を打てません
 
 ### Hyprland の安全設計と制約
 

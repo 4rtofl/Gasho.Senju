@@ -32,7 +32,7 @@ macOS と Linux では、下の「[install.sh で入れる](#installsh-で入れ
 ### 使う前に：Gasho の側
 
 1. **Beta 機能 `senju` を On にします。** gasho-senju は Beta 機能「Senju で画面を見て操作する」（ID `senju`）で、Gasho サーバーは、チャネルが Beta で、この機能が On のときだけ、gasho-senju の接続を受けます。Gasho の設定の「Beta を有効にする」を On にし、サイドバーの「Beta 機能」で「Senju で画面を見て操作する」が On になっていることを確かめます（既定で On）。Off のときや Stable のときは、登録も接続も断られ、画面の道具も出ません
-2. **登録のコードを作ります。** Gasho の「端末」の画面の「＋」（「端末を登録」）で、コードを発行します
+2. **登録のコードを作ります。** Gasho の「端末」の画面の「＋」（「端末を登録」）で、コードを発行します。下の install.sh と `gasho-senju register` は、`--code <コード>` のほかに、環境変数 `GASHO_SENJU_CODE` でもコードを受けます（両方あるときは `--code` を使う）
 
 ### install.sh で入れる（macOS・Linux）
 
@@ -51,7 +51,13 @@ install.sh は、最新のリリースのその機械のアーカイブを取り
 | ログインのたびに動かす | LaunchAgent `~/Library/LaunchAgents/org.4rtofl.gasho-senju.login.plist` が `open -a` で開く | XDG の autostart `~/.config/autostart/local.gasho.senju.desktop` をデスクトップが起動する |
 
 - `--name <名前>` で、Gasho の端末の一覧に出す名前を変えられます（省くと、macOS はコンピューターの名前、Linux はホスト名）
-- `--server`・`--code` を省くと、前に登録した gasho-senju（`~/.config/gasho/senju.json`、`GASHO_SENJU_CONFIG`）を、登録はそのままで新しい版に置き換えます。登録が無ければ、何もせずに終わります
+- コードを引数に書かずに渡すときは、`--code` のかわりに `GASHO_SENJU_CODE` を `sh` に付けます。install.sh は、コードを `gasho-senju register` だけに渡します
+
+  ```sh
+  curl -fsSL https://gasho.4rtofl.org/senju/install.sh | GASHO_SENJU_CODE=<コード> sh -s -- --server http://<Gasho サーバー>:7740
+  ```
+
+- `--server` とコードを省くと、前に登録した gasho-senju（`~/.config/gasho/senju.json`、`GASHO_SENJU_CONFIG`）を、登録はそのままで新しい版に置き換えます。登録が無ければ、何もせずに終わります
 - macOS では、初めて開いたときに、画面収録とアクセシビリティの許可を聞かれます。「[macOS の許可](#macos-の許可)」のとおりに許し、メニューバーの印 →「gasho-senju を終わる」で終わらせて、`open -a "Gasho Senju"` でもう一度開きます。`/Applications` に書ける人（Mac の管理者）が流します
 - Linux では、先に PipeWire のライブラリを入れておきます（下の「[Linux](#linux)」の表）。入っていないと、install.sh は何も変えずに終わります。Wayland では、初めての起動で、デスクトップが画面を見せて操作させてよいかを聞きます。Hyprland は XDG の autostart を読まないので、`~/.config/hypr/hyprland.conf` に `exec-once = ~/.local/bin/gasho-senju run` を足します
 - Windows には install.sh がありません。下の「[Windows](#windows)」のとおりに入れます

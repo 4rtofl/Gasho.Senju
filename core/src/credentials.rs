@@ -8,9 +8,11 @@
 //! administrators and the system can read).
 use std::fs;
 use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use gasho_protocol::{DeviceKind, PairRequest, PairResponse};
 use serde::{Deserialize, Serialize};
@@ -151,35 +153,159 @@ pub fn register(server: &str, code: &str, name: &str) -> Result<Credentials, Str
     }
 }
 
-/// Where `server` says the Gasho server now is: its `/.well-known/gasho-hub` answers `{"hub":"http://<host>:7742"}` once
-/// the screen (gasho-web) has taken over its port (4rtofl/Gasho.Epic#4), as gasho-daemon follows it.
-pub fn discover_hub(server: &str) -> Result<String, String> {
-    let base = origin(server)?;
-    let a = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_global(Some(std::time::Duration::from_secs(5)))
-        .build()
-        .new_agent();
-    let mut res = a
-        .get(&format!("{base}/.well-known/gasho-hub"))
-        .header("accept", "application/json")
-        .call()
-        .map_err(|e| format!("fetch failed: {e}"))?;
-    if !res.status().is_success() {
-        return Err(format!("{base}/.well-known/gasho-hub: {}", res.status().as_u16()));
+/// The host of `origin`, without its user name and its port (an IPv6 address in its brackets).
+fn host(origin: &str) -> &str {
+    let authority = origin.split_once("://").map_or(origin, |(_, a)| a);
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    match host.rsplit_once(':') {
+        Some((h, port)) if port.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => host,
     }
-    let text = res
-        .body_mut()
-        .with_config()
-        .limit(64 * 1024)
-        .read_to_string()
-        .map_err(|e| e.to_string())?;
-    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("not JSON: {e}"))?;
-    let hub = v
-        .get("hub")
-        .and_then(|h| h.as_str())
-        .ok_or_else(|| "no hub in the answer".to_string())?;
-    origin(hub)
+}
+
+/// Whether `host` is this machine, or one of Tailscale's (its addresses, and the names of its MagicDNS).
+fn here_or_tailscale(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".ts.net") {
+        return true;
+    }
+    // Tailscale's are in 100.64.0.0/10 and fd7a:115c:a1e0::/48.
+    let v4 = |a: Ipv4Addr| a.is_loopback() || (a.octets()[0] == 100 && (a.octets()[1] & 0xc0) == 64);
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(a)) => v4(a),
+        Ok(IpAddr::V6(a)) => match a.to_ipv4_mapped() {
+            Some(a) => v4(a),
+            None => a.is_loopback() || a.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+        },
+        Err(_) => false,
+    }
+}
+
+/// What to tell the person of a registration with `server` over plain http, unless it is on this machine or at a
+/// Tailscale address: as gasho-daemon tells.
+pub fn http_warning(server: &str) -> Option<String> {
+    let base = origin(server).ok()?;
+    let host = host(&base);
+    if !base.starts_with("http://") || here_or_tailscale(host) {
+        return None;
+    }
+    Some(format!(
+        "http://{host} is not encrypted: use it only on a network you trust. On a machine you take elsewhere, register \
+         with the Gasho server's Tailscale address or an https:// URL"
+    ))
+}
+
+/// Why `discover_hub` gives no URL.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Undiscovered {
+    /// The server did not say.
+    Unsaid(String),
+    /// It pointed where gasho-senju does not go by itself: the person registers it again.
+    NotFollowed(String),
+}
+
+impl From<String> for Undiscovered {
+    fn from(why: String) -> Undiscovered {
+        Undiscovered::Unsaid(why)
+    }
+}
+
+/// Whether gasho-senju goes by itself from the URL `from` to `to` (origins), as gasho-daemon does: to the same host only
+/// (any port), and from http to https but not back. Else, where it was pointed to.
+fn may_go(from: &str, to: &str) -> Result<(), String> {
+    if from == to {
+        Ok(())
+    } else if to.contains('@') {
+        Err("a URL with a user name".into())
+    } else if host(from) != host(to) {
+        Err(format!("another host ({to:?})"))
+    } else if from.starts_with("https://") && !to.starts_with("https://") {
+        Err(format!("http from https ({to:?})"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Where a redirect to `location` leads from the page at `path` of `base`: the origin, and the path with the query.
+fn redirected(base: &str, path: &str, location: &str) -> Result<(String, String), String> {
+    let location = location.split('#').next().unwrap_or("");
+    let (scheme, _) = base.split_once("://").unwrap_or(("http", base));
+    let absolute = if location.starts_with("//") {
+        format!("{scheme}:{location}")
+    } else if location.starts_with('/') {
+        return Ok((base.to_string(), location.to_string()));
+    } else if location.contains("://") {
+        location.to_string()
+    } else {
+        let dir = path.rfind('/').map_or("/", |i| &path[..=i]);
+        return Ok((base.to_string(), format!("{dir}{location}")));
+    };
+    let to = origin(&absolute)?;
+    let (_, rest) = absolute.split_once("://").unwrap_or(("", &absolute));
+    let path = rest.find(['/', '?']).map_or("", |i| &rest[i..]);
+    let slash = if path.starts_with('/') { "" } else { "/" };
+    Ok((to, format!("{slash}{path}")))
+}
+
+/// How long the server has to say where the Gasho server is, with its redirects.
+const DISCOVER: Duration = Duration::from_secs(5);
+const MAX_REDIRECTS: usize = 10;
+
+/// Where `server` says the Gasho server now is: its `/.well-known/gasho-hub` answers `{"hub":"http://<host>:7742"}` once
+/// the screen (gasho-web) has taken over its port (4rtofl/Gasho.Epic#4), as gasho-daemon follows it. Only a URL that
+/// gasho-senju may go to by itself (`may_go`), found through redirects that it may follow as well.
+pub fn discover_hub(server: &str) -> Result<String, Undiscovered> {
+    let registered = origin(server)?;
+    // The redirects are followed here, one by one, where they may be.
+    let config = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0);
+    #[cfg(test)]
+    let config = config.tls_config(tests::trusting());
+    let agent = config.build().new_agent();
+    let end = Instant::now() + DISCOVER;
+    let (mut base, mut path) = (registered.clone(), "/.well-known/gasho-hub".to_string());
+    for _ in 0..=MAX_REDIRECTS {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let mut res = agent
+            .get(&format!("{base}{path}"))
+            .config()
+            .timeout_global(Some(left))
+            .build()
+            .header("accept", "application/json")
+            .call()
+            .map_err(|e| format!("fetch failed: {e}"))?;
+        let location = res.headers().get("location").and_then(|l| l.to_str().ok());
+        if res.status().is_redirection()
+            && let Some(location) = location
+        {
+            let (to, rest) = redirected(&base, &path, location)?;
+            may_go(&base, &to).map_err(Undiscovered::NotFollowed)?;
+            (base, path) = (to, rest);
+            continue;
+        }
+        if !res.status().is_success() {
+            return Err(format!("{base}{path}: {}", res.status().as_u16()).into());
+        }
+        let text = res
+            .body_mut()
+            .with_config()
+            .limit(64 * 1024)
+            .read_to_string()
+            .map_err(|e| e.to_string())?;
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("not JSON: {e}"))?;
+        let hub = v
+            .get("hub")
+            .and_then(|h| h.as_str())
+            .ok_or_else(|| "no hub in the answer".to_string())?;
+        let hub = origin(hub)?;
+        may_go(&registered, &hub).map_err(Undiscovered::NotFollowed)?;
+        return Ok(hub);
+    }
+    Err(format!("{registered}: too many redirects, or too slow").into())
 }
 
 /// Writes `server` into the registration in `file`, keeping the rest, when it still holds `device_id`'s.
@@ -264,7 +390,7 @@ pub(crate) mod tests {
         assert_eq!(to("https://h"), at("https://h", "/"));
         assert_eq!(to("https://h?b"), at("https://h", "/?b"));
         assert_eq!(to("//other/a"), at("https://other", "/a"));
-        assert_eq!(to("/a/b"), at("https://h:1", "/a/b"));
+        assert_eq!(to("/a/b?c=http://d"), at("https://h:1", "/a/b?c=http://d"));
         assert_eq!(to("a"), at("https://h:1", "/.well-known/a"));
         assert!(to("ftp://h/a").is_err());
         assert!(to("https:///a").is_err());

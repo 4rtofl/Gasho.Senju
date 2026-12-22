@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 #[cfg(not(windows))]
 use gasho_senju_core::credentials::{Credentials, load_credentials};
-use gasho_senju_core::credentials::{credentials_path, register, save_credentials};
+use gasho_senju_core::credentials::{credentials_path, http_warning, register, save_credentials};
 #[cfg(not(windows))]
 use gasho_senju_core::hub::{self, Backoff, Connect, End};
 #[cfg(not(windows))]
@@ -118,6 +118,9 @@ fn register_with(args: &[String]) -> Result<(), String> {
     save_credentials(&file, &c).map_err(|e| format!("{}: {e}", file.display()))?;
     println!("registered \"{}\" ({}) with {}", c.name, c.device_id, c.server);
     println!("saved to {}", file.display());
+    if let Some(warning) = http_warning(&c.server) {
+        eprintln!("gasho-senju: {warning}");
+    }
     Ok(())
 }
 

@@ -84,7 +84,7 @@ install.sh は、最新のリリースのその機械のアーカイブを取り
 
 1. `gasho-senju-windows-x64.zip` を展開し、`gasho-senju.exe` を、自分だけが書ける場所（例：`%LOCALAPPDATA%\Programs\gasho-senju\`）に置きます。Visual C++ の再頒布可能パッケージは要りません（C のランタイムを中に入れて組んでいる）
 2. `gasho-senju.exe` は、コードの署名をしていません（Gasho.GPUI と同じ）。そのため、初めて開くときに、Microsoft Defender SmartScreen が「Windows によって PC が保護されました」と出すことがあります。出たら「詳細情報」→「実行」で開きます。この注意は、ブラウザーが付けるダウンロードの印（Mark of the Web）があるときに出るので、PowerShell の `Unblock-File <gasho-senju.exe のパス>` で印を外しても出なくなります。どちらも、取ってきたファイルが本物か（上の `gh attestation verify` と `manifest.json` の SHA-256）を確かめてからにします
-3. `gasho-senju.exe` をダブルクリックします。登録の窓が出るので、Gasho サーバーの URL（`http://<Gasho サーバー>:7740`）と、Gasho の「端末」の画面で作った登録のコードを入れて「登録する」を押します。登録できると、通知領域（タスク バーの右下）に常駐して、Gasho サーバーにつながります。**管理者として開きません。** 管理者として（UAC で昇格して）開くと、gasho-senju は理由を窓で出して終わります
+3. `gasho-senju.exe` をダブルクリックします。登録のウィンドウが出るので、Gasho サーバーの URL（`http://<Gasho サーバー>:7740`）と、Gasho の「端末」の画面で作った登録のコードを入れて「登録する」を押します。登録できると、通知領域（タスク バーの右下）に常駐して、Gasho サーバーにつながります。**管理者として開きません。** 管理者として（UAC で昇格して）開くと、gasho-senju は理由を窓で出して終わります
 4. ログオンのたびに動かすには、通知領域の gasho-senju のアイコンのメニューで「ログオン時に起動する」をオンにします（下の「[使い方（Windows）](#使い方windows)」）
 
 ### Linux
@@ -207,10 +207,11 @@ Windows 10 1703 以降・Windows 11 で動きます。サービスにはせず�
 
 `gasho-senju.exe` をダブルクリックすると、コンソールの窓は出さずに、通知領域に常駐します。
 
-- 登録が無ければ、先に「gasho-senju を登録する」の窓を出します。欄は「Gasho サーバーの URL」「登録のコード」「名前」（既定はコンピューターの名前）です。登録できないときは、窓の中に理由を出し、窓は開いたままです。「やめる」で閉じると、gasho-senju は終わります
+- 登録が無ければ、先に「gasho-senju を登録する」のウィンドウを出します。欄は「Gasho サーバーの URL」「登録のコード」「名前」（既定はコンピューターの名前）です。Tab で欄とボタンを移り、Enter で登録し、Esc でやめます。登録できないときは、ウィンドウの中に理由を出し、入れた内容を残したまま、もう一度登録できます。「やめる」で閉じると、gasho-senju は終わります
+- 登録のウィンドウは、Gasho のほかの画面と同じ [EGPUI](https://github.com/4rtofl/EGPUI) で描き、同じ `gasho-senju.exe` の別のプロセスで動きます。このプロセスが落ちても、常駐している gasho-senju（止めるキー、Gasho サーバーとの接続）はそのまま動きます。画面を描けないなどでウィンドウを開けないときは、理由と、コマンド（下の `gasho-senju.exe register`）での登録方法を知らせます
 - 登録があれば、そのまま常駐して Gasho サーバーにつながります
 - gasho-senju は、1 つの登録につき、この機械で 1 つだけ動きます（リモート デスクトップなど、ほかのセッションも含めて）。もう動いているときに開くと、2 つ目は動かず、動いている方が「gasho-senju はもう動いています」と通知で知らせます。同じ登録で 2 つつなぐと、Gasho サーバーが片方を置き換えるからです
-- 常駐のあいだに、Gasho サーバーが「この登録を知らない」と答えたときは、通知で知らせて、登録の窓をもう一度出します。ほかの所で同じ登録の gasho-senju がつながって置き換えられたときは、通知で知らせて、つながらないまま待ちます。メニューの「つなぎ直す」で、またつなぎます
+- 常駐のあいだに、Gasho サーバーが「この登録を知らない」と答えたときは、通知で知らせて、登録のウィンドウをもう一度出します。ほかの所で同じ登録の gasho-senju がつながって置き換えられたときは、通知で知らせて、つながらないまま待ちます。メニューの「つなぎ直す」で、またつなぎます
 - Windows 11 では、新しいアイコンは「隠れているインジケーター」（`^`）に入ります。設定の「個人用設定」→「タスク バー」→「その他のシステム トレイ アイコン」で gasho-senju をオンにすると、いつも見えます
 
 ### 通知領域のアイコンとメニュー
@@ -227,7 +228,7 @@ Windows 10 1703 以降・Windows 11 で動きます。サービスにはせず�
 - 「ログを書く」：受けた命令と答えの記録（下の「ファイル」）を書くかどうかです
 - 「ログオン時に起動する」：オンにすると、`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` に `Gasho Senju` の名前で、この `gasho-senju.exe` のパスを書きます。管理者の権限は要りません。ログオンのあと、普通の権限で、ダブルクリックしたときと同じように常駐します。exe を別の場所に移したら、移した方でオンにし直します
 - 「つなぎ直す」：ほかの gasho-senju に置き換えられて、つながっていないときだけ出ます
-- 「登録し直す...」：登録の窓を出します。新しい登録のコードで登録できたら、新しい登録でつなぎ直します。できるまでは、今の登録のままです
+- 「登録し直す...」：登録のウィンドウを出します。新しい登録のコードで登録できたら、新しい登録でつなぎ直します。できるまでは、今の登録のままです
 - 「gasho-senju を終わる」
 
 メニューで変えた設定（止めるキー、印、人が触れたら止まる、ログ）は、登録と同じフォルダーの `senju-settings.json`（`%APPDATA%\gasho\senju-settings.json`。`GASHO_SENJU_SETTINGS` で変えられる）に残し、次の起動でも使います。「ログオン時に起動する」は、Run の値そのものが設定です。
@@ -396,7 +397,7 @@ node scripts/release.ts plan      # 次に公開する版を見る（gh が要�
 - `core/`：どの OS でも同じところ。Gasho サーバーとのつなぎ（登録・WebSocket・つなぎ直し）、命令、止めるスイッチ、「人の操作が要る」の状態、座標の換算、画像、記録
 - `x11/`：X11 の部品。RandR で画面を、GetImage で撮り、XTest で送り、XInput2 で人の入力を見分ける
 - `wayland/`：Wayland の部品。xdg-desktop-portal の RemoteDesktop と ScreenCast（D-Bus。ashpd）で同意を得て入力を送り、PipeWire で撮り、日本語は wl_data_device のクリップボードから貼る。止めるキーは GlobalShortcuts のポータルに頼む。`wayland/src/hyprland/` に Hyprland 向けのネイティブ Wayland プロトコル実装（screencopy・virtual pointer・virtual keyboard・data-control）を置く。`wayland/tests/` に試験の画面（コンテナーの中の GNOME と KDE）
-- `windows/`：Windows の部品。DXGI Desktop Duplication で撮り、SendInput で送り、低レベルのフックで人の入力を見分ける。止めるキーはホットキー、印は通知領域のアイコンで、そのメニューで設定を変える（`app.rs`・`settings.rs`・`register.rs`・`stop_key.rs`）
+- `windows/`：Windows の部品。DXGI Desktop Duplication で撮り、SendInput で送り、低レベルのフックで人の入力を見分ける。止めるキーはホットキー、印は通知領域のアイコンで、そのメニューで設定を変える（`app.rs`・`settings.rs`・`stop_key.rs`）。登録のウィンドウ（`register.rs`・`theme.rs`）は、egpui と gpui で描く。この 2 つは Windows のものにだけ入り（`scripts/dependencies.test.ts` が確かめる）、exe のマニフェスト（Per-Monitor DPI v2・asInvoker・Common Controls 6）も gpui が埋め込む
 - `macos/`：macOS の部品。ScreenCaptureKit で撮り、CGEventPost で送り、event tap で人の入力と止めるキーを見分ける。印はメニューバー。`macos/scripts/` に .app の組み立て・署名・公証、`macos/ci/` に CI の試験の準備
 - `senju/`：実行ファイル `gasho-senju`
 - `testhub/`：試験のための仮の Gasho サーバー

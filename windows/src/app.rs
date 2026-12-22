@@ -28,7 +28,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-pub use crate::register::{Register, Registering, register_window};
+pub use crate::register::{
+    Ended, Keep, REGISTER_WINDOW, REJECTED, Register, Registering, open_register_window, register_by_command,
+    register_window,
+};
 pub use crate::stop_key::{Apply, stop_key_window};
 use crate::ui::wide;
 

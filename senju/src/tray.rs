@@ -8,8 +8,8 @@
 //!
 //! Opened without arguments (`resident`: a double click, the start at logon), it registers first when it has no
 //! registration, and does not end when the Gasho server turns it away: it tells the person (a notification) and opens
-//! the window to register, or waits for "つなぎ直す". Started as `run`, it ends with the error, as it did; without a
-//! console to tell, the error is shown in a window (main).
+//! the window to register (a process of its own, 4rtofl/Gasho.Epic#1453), or waits for "つなぎ直す". Started as `run`, it
+//! ends with the error, as it did; without a console to tell, the error is shown in a window (main).
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -19,7 +19,7 @@ use gasho_senju_core::credentials::{Credentials, credentials_path, load_credenti
 use gasho_senju_core::hub::{self, Backoff, Connect, End};
 use gasho_senju_core::record::{self, Record};
 use gasho_senju_core::senju::Senju;
-use gasho_senju_windows::app::{self, Registering, Single};
+use gasho_senju_windows::app::{self, Ended, Registering, Single};
 use gasho_senju_windows::settings::{self, Settings};
 use gasho_senju_windows::{Handle, Menu, MenuState, Options as WindowsOptions, Pick, Windows};
 use tokio::sync::mpsc;
@@ -46,7 +46,6 @@ struct Tray {
     log_path: Option<PathBuf>,
     log: AtomicBool,
     registration: PathBuf,
-    credentials: Mutex<Option<Credentials>>,
     /// Why it stopped connecting, for the menu's line: it offers "つなぎ直す" then.
     ended: Mutex<Option<String>>,
     /// A window of the menu's is open (one at a time).
@@ -89,19 +88,23 @@ impl Tray {
         });
     }
 
-    /// The window to register (again): the registration made is connected with.
-    fn open_register(self: &Arc<Self>, why: Option<String>) {
-        self.open(move |me| {
-            let now = me.credentials.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let start = Registering {
-                server: now.as_ref().map(|c| c.server.clone()).unwrap_or_default(),
-                name: now.as_ref().map_or_else(hostname, |c| c.name.clone()),
-                again: now.is_some(),
-                why,
-            };
-            if let Some(c) = app::register_window(start, keeper(me.registration.clone())) {
-                let _ = me.asks.send(Ask::Connect(c));
-            }
+    /// The window to register again, a process of its own: the registration it made is connected with. `rejected`: the
+    /// Gasho server does not know the one there is.
+    fn open_register(self: &Arc<Self>, rejected: bool) {
+        self.open(move |me| match app::open_register_window(rejected) {
+            Ended::Registered => match load_credentials(&me.registration) {
+                Ok(c) => {
+                    let _ = me.asks.send(Ask::Connect(c));
+                }
+                Err(e) => me.tell("新しい登録を読めませんでした", &e, true),
+            },
+            Ended::Closed => {}
+            Ended::Broken => me.tell(
+                "登録のウィンドウが途中で終わりました",
+                "今の登録のまま動いています。登録し直すときは、通知領域のアイコンのメニューの「登録し直す」をもう一度選んでください。",
+                true,
+            ),
+            Ended::NotOpened(why) => app::message_box(&app::register_by_command(&why, true), true),
         });
     }
 
@@ -136,13 +139,30 @@ impl Tray {
     }
 }
 
-/// Exchanges a code for a registration, and keeps it in `file`.
-fn keeper(file: PathBuf) -> app::Register {
-    Arc::new(move |server: &str, code: &str, name: &str| {
-        let c = register(server, code, name)?;
-        save_credentials(&file, &c).map_err(|e| format!("{}: {e}", file.display()))?;
-        Ok(c)
-    })
+/// The process of the window to register (`app::REGISTER_WINDOW`, which `app::open_register_window` starts): registers
+/// with what the person fills in, and keeps the registration in its file. It starts with what the registration there is
+/// says.
+pub(crate) fn register_window(args: &[String]) -> Result<(), String> {
+    let rejected = match args {
+        [] => false,
+        [a] if a == app::REJECTED => true,
+        _ => return Err(format!("{}: unknown arguments", app::REGISTER_WINDOW)),
+    };
+    let file = credentials_path();
+    let now = load_credentials(&file).ok();
+    let start = Registering {
+        server: now.as_ref().map(|c| c.server.clone()).unwrap_or_default(),
+        name: now.as_ref().map_or_else(hostname, |c| c.name.clone()),
+        again: now.is_some(),
+        why: rejected.then(|| {
+            "Gasho サーバーが、この登録を知らないと答えました。新しい登録のコードで登録し直してください。".into()
+        }),
+    };
+    app::register_window(
+        start,
+        Arc::new(register),
+        Box::new(move |c| save_credentials(&file, c).map_err(|e| format!("{}: {e}", file.display()))),
+    )
 }
 
 /// The menu holds the program in an `Arc` of its own: `Menu` is what the Windows part keeps.
@@ -190,7 +210,7 @@ impl Menu for TrayMenu {
                     t.tell("ログオン時の起動を変えられませんでした", &e, true);
                 }
             }
-            Pick::Register => t.open_register(None),
+            Pick::Register => t.open_register(false),
             Pick::Reconnect => {
                 let _ = t.asks.send(Ask::Reconnect);
             }
@@ -223,7 +243,7 @@ pub(crate) fn run(args: &[String], resident: bool, console: bool) -> Result<(), 
             eprintln!("gasho-senju: another one runs already");
             if !told && !console {
                 app::message_box(
-                    "gasho-senju はもう動いています。登録の窓が開いていれば、そちらで登録してください。",
+                    "gasho-senju はもう動いています。登録のウィンドウが開いていれば、そちらで登録してください。",
                     false,
                 );
             }
@@ -255,19 +275,17 @@ pub(crate) fn run(args: &[String], resident: bool, console: bool) -> Result<(), 
 
     let credentials = match load_credentials(&file) {
         Ok(c) => c,
-        Err(_) if resident => {
-            let start = Registering {
-                server: String::new(),
-                name: hostname(),
-                again: false,
-                why: None,
-            };
-            match app::register_window(start, keeper(file.clone())) {
-                Some(c) => c,
-                // The person closed the window.
-                None => return Ok(()),
+        Err(_) if resident => match app::open_register_window(false) {
+            Ended::Registered => load_credentials(&file)?,
+            Ended::Closed => return Ok(()),
+            Ended::Broken => {
+                return Err(
+                    "登録のウィンドウが途中で終わったので、登録できていません。gasho-senju をもう一度開いてください。"
+                        .into(),
+                );
             }
-        }
+            Ended::NotOpened(why) => return Err(app::register_by_command(&why, false)),
+        },
         Err(e) => return Err(e),
     };
 
@@ -279,7 +297,6 @@ pub(crate) fn run(args: &[String], resident: bool, console: bool) -> Result<(), 
         log_path: log_path.clone(),
         log: AtomicBool::new(log_on),
         registration: file.clone(),
-        credentials: Mutex::new(Some(credentials.clone())),
         ended: Mutex::new(None),
         window_open: AtomicBool::new(false),
         asks,
@@ -338,7 +355,6 @@ pub(crate) fn run(args: &[String], resident: bool, console: bool) -> Result<(), 
         let mut credentials = credentials;
         loop {
             *tray.ended.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            *tray.credentials.lock().unwrap_or_else(|e| e.into_inner()) = Some(credentials.clone());
             let connect = Connect {
                 credentials: credentials.clone(),
                 file: Some(file.clone()),
@@ -367,13 +383,10 @@ pub(crate) fn run(args: &[String], resident: bool, console: bool) -> Result<(), 
                     }
                     tray.tell(
                         "Gasho サーバーが、この登録を知りません",
-                        "登録し直してください。登録の窓を開きました。",
+                        "登録し直してください。登録のウィンドウを開きます。",
                         true,
                     );
-                    tray.open_register(Some(
-                        "Gasho サーバーが、この登録を知らないと答えました。新しい登録のコードで登録し直してください。"
-                            .into(),
-                    ));
+                    tray.open_register(true);
                     "Gasho サーバーが登録を知りません"
                 }
                 End::Replaced(why) => {

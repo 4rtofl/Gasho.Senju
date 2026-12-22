@@ -52,8 +52,6 @@ export const SOURCES = [
   "macos/src",
   "macos/scripts",
   "senju/Cargo.toml",
-  "senju/build.rs",
-  "senju/gasho-senju.manifest",
   "senju/src",
   "wayland/Cargo.toml",
   "wayland/src",

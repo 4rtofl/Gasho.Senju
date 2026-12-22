@@ -28,7 +28,7 @@ main のルールセットは、PR に次のチェックを求めます。すべ
 - `clippy (windows-x64)`
 - `test (windows-x64)`（Windows のランナーの画面で、Windows の試験も流す。下の「Windows の試験」）
 - `darwin-arm64`（macOS の lint と試験を 1 つの job で流す。macOS のランナーは少なく、組織のリポジトリで取り合うので、空きを 1 回だけ待つ。試験の step（`cargo test (on the screen)`。macOS のランナーの画面で、macOS の試験も流す。下の「macOS の試験」）のあとに、試験が落ちても `cargo clippy` と `the scripts' syntax` を流し、どれが落ちたかは step に出る。[4rtofl/Gasho.Epic#1165](https://github.com/4rtofl/Gasho.Epic/issues/1165)）
-- `scripts`（`ci.yml`。リリースのスクリプト `scripts/*.ts` と `scripts/install.sh` の試験。`node --test scripts/*.test.ts`）
+- `scripts`（`ci.yml`。リリースのスクリプト `scripts/*.ts` と `scripts/install.sh` の試験と、egpui と gpui が Windows のものにだけ入ることの確かめ（`cargo tree`。組まない）。`node --test scripts/*.test.ts`）
 - `install-worker`（`ci.yml`。`gasho.4rtofl.org/senju/` を返す Worker `infra/install` の試験。`(cd infra/install && npm test)`）
 - `build (linux-x64)`（`build.yml`。すべての PR で、linux-x64 をリリースと同じ形で組む。下の「バイナリを受け取る」）
 - `run (linux-x64, <image>)`（`build.yml`。組んだものを、Ubuntu 22.04・24.04、Debian 12・13、Fedora、Arch Linux のコンテナーで、PipeWire のライブラリだけを入れて起動する）
@@ -44,7 +44,7 @@ PR を出す前に、手元で流すのは次の軽い確かめだけです（[G
 ```sh
 cargo fmt --all --check
 pipx run reuse==6.3.0 lint
-node --test scripts/*.test.ts      # リリースのスクリプトか install.sh を変えたとき（Node.js 24）
+node --test scripts/*.test.ts      # リリースのスクリプトか install.sh か Rust の依存を変えたとき（Node.js 24 と cargo）
 (cd infra/install && npm test)     # infra/install の Worker を変えたとき（Node.js 24）
 ```
 
@@ -134,7 +134,7 @@ CI の `test (linux-wayland-kde)` は、`ubuntu-22.04` のランナーで流し�
 
 `senju/tests/windows.rs` は、Windows の画面で gasho-senju を実際に動かし、最前面の試験の窓を撮り、押し、edit の欄に日本語（と、BMP の外の字）を打ちます。止めるスイッチ（人がマウスに触れたとき・止めるキー）で命令が断られることも確かめます。X11 の試験と同じく、Gasho サーバーは仮のもの（`testhub/`）です。
 
-`senju/tests/windows_tray.rs` は、ダブルクリックしたときの gasho-senju を確かめます。exe が GUI のサブシステムであること、`version`・`help`・`run` の出力がコンソールに出ること、引数なしで開くと登録の窓が出て、登録のあと常駐してつながること、Gasho サーバーが登録を知らないと答えると窓が出直すこと、通知領域のメニュー（仮の右クリックで開き、項目をマウスで押す）で止めるキー・印・人が触れたら止まる・ログ・ログオン時に起動するを変えると `senju-settings.json` と HKCU の Run に残ること、1 つの登録に 2 つ目が動かないこと、です。`windows.rs` が最前面の窓を残すので、別の試験の exe にしています。設定のファイル・Run の値・mutex の決め方は、`windows/` の単体の試験（`settings.rs`・`app.rs`・`stop_key.rs`）でも確かめます。
+`senju/tests/windows_tray.rs` は、ダブルクリックしたときの gasho-senju を確かめます。exe が GUI のサブシステムであること、`version`・`help`・`run` の出力がコンソールに出ること、引数なしで開くと登録のウィンドウ（別のプロセス）が出て、登録のあと常駐してつながること、Gasho サーバーが登録を知らないと答えるとウィンドウが出直すこと、ウィンドウをやめる・外から終わらせる・開けないときも常駐している側が動き続けること、exe のマニフェストが 1 つであること、通知領域のメニュー（仮の右クリックで開き、項目をマウスで押す）で止めるキー・印・人が触れたら止まる・ログ・ログオン時に起動するを変えると `senju-settings.json` と HKCU の Run に残ること、1 つの登録に 2 つ目が動かないこと、です。登録のウィンドウは gpui が描き、子の HWND が無いので、題とプロセスで見つけ、画面へのキーとマウスの入力で動かします。`windows.rs` が最前面の窓を残すので、別の試験の exe にしています。設定のファイル・Run の値・mutex の決め方は、`windows/` の単体の試験（`settings.rs`・`app.rs`・`stop_key.rs`）でも確かめます。
 
 これらの試験は、その機械の画面に入力を送るので、`GASHO_SENJU_TEST_WINDOWS=1` のときだけ動き、無いときは飛ばします。CI の `test (windows-x64)` は、GitHub の Windows のランナーの画面で流します。手元で流すのは、利用者が頼んだときと、GitHub Actions が使えないときだけです（上の「手元で確かめる」）。手元の Windows で流すときは、試験のあいだ（30 秒ほど）マウスとキーボードに触れないでください。触れると、gasho-senju が人の操作とみなして止まり、試験が落ちます。
 

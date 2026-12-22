@@ -362,6 +362,18 @@ fn stderr_is_nowhere() -> bool {
 }
 
 fn main() -> ExitCode {
+    // The window to register, which gasho-senju opens as a process of its own: what it writes goes to that gasho-senju.
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some(gasho_senju_windows::app::REGISTER_WINDOW) {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        return match tray::register_window(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("gasho-senju: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     // Whether anyone sees the standard error: a double click, or the start at logon, has no console.
     #[cfg(windows)]
     let console = gasho_senju_windows::app::attach_console();

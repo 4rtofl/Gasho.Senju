@@ -23,6 +23,7 @@ mod register;
 pub mod settings;
 mod shell;
 mod stop_key;
+mod theme;
 mod ui;
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};

@@ -775,6 +775,8 @@ async fn closed_or_ended_the_window_to_register_changes_nothing_and_gasho_senju_
     // Its stop key works, too.
     person_presses(&[VK_LCONTROL, VK_LMENU, VK_LSHIFT, VIRTUAL_KEY(u16::from(b'S'))]);
     conn.status_until(|s| s["stopped"] == true).await;
+    // (Within a second of the stop, the key does not start it again.)
+    sleep(Duration::from_millis(1200));
     person_presses(&[VK_LCONTROL, VK_LMENU, VK_LSHIFT, VIRTUAL_KEY(u16::from(b'S'))]);
     conn.status_until(|s| s["stopped"] == false).await;
     assert_eq!(hub.hellos().len(), 1);

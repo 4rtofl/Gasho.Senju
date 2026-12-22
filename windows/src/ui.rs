@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-//! Small windows of a few controls (the one to register, the one to choose the stop key), without a resource file: a
-//! window of the system's look (the message font, at the DPI of its screen), with Tab between its controls, Enter for
+//! Small windows of a few controls (the one to choose the stop key), without a resource file: a window of the system's
+//! look (the message font, at the DPI of its screen), with Tab between its controls, Enter for
 //! its default button and Esc for "やめる". Each runs its own message loop, on the thread that opens it.
 use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, SystemParametersInfoForDpi};
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos,
     GetDlgCtrlID, GetDlgItem, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HMENU,
@@ -169,10 +169,6 @@ impl Form {
         let _ = unsafe { InvalidateRect(Some(item), None, true) };
     }
 
-    pub fn enable(&self, id: i32, on: bool) {
-        let _ = unsafe { EnableWindow(self.item(id), on) };
-    }
-
     pub fn focus(&self, id: i32) {
         let _ = unsafe { SetFocus(Some(self.item(id))) };
     }
@@ -180,6 +176,16 @@ impl Form {
     /// Closes the window: its message loop ends.
     pub fn close(&self) {
         let _ = unsafe { DestroyWindow(self.hwnd) };
+    }
+}
+
+/// Brings a window of this process in front, over the other windows even when Windows does not let it in front (opened by
+/// gasho-senju itself, after the Gasho server turned it away): topmost for a moment, then not.
+pub(crate) fn to_front(hwnd: HWND) {
+    unsafe {
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        let _ = SetForegroundWindow(hwnd);
     }
 }
 
@@ -268,11 +274,7 @@ pub(crate) fn run(
         unsafe {
             let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER);
             let _ = ShowWindow(hwnd, SW_SHOW);
-            // Over the other windows even when Windows does not let it in front (opened by gasho-senju itself, after
-            // the Gasho server turned it away): topmost for a moment, then not.
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-            let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-            let _ = SetForegroundWindow(hwnd);
+            to_front(hwnd);
             let _ = SetFocus(Some(s.focus.get()));
         }
     }

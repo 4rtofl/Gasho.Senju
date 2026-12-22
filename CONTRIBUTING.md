@@ -27,7 +27,7 @@ main のルールセットは、PR に次のチェックを求めます。すべ
 - `test (linux-wayland-gnome)`・`test (linux-wayland-kde)`（コンテナーの中の GNOME と KDE の画面で、Wayland の試験を流す。下の「Wayland の試験」）
 - `clippy (windows-x64)`
 - `test (windows-x64)`（Windows のランナーの画面で、Windows の試験も流す。下の「Windows の試験」）
-- `darwin-arm64`（macOS の lint と試験を 1 つの job で流す。macOS のランナーは少なく、組織のリポジトリで取り合うので、空きを 1 回だけ待つ。試験の step（`cargo test (on the screen)`。macOS のランナーの画面で、macOS の試験も流す。下の「macOS の試験」）のあとに、試験が落ちても `cargo clippy` と `the scripts' syntax` を流し、どれが落ちたかは step に出る。[4rtofl/Gasho.Epic#1165](https://github.com/4rtofl/Gasho.Epic/issues/1165)）
+- `darwin-arm64`（macOS の lint と試験を 1 つの job で流す。macOS のランナーは少なく、組織のリポジトリで取り合うので、空きを 1 回だけ待つ。試験の step（`cargo test (on the screen)`。macOS のランナーの画面で、macOS の試験も流す。下の「macOS の試験」）のあとに、試験が落ちても `cargo clippy` と `the scripts' syntax` を流し、どれが落ちたかは step に出る。[4rtofl/Gasho.Epic#1165](https://github.com/4rtofl/Gasho.Epic/issues/1165)。Draft の PR では流れない。下の「手元で確かめる」）
 - `scripts`（`ci.yml`。リリースのスクリプト `scripts/*.ts` と `scripts/install.sh` の試験。`node --test scripts/*.test.ts`）
 - `install-worker`（`ci.yml`。`gasho.4rtofl.org/senju/` を返す Worker `infra/install` の試験。`(cd infra/install && npm test)`）
 - `build (linux-x64)`（`build.yml`。すべての PR で、linux-x64 をリリースと同じ形で組む。下の「バイナリを受け取る」）
@@ -55,7 +55,7 @@ gh pr checks <PR の番号> -R 4rtofl/Gasho.Senju
 gh run view <run の ID> -R 4rtofl/Gasho.Senju --log-failed
 ```
 
-試す前にマージされたくないときは、Draft の PR（`gh pr create --draft`）で CI を回します。sub PR の自動マージは Draft を対象にしませんが、CI の `pull_request` は Draft でも走ります。手元でビルドし、試験を流すのは、利用者が頼んだときと、GitHub Actions が使えないときだけです。下の試験の節の流し方は、そのときのためのものです。
+試す前にマージされたくないときは、Draft の PR（`gh pr create --draft`）で CI を回します。sub PR の自動マージは Draft を対象にしませんが、CI の `pull_request` は Draft でも走ります。ただし、macOS の job（`darwin-arm64` と、`release.yml` の試しの `native (darwin-arm64)`）は、Draft では流れません。Draft を外す（`gh pr ready`）と、push し直さなくても流れます（[4rtofl/Gasho.Epic#1435](https://github.com/4rtofl/Gasho.Epic/issues/1435)）。手元でビルドし、試験を流すのは、利用者が頼んだときと、GitHub Actions が使えないときだけです。下の試験の節の流し方は、そのときのためのものです。
 
 そのとき Linux で組むには、Wayland の部品のために、PipeWire の C ライブラリと clang が要ります（Debian・Ubuntu なら `sudo apt-get install libpipewire-0.3-dev clang libclang-dev`）。入れられない機械では、下の「Wayland の試験」のコンテナーの中で流します。
 
@@ -228,7 +228,7 @@ cp "$pins/ael.pins" .ael/ael.pins
   - いつ外せるか：libspa のクレートが 0.3.48 のヘッダーで組めるように直ったとき、またはリリースが Ubuntu 22.04 を外すとき（そのときは Ubuntu 24.04 か Debian 13 で、差し替えずに組む）。外すときは、`scripts/linux-deps.sh` と、README とこのファイルの、この件の行を消す
   - 確かめ：`build.yml` の `run (linux-x64, <image>)` が、22.04 の素の libpipewire 0.3.48 と、PipeWire 1.x の Ubuntu 24.04・Debian 13 などで起動する。撮る所は CI では確かめられない（CI の Wayland の試験は、コンテナーで別に組んだものを使う）ので、リリースの形のものを Wayland のデスクトップで動かして確かめる
 
-`release.yml` は main に入るまで手で流せないので、`release.yml`・`scripts/`・`macos/scripts/` を変えた PR では、試しとして流れます。3 つの OS で組んで詰め、本当のリリースと同じ確かめをして、Artifact `release` に置きます。権限は読むだけで、タグ・リリース・attestation を作らず、secret も使いません（`Gasho Senju.app` は使い捨ての証明書で署名し、公証しない）。リリースのスクリプトを変えたら、この試しが通ることを PR で確かめます。
+`release.yml` は main に入るまで手で流せないので、`release.yml`・`scripts/`・`macos/scripts/` を変えた PR では、試しとして流れます。3 つの OS で組んで詰め、本当のリリースと同じ確かめをして、Artifact `release` に置きます。Draft の PR では、macOS を除いた 2 つの OS で組んで詰めるだけで、3 つの OS がそろっているかの確かめ（`scripts/check-release.ts`）は、Draft を外したあとに流れます。権限は読むだけで、タグ・リリース・attestation を作らず、secret も使いません（`Gasho Senju.app` は使い捨ての証明書で署名し、公証しない）。リリースのスクリプトを変えたら、この試しが通ることを PR で確かめます。
 
 ```sh
 gh run download <run> -R 4rtofl/Gasho.Senju -n release -D release   # 試しの成果物

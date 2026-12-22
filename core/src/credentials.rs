@@ -8,9 +8,11 @@
 //! administrators and the system can read).
 use std::fs;
 use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use gasho_protocol::{DeviceKind, PairRequest, PairResponse};
 use serde::{Deserialize, Serialize};
@@ -151,35 +153,159 @@ pub fn register(server: &str, code: &str, name: &str) -> Result<Credentials, Str
     }
 }
 
-/// Where `server` says the Gasho server now is: its `/.well-known/gasho-hub` answers `{"hub":"http://<host>:7742"}` once
-/// the screen (gasho-web) has taken over its port (4rtofl/Gasho.Epic#4), as gasho-daemon follows it.
-pub fn discover_hub(server: &str) -> Result<String, String> {
-    let base = origin(server)?;
-    let a = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_global(Some(std::time::Duration::from_secs(5)))
-        .build()
-        .new_agent();
-    let mut res = a
-        .get(&format!("{base}/.well-known/gasho-hub"))
-        .header("accept", "application/json")
-        .call()
-        .map_err(|e| format!("fetch failed: {e}"))?;
-    if !res.status().is_success() {
-        return Err(format!("{base}/.well-known/gasho-hub: {}", res.status().as_u16()));
+/// The host of `origin`, without its user name and its port (an IPv6 address in its brackets).
+fn host(origin: &str) -> &str {
+    let authority = origin.split_once("://").map_or(origin, |(_, a)| a);
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    match host.rsplit_once(':') {
+        Some((h, port)) if port.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => host,
     }
-    let text = res
-        .body_mut()
-        .with_config()
-        .limit(64 * 1024)
-        .read_to_string()
-        .map_err(|e| e.to_string())?;
-    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("not JSON: {e}"))?;
-    let hub = v
-        .get("hub")
-        .and_then(|h| h.as_str())
-        .ok_or_else(|| "no hub in the answer".to_string())?;
-    origin(hub)
+}
+
+/// Whether `host` is this machine, or one of Tailscale's (its addresses, and the names of its MagicDNS).
+fn here_or_tailscale(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".ts.net") {
+        return true;
+    }
+    // Tailscale's are in 100.64.0.0/10 and fd7a:115c:a1e0::/48.
+    let v4 = |a: Ipv4Addr| a.is_loopback() || (a.octets()[0] == 100 && (a.octets()[1] & 0xc0) == 64);
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(a)) => v4(a),
+        Ok(IpAddr::V6(a)) => match a.to_ipv4_mapped() {
+            Some(a) => v4(a),
+            None => a.is_loopback() || a.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+        },
+        Err(_) => false,
+    }
+}
+
+/// What to tell the person of a registration with `server` over plain http, unless it is on this machine or at a
+/// Tailscale address: as gasho-daemon tells.
+pub fn http_warning(server: &str) -> Option<String> {
+    let base = origin(server).ok()?;
+    let host = host(&base);
+    if !base.starts_with("http://") || here_or_tailscale(host) {
+        return None;
+    }
+    Some(format!(
+        "http://{host} is not encrypted: use it only on a network you trust. On a machine you take elsewhere, register \
+         with the Gasho server's Tailscale address or an https:// URL"
+    ))
+}
+
+/// Why `discover_hub` gives no URL.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Undiscovered {
+    /// The server did not say.
+    Unsaid(String),
+    /// It pointed where gasho-senju does not go by itself: the person registers it again.
+    NotFollowed(String),
+}
+
+impl From<String> for Undiscovered {
+    fn from(why: String) -> Undiscovered {
+        Undiscovered::Unsaid(why)
+    }
+}
+
+/// Whether gasho-senju goes by itself from the URL `from` to `to` (origins), as gasho-daemon does: to the same host only
+/// (any port), and from http to https but not back. Else, where it was pointed to.
+fn may_go(from: &str, to: &str) -> Result<(), String> {
+    if from == to {
+        Ok(())
+    } else if to.contains('@') {
+        Err("a URL with a user name".into())
+    } else if host(from) != host(to) {
+        Err(format!("another host ({to:?})"))
+    } else if from.starts_with("https://") && !to.starts_with("https://") {
+        Err(format!("http from https ({to:?})"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Where a redirect to `location` leads from the page at `path` of `base`: the origin, and the path with the query.
+fn redirected(base: &str, path: &str, location: &str) -> Result<(String, String), String> {
+    let location = location.split('#').next().unwrap_or("");
+    let (scheme, _) = base.split_once("://").unwrap_or(("http", base));
+    let absolute = if location.starts_with("//") {
+        format!("{scheme}:{location}")
+    } else if location.starts_with('/') {
+        return Ok((base.to_string(), location.to_string()));
+    } else if location.contains("://") {
+        location.to_string()
+    } else {
+        let dir = path.rfind('/').map_or("/", |i| &path[..=i]);
+        return Ok((base.to_string(), format!("{dir}{location}")));
+    };
+    let to = origin(&absolute)?;
+    let (_, rest) = absolute.split_once("://").unwrap_or(("", &absolute));
+    let path = rest.find(['/', '?']).map_or("", |i| &rest[i..]);
+    let slash = if path.starts_with('/') { "" } else { "/" };
+    Ok((to, format!("{slash}{path}")))
+}
+
+/// How long the server has to say where the Gasho server is, with its redirects.
+const DISCOVER: Duration = Duration::from_secs(5);
+const MAX_REDIRECTS: usize = 10;
+
+/// Where `server` says the Gasho server now is: its `/.well-known/gasho-hub` answers `{"hub":"http://<host>:7742"}` once
+/// the screen (gasho-web) has taken over its port (4rtofl/Gasho.Epic#4), as gasho-daemon follows it. Only a URL that
+/// gasho-senju may go to by itself (`may_go`), found through redirects that it may follow as well.
+pub fn discover_hub(server: &str) -> Result<String, Undiscovered> {
+    let registered = origin(server)?;
+    // The redirects are followed here, one by one, where they may be.
+    let config = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0);
+    #[cfg(test)]
+    let config = config.tls_config(tests::trusting());
+    let agent = config.build().new_agent();
+    let end = Instant::now() + DISCOVER;
+    let (mut base, mut path) = (registered.clone(), "/.well-known/gasho-hub".to_string());
+    for _ in 0..=MAX_REDIRECTS {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let mut res = agent
+            .get(&format!("{base}{path}"))
+            .config()
+            .timeout_global(Some(left))
+            .build()
+            .header("accept", "application/json")
+            .call()
+            .map_err(|e| format!("fetch failed: {e}"))?;
+        let location = res.headers().get("location").and_then(|l| l.to_str().ok());
+        if res.status().is_redirection()
+            && let Some(location) = location
+        {
+            let (to, rest) = redirected(&base, &path, location)?;
+            may_go(&base, &to).map_err(Undiscovered::NotFollowed)?;
+            (base, path) = (to, rest);
+            continue;
+        }
+        if !res.status().is_success() {
+            return Err(format!("{base}{path}: {}", res.status().as_u16()).into());
+        }
+        let text = res
+            .body_mut()
+            .with_config()
+            .limit(64 * 1024)
+            .read_to_string()
+            .map_err(|e| e.to_string())?;
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("not JSON: {e}"))?;
+        let hub = v
+            .get("hub")
+            .and_then(|h| h.as_str())
+            .ok_or_else(|| "no hub in the answer".to_string())?;
+        let hub = origin(hub)?;
+        may_go(&registered, &hub).map_err(Undiscovered::NotFollowed)?;
+        return Ok(hub);
+    }
+    Err(format!("{registered}: too many redirects, or too slow").into())
 }
 
 /// Writes `server` into the registration in `file`, keeping the rest, when it still holds `device_id`'s.
@@ -193,8 +319,28 @@ pub fn move_server(file: &Path, device_id: &str, server: &str) -> Result<(), Str
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// The certificate of the tests' own https server (127.0.0.1 and localhost, until 2126), in DER: hub/tests.rs has
+    /// its key.
+    pub(crate) const CERTIFICATE: &str = "\
+        MIIBvjCCAWSgAwIBAgIUH/XWypHPdmQQsh62LCp7yxO+MWwwCgYIKoZIzj0EAwIwHDEaMBgGA1UEAwwRZ2FzaG8tc2VuanUgdGVz\
+        dHMwIBcNMjYxMjIyMTM0OTQ3WhgPMjEyNjExMjgxMzQ5NDdaMBwxGjAYBgNVBAMMEWdhc2hvLXNlbmp1IHRlc3RzMFkwEwYHKoZI\
+        zj0CAQYIKoZIzj0DAQcDQgAE2UhaZAajQNkmPc+7g76agsTbh9ovhCwSVelVK/m1tN/YXolXspIa2rOLdUSFLPVITYh8Nkms0m4c\
+        jvnr2Jzc/aOBgTB/MB0GA1UdDgQWBBQgmr7kbQNb2VNkMF0VhUeki+Z0GjAfBgNVHSMEGDAWgBQgmr7kbQNb2VNkMF0VhUeki+Z0\
+        GjAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwDAYDVR0TAQH/BAIwADATBgNVHSUEDDAKBggrBgEFBQcDATAKBggqhkjOPQQD\
+        AgNIADBFAiEAgBG9xndRma4akQss6GDVWjEjgK0FEByy8hEEfGAkVgECID3kYOTg0ztf3bWyQ3LxlIcd6PnKQLO8HrIewIjuq1TO";
+
+    /// Trusts the tests' own https server.
+    pub(crate) fn trusting() -> ureq::tls::TlsConfig {
+        use base64::Engine;
+        let der = base64::engine::general_purpose::STANDARD.decode(CERTIFICATE).unwrap();
+        let root = ureq::tls::Certificate::from_der(&der).to_owned();
+        ureq::tls::TlsConfig::builder()
+            .root_certs(ureq::tls::RootCerts::new_with_certs(&[root]))
+            .build()
+    }
 
     #[test]
     fn urls_are_made_as_gasho_daemon_makes_them() {
@@ -204,6 +350,91 @@ mod tests {
         assert!(origin("h:7740").is_err());
         assert_eq!(senju_url("http://h:7740").unwrap(), "ws://h:7740/ws/senju");
         assert_eq!(senju_url("https://h").unwrap(), "wss://h/ws/senju");
+    }
+
+    #[test]
+    fn it_goes_by_itself_to_the_same_host_and_from_http_to_https_only() {
+        let goes = |from: &str, to: &str| may_go(&origin(from).unwrap(), &origin(to).unwrap()).is_ok();
+        // Another port of the same host.
+        assert!(goes("http://h:7740", "http://h:7742"));
+        assert!(goes("http://h:7740", "http://H"));
+        assert!(goes("https://h", "https://h:7742"));
+        assert!(goes("http://192.168.1.10:7740", "http://192.168.1.10:7742"));
+        assert!(goes("http://[fd00::1]:7740", "http://[fd00::1]:7742"));
+        assert!(goes("http://[fd00::1]", "http://[fd00::1]:7742"));
+        // From http to https, not back.
+        assert!(goes("http://h:7740", "https://h"));
+        assert!(!goes("https://h", "http://h"));
+        assert!(!goes("https://h:7740", "http://h:7742"));
+        // Another host.
+        assert!(!goes("http://h:7740", "http://other:7742"));
+        assert!(!goes("http://h:7740", "https://other"));
+        assert!(!goes("http://h:7740", "http://h.other:7742"));
+        assert!(!goes("http://192.168.1.10:7740", "http://192.168.1.11:7740"));
+        assert!(!goes("http://[fd00::1]:7740", "http://[fd00::2]:7740"));
+        assert!(!goes("http://h:7740", "http://h:7742.other"));
+        // A user name.
+        assert!(!goes("http://h:7740", "http://user@h:7742"));
+        assert!(!goes("http://h:7740", "http://user:pass@h:7742"));
+        assert!(!goes("http://h:7740", "http://h:7742@other"));
+        // A registration that has one already stays as it is, and goes on.
+        assert!(goes("http://user@h:7740", "http://user@h:7740"));
+        assert!(goes("http://user@h:7740", "http://h:7742"));
+    }
+
+    #[test]
+    fn a_redirect_leads_where_its_location_says() {
+        let to = |location: &str| redirected("https://h:1", "/.well-known/gasho-hub", location);
+        let at = |base: &str, path: &str| -> Result<(String, String), String> { Ok((base.into(), path.into())) };
+        assert_eq!(to("http://Other:2/a?b#c"), at("http://other:2", "/a?b"));
+        assert_eq!(to("https://h"), at("https://h", "/"));
+        assert_eq!(to("https://h?b"), at("https://h", "/?b"));
+        assert_eq!(to("//other/a"), at("https://other", "/a"));
+        assert_eq!(to("/a/b?c=http://d"), at("https://h:1", "/a/b?c=http://d"));
+        assert_eq!(to("a"), at("https://h:1", "/.well-known/a"));
+        assert!(to("ftp://h/a").is_err());
+        assert!(to("https:///a").is_err());
+    }
+
+    #[test]
+    fn plain_http_is_warned_of_except_to_this_machine_and_tailscale() {
+        for quiet in [
+            "https://hub.example",
+            "https://192.168.1.10:7742",
+            "http://localhost:7742",
+            "http://gasho.localhost:7742",
+            "http://127.0.0.1:7742",
+            "http://127.1.2.3",
+            "http://[::1]:7742",
+            "http://[::ffff:127.0.0.1]:7742",
+            "http://100.64.0.1:7742",
+            "http://100.127.255.254:7742",
+            "http://[fd7a:115c:a1e0::1]:7742",
+            "http://desk.tail1234.ts.net:7742",
+            "http://desk.tail1234.ts.net.:7742",
+        ] {
+            assert_eq!(http_warning(quiet), None, "{quiet}");
+        }
+        for warned in [
+            "http://192.168.1.10:7742",
+            "http://10.0.0.1:7742",
+            "http://172.16.0.1",
+            "http://203.0.113.1:7742",
+            "http://100.63.255.255:7742",
+            "http://100.128.0.1:7742",
+            "http://[fd00::1]:7742",
+            "http://[2001:db8::1]:7742",
+            "http://desk:7742",
+            "http://desk.local:7742",
+            "http://hub.example",
+            "http://localhost.example:7742",
+            "http://tail.ts.net.example:7742",
+        ] {
+            assert!(http_warning(warned).is_some(), "{warned}");
+        }
+        // A password in the URL is not told.
+        let told = http_warning("http://user:pass@desk:7742").unwrap();
+        assert!(told.contains("http://desk") && !told.contains("pass"), "{told}");
     }
 
     #[test]

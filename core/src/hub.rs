@@ -5,7 +5,8 @@
 //! The connection to the Gasho server, as gasho-daemon keeps its own (its hub_client.rs): a WebSocket to `/ws/senju`
 //! opened with the device's token (hello), its state once welcomed (status, and again whenever it changes), the
 //! commands done one at a time (screen.request -> screen.result), and connecting again with backoff when it drops.
-//! When the URL opens no WebSocket, `/.well-known/gasho-hub` says where the Gasho server went.
+//! When the URL opens no WebSocket, `/.well-known/gasho-hub` says where the Gasho server went: gasho-senju goes there by
+//! itself on the same host only, and never from https to http; else it tells the person to register it again.
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,7 +20,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
-use crate::credentials::{self, Credentials};
+use crate::credentials::{self, Credentials, Undiscovered};
 use crate::message::{self, Incoming};
 use crate::senju::Senju;
 
@@ -121,6 +122,10 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
             return End::Rejected(e);
         }
     };
+    if let Some(warning) = credentials::http_warning(&server) {
+        log(&warning);
+        senju.record().event("plain http", Some(&warning));
+    }
     let hello = text(&SenjuToHub::Hello {
         device_id: creds.device_id.clone(),
         token: creds.token.clone(),
@@ -132,6 +137,8 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
     let mut conn = 0u64;
     // The Gasho server that `/.well-known/gasho-hub` named, being tried: its URL and its WebSocket's.
     let mut trying: Option<(String, String)> = None;
+    // What the person was told of a URL that is not followed: once, not at every try.
+    let mut told: Option<String> = None;
     loop {
         conn += 1;
         current.store(conn, Ordering::SeqCst);
@@ -156,6 +163,7 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
                                         ready = true;
                                         backoff = wait.first;
                                         disabled = wait.disabled_first;
+                                        told = None;
                                         log(&format!("connected to {target}"));
                                         senju.record().event("connected", Some(&target));
                                         if let Some((found, ws)) = trying.take() {
@@ -245,14 +253,30 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
             let from = server.clone();
             let found = tokio::task::spawn_blocking(move || credentials::discover_hub(&from))
                 .await
-                .unwrap_or_else(|e| Err(e.to_string()));
-            if let Ok(found) = found
-                && let Ok(ws) = credentials::senju_url(&found)
-                && ws != url
-            {
-                log(&format!("{server} says the Gasho server is at {found}"));
-                trying = Some((found, ws));
-                continue;
+                .unwrap_or_else(|e| Err(Undiscovered::Unsaid(e.to_string())));
+            match found {
+                Ok(found) => {
+                    if let Ok(ws) = credentials::senju_url(&found)
+                        && ws != url
+                    {
+                        log(&format!("{server} says the Gasho server is at {found}"));
+                        trying = Some((found, ws));
+                        continue;
+                    }
+                }
+                Err(Undiscovered::NotFollowed(to)) => {
+                    let what = format!(
+                        "{server} points to {to} for the Gasho server, where gasho-senju does not go by itself. If the \
+                         Gasho server moved, register gasho-senju again with its new URL: gasho-senju register --server \
+                         <url> --code <code>"
+                    );
+                    if told.as_ref() != Some(&what) {
+                        log(&what);
+                        senju.record().event("not followed", Some(&what));
+                        told = Some(what);
+                    }
+                }
+                Err(Undiscovered::Unsaid(_)) => {}
             }
         }
         if !named_failed {

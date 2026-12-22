@@ -2,14 +2,21 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
+use base64::Engine;
 use gasho_protocol::SenjuPlatform;
 use gasho_senju_testhub::{Answer, CODE, DEVICE_ID, TOKEN, TestHub};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::rustls::crypto::aws_lc_rs;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 use super::*;
 use crate::credentials::{load_credentials, register, save_credentials};
@@ -66,6 +73,10 @@ impl Platform for Small {
 }
 
 fn senju() -> Arc<Senju> {
+    senju_with(Record::none())
+}
+
+fn senju_with(record: Record) -> Arc<Senju> {
     Senju::start(
         |events| {
             Ok(Small {
@@ -78,7 +89,7 @@ fn senju() -> Arc<Senju> {
             settle_max: Duration::from_millis(20),
             ..Options::default()
         },
-        Record::none(),
+        record,
     )
     .unwrap()
 }
@@ -262,10 +273,13 @@ async fn while_the_beta_feature_is_off_it_tries_again_seldom() {
     assert_eq!(hub.hellos().len(), 3);
 }
 
-/// A gasho-web that took over the Gasho server's port: only `/.well-known/gasho-hub` answers, with where it went.
-async fn fake_web(hub: String) -> String {
+/// A server that answers `/.well-known/gasho-hub` with `head` (the status, and headers of its own) and `body`, and
+/// nothing else: its URL, and how many times it was asked.
+async fn well_known(head: String, body: String) -> (String, Arc<AtomicUsize>) {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
     tokio::spawn(async move {
         while let Ok((mut s, _)) = l.accept().await {
             let mut req = Vec::new();
@@ -277,19 +291,240 @@ async fn fake_web(hub: String) -> String {
                 }
             }
             let line = String::from_utf8_lossy(&req).lines().next().unwrap_or("").to_string();
-            let (status, body) = if line.starts_with("GET /.well-known/gasho-hub ") {
-                ("200 OK", format!(r#"{{"hub":"{hub}"}}"#))
+            let (head, body) = if line.starts_with("GET /.well-known/gasho-hub ") {
+                count.fetch_add(1, Ordering::SeqCst);
+                (head.as_str(), body.as_str())
             } else {
-                ("404 Not Found", r#"{"error":"this is gasho-web"}"#.to_string())
+                ("404 Not Found", r#"{"error":"this is gasho-web"}"#)
             };
             let res = format!(
-                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {head}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
             );
             let _ = s.write_all(res.as_bytes()).await;
         }
     });
-    base
+    (base, asked)
+}
+
+/// A gasho-web that took over the Gasho server's port: only `/.well-known/gasho-hub` answers, with where it went.
+async fn says(hub: &str) -> (String, Arc<AtomicUsize>) {
+    well_known("200 OK".into(), json!({ "hub": hub }).to_string()).await
+}
+
+/// One that sends whoever asks on to `url`'s `/.well-known/gasho-hub`.
+async fn redirects(url: &str) -> (String, Arc<AtomicUsize>) {
+    let head = format!("302 Found\r\nlocation: {url}/.well-known/gasho-hub");
+    well_known(head, String::new()).await
+}
+
+async fn fake_web(hub: String) -> String {
+    says(&hub).await.0
+}
+
+/// The key of `credentials::tests::CERTIFICATE` (PKCS #8 in DER), for the tests' own https server only.
+const KEY: &str = "\
+    MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgQwssDsfqOqcRw37gTxvJ6Lnb/U0sNKqEeaYhGOtweIyhRANCAATZ\
+    SFpkBqNA2SY9z7uDvpqCxNuH2i+ELBJV6VUr+bW039heiVeykhras4t1RIUs9UhNiHw2SazSbhyO+evYnNz9";
+
+/// An https door in front of `plain`, an http server of the test: its URL, and how many connections came to it.
+async fn https(plain: &str) -> (String, Arc<AtomicUsize>) {
+    let der = |s: &str| base64::engine::general_purpose::STANDARD.decode(s).unwrap();
+    let certificate = CertificateDer::from(der(crate::credentials::tests::CERTIFICATE));
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der(KEY)));
+    let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], key)
+        .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let to = plain.strip_prefix("http://").unwrap().to_string();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}", l.local_addr().unwrap());
+    let came = Arc::new(AtomicUsize::new(0));
+    let count = came.clone();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+            let (acceptor, to) = (acceptor.clone(), to.clone());
+            tokio::spawn(async move {
+                let Ok(mut s) = acceptor.accept(s).await else { return };
+                let Ok(mut plain) = TcpStream::connect(&to).await else {
+                    return;
+                };
+                let _ = tokio::io::copy_bidirectional(&mut s, &mut plain).await;
+            });
+        }
+    });
+    (url, came)
+}
+
+/// `url` (http://127.0.0.1:<port>) by another name of the same machine: another host, as URLs go.
+fn by_name(url: &str) -> String {
+    url.replace("127.0.0.1", "localhost")
+}
+
+/// Waits until `f` gives something.
+async fn until<T>(what: &str, f: impl Fn() -> Option<T>) -> T {
+    for _ in 0..1500 {
+        if let Some(v) = f() {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// The details of the events `what` in the record at `log`.
+fn recorded(log: &Path, what: &str) -> Vec<String> {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    text.lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|l| l["event"] == what)
+        .map(|l| l["detail"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+/// Runs gasho-senju registered with `server`, which `asked` counts the questions of and which points to a URL that is
+/// not to be followed, `hub`'s in the end: it stays with its registration, and tells the person (once) to register it
+/// again. What it told.
+async fn stays(server: &str, asked: &AtomicUsize, hub: &TestHub) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let (file, log) = (dir.path().join("senju.json"), dir.path().join("senju.jsonl"));
+    save_credentials(&file, &creds(server)).unwrap();
+    let s = senju_with(Record::at(log.clone()));
+    let run = connect(&s, server, Some(file.clone()));
+    let told = until("what it tells", || recorded(&log, "not followed").pop()).await;
+    // It asks again each time it cannot connect, and still stays.
+    let before = asked.load(Ordering::SeqCst);
+    until("more questions", || {
+        (asked.load(Ordering::SeqCst) >= before + 3).then_some(())
+    })
+    .await;
+    run.abort();
+    assert!(told.contains("register gasho-senju again"), "{told}");
+    assert_eq!(recorded(&log, "not followed").len(), 1);
+    assert_eq!(load_credentials(&file).unwrap(), creds(server));
+    assert_eq!(hub.hellos(), Vec::<serde_json::Value>::new());
+    told
+}
+
+/// Runs gasho-senju registered with `server`, which leads to `hub`: it follows and keeps the URL.
+async fn follows(server: &str, hub: &mut TestHub) {
+    let dir = tempfile::tempdir().unwrap();
+    let (file, log) = (dir.path().join("senju.json"), dir.path().join("senju.jsonl"));
+    save_credentials(&file, &creds(server)).unwrap();
+    let s = senju_with(Record::at(log.clone()));
+    let run = connect(&s, server, Some(file.clone()));
+    let mut conn = hub.next().await;
+    conn.status().await;
+    run.abort();
+    assert_eq!(load_credentials(&file).unwrap(), creds(&hub.url));
+    assert_eq!(recorded(&log, "not followed"), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn to_another_host_it_does_not_go_but_tells_to_register_again() {
+    let hub = TestHub::start(vec![Answer::Welcome], None).await;
+    let there = by_name(&hub.url);
+    let (web, asked) = says(&there).await;
+    let told = stays(&web, &asked, &hub).await;
+    assert!(told.contains(&there), "{told}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn from_https_to_http_it_does_not_go_but_tells_to_register_again() {
+    let hub = TestHub::start(vec![Answer::Welcome], None).await;
+    let (web, asked) = says(&hub.url).await;
+    let (web, _) = https(&web).await;
+    let told = stays(&web, &asked, &hub).await;
+    assert!(told.contains(&hub.url), "{told}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn to_a_url_with_a_user_name_it_does_not_go_but_tells_to_register_again() {
+    let hub = TestHub::start(vec![Answer::Welcome], None).await;
+    let (web, asked) = says(&hub.url.replace("http://", "http://user:pass@")).await;
+    let told = stays(&web, &asked, &hub).await;
+    assert!(!told.contains("pass"), "{told}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_to_another_host_is_not_followed() {
+    let hub = TestHub::start(vec![Answer::Welcome], None).await;
+    let (there, reached) = says(&hub.url).await;
+    let (web, asked) = redirects(&by_name(&there)).await;
+    let told = stays(&web, &asked, &hub).await;
+    assert!(told.contains(&by_name(&there)), "{told}");
+    assert_eq!(reached.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_from_https_to_http_is_not_followed() {
+    let hub = TestHub::start(vec![Answer::Welcome], None).await;
+    let (there, reached) = says(&hub.url).await;
+    let (web, asked) = redirects(&there).await;
+    let (web, _) = https(&web).await;
+    let told = stays(&web, &asked, &hub).await;
+    assert!(told.contains(&there), "{told}");
+    assert_eq!(reached.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_to_another_port_or_to_https_of_the_same_host_is_followed() {
+    let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
+    let (there, _) = says(&hub.url).await;
+    let (web, _) = redirects(&there).await;
+    follows(&web, &mut hub).await;
+    let (web, _) = redirects(&https(&there).await.0).await;
+    follows(&web, &mut hub).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn from_http_to_https_of_the_same_host_it_goes() {
+    let hub = TestHub::start(vec![Answer::Welcome], None).await;
+    let (there, came) = https(&hub.url).await;
+    let (web, _) = says(&there).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (file, log) = (dir.path().join("senju.json"), dir.path().join("senju.jsonl"));
+    save_credentials(&file, &creds(&web)).unwrap();
+    let s = senju_with(Record::at(log.clone()));
+    let run = connect(&s, &web, Some(file.clone()));
+    // It comes to the https door. It is not welcomed there (its WebSocket does not trust the test's certificate), so
+    // the registration is left as it is.
+    until("a connection to the https door", || {
+        (came.load(Ordering::SeqCst) >= 2).then_some(())
+    })
+    .await;
+    run.abort();
+    assert_eq!(recorded(&log, "not followed"), Vec::<String>::new());
+    assert_eq!(load_credentials(&file).unwrap(), creds(&web));
+}
+
+/// 0.0.0.0 is this machine to Linux's connect, though no loopback address: a Gasho server on another machine, to the
+/// warning.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_http_registration_is_warned_of_at_the_start_and_still_connects() {
+    let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
+    let elsewhere = hub.url.replace("127.0.0.1", "0.0.0.0");
+    for (server, warned) in [(elsewhere, 1), (hub.url.clone(), 0)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, log) = (dir.path().join("senju.json"), dir.path().join("senju.jsonl"));
+        save_credentials(&file, &creds(&server)).unwrap();
+        let s = senju_with(Record::at(log.clone()));
+        let run = connect(&s, &server, Some(file.clone()));
+        let mut conn = hub.next().await;
+        conn.status().await;
+        let r = conn.request("r1", json!({ "type": "screenshot" })).await;
+        assert_eq!(r["image"]["width"], 64);
+        run.abort();
+        let told = recorded(&log, "plain http");
+        assert_eq!(told.len(), warned, "{server}: {told:?}");
+        assert!(told.iter().all(|t| t.contains("http://0.0.0.0")), "{told:?}");
+        assert_eq!(load_credentials(&file).unwrap(), creds(&server));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -34,6 +34,18 @@ macOS と Linux では、下の「[install.sh で入れる](#installsh-で入れ
 1. **Beta 機能 `senju` を On にします。** gasho-senju は Beta 機能「Senju で画面を見て操作する」（ID `senju`）で、Gasho サーバーは、チャネルが Beta で、この機能が On のときだけ、gasho-senju の接続を受けます。Gasho の設定の「Beta を有効にする」を On にし、サイドバーの「Beta 機能」で「Senju で画面を見て操作する」が On になっていることを確かめます（既定で On）。Off のときや Stable のときは、登録も接続も断られ、画面の道具も出ません
 2. **登録のコードを作ります。** Gasho の「端末」の画面の「＋」（「端末を登録」）で、コードを発行します。下の install.sh と `gasho-senju register` は、`--code <コード>` のほかに、環境変数 `GASHO_SENJU_CODE` でもコードを受けます（両方あるときは `--code` を使う）
 
+### Gasho サーバーの URL
+
+登録には、Gasho サーバーの URL を渡します。
+
+- `http://` の通信は暗号化されません。`http://` は、同じ機械（`localhost`・`127.0.0.1`・`[::1]`）、Tailscale の住所（`100.64.0.0/10`・`fd7a:115c:a1e0::/48`・`*.ts.net`）、信頼できる網の中だけで使います
+- 外へ持ち出す機械は、Gasho サーバーの Tailscale の住所か、HTTPS の中継の `https://` の URL で登録します
+- 同じ機械と Tailscale のほかの `http://` では、`gasho-senju register` と起動のたびに、注意を標準エラー出力に出します。起動のときの注意は、記録（`senju.jsonl`）にも `plain http` として残します。注意が出ても登録は通り、前からある登録もそのままつながります
+
+つながらないとき、gasho-senju は、登録した URL の `/.well-known/gasho-hub` に、Gasho サーバーの今の URL を聞きます。自動で登録を替えるのは、gasho-daemon と同じく、同じホストの中（ポートの変更）と、`http://` から `https://` への変更だけです。転送（リダイレクト）も、同じ決まりで追います。
+
+ほかのホスト、`https://` から `http://`、利用者名の入った URL には、自動では付いていきません。登録はそのままにして、登録し直しの案内を標準エラー出力と記録（`not followed`）に出します。Gasho サーバーを移したときは、新しい URL で登録し直します（`gasho-senju register`。Windows では、通知領域のメニューの「登録し直す...」でもできます）。
+
 ### install.sh で入れる（macOS・Linux）
 
 上の「使う前に：Gasho の側」で作ったコードを渡して、GUI の機械のターミナルで流します。

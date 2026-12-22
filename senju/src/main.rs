@@ -28,7 +28,8 @@ mod tray;
 const USAGE: &str = "\
 usage:
   gasho-senju register --server <url> --code <code> [--name <name>]
-      Registers this desktop with the Gasho server (a code from Gasho's settings).
+      Registers this desktop with the Gasho server (a code from Gasho's settings). Without --code, the code is
+      GASHO_SENJU_CODE's.
   gasho-senju [run] [--desktop x11|wayland|hyprland] [--display <:0>] [--stop-key <keys>] [--max-image <px>]
                     [--no-mark] [--no-touch-stop] [--no-guard] [--log <file> | --no-log]
       Runs, connected to the Gasho server, until stopped (Ctrl+C, or from its mark in the menu bar on macOS, from its
@@ -60,11 +61,15 @@ registration, GASHO_SENJU_LOG ($XDG_STATE_HOME/gasho/senju.jsonl; %LOCALAPPDATA%
 record of commands and answers (without images), and on Wayland $XDG_STATE_HOME/gasho/senju-wayland.token the
 desktop's restore token (its consent, kept).";
 
+/// The environment variable `register` takes the code from when it has no `--code`.
+const CODE_ENV: &str = "GASHO_SENJU_CODE";
+
 fn hostname() -> String {
     // The name the person gave the Mac (System Settings > General > About), rather than its host name.
     #[cfg(target_os = "macos")]
     let name = std::process::Command::new("scutil")
         .args(["--get", "ComputerName"])
+        .env_remove(CODE_ENV)
         .output()
         .ok()
         .and_then(|o| String::from_utf8(o.stdout).ok());
@@ -110,8 +115,11 @@ fn register_with(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
+    let code = code.or_else(|| std::env::var(CODE_ENV).ok().filter(|c| !c.is_empty()));
     let (Some(server), Some(code)) = (server, code) else {
-        return Err("register needs --server and --code".into());
+        return Err(format!(
+            "register needs --server and --code (or the code in {CODE_ENV})"
+        ));
     };
     let c = register(&server, &code, &name.unwrap_or_else(hostname))?;
     let file = credentials_path();

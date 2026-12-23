@@ -43,6 +43,9 @@ use wayland_server::{Client, DataInit, Dispatch, Display, DisplayHandle, GlobalD
 
 /// How long the test waits for what comes at once.
 const WAIT: Duration = Duration::from_secs(5);
+/// How long after a change the desktop reads the clipboard: a program of its own gets to it a moment later, when
+/// gasho-senju's set_selection is done.
+const READS_AFTER: Duration = Duration::from_millis(20);
 
 /// How an app hands over what was copied from it.
 #[derive(Clone, Copy)]
@@ -84,7 +87,7 @@ impl FakeCompositor {
                 dh,
                 ended: false,
                 socket: None,
-                read_at_once: false,
+                read_at_once: None,
                 taken_over: None,
                 serial: 0,
                 clipboard: Clipboard::Nobody,
@@ -138,7 +141,8 @@ impl FakeCompositor {
     /// From now on, the desktop reads what is on the clipboard as soon as it changes, to keep a copy of it: mutter and
     /// KDE's Klipper do.
     pub fn read_at_once(&self) {
-        self.ask(|d| d.read_at_once = true);
+        let asks = self.asks.clone();
+        self.ask(move |d| d.read_at_once = Some(asks));
     }
 
     /// From now on, what gasho-senju puts on the clipboard is read at once and set again, the same, by another client:
@@ -278,8 +282,8 @@ struct Desktop {
     ended: bool,
     /// gasho-senju's connection, to cut it.
     socket: Option<UnixStream>,
-    /// Whether the clipboard is read as soon as it changes.
-    read_at_once: bool,
+    /// Where the desktop that reads the clipboard as soon as it changes asks for it, when it does.
+    read_at_once: Option<mpsc::Sender<Ask>>,
     /// Where the client that takes the clipboard over from gasho-senju says so, when there is one.
     taken_over: Option<mpsc::Sender<Ask>>,
     serial: u32,
@@ -324,11 +328,19 @@ impl Desktop {
     /// The programs that follow the clipboard do their part: it has just changed.
     fn follow(&mut self) {
         let types = self.types().unwrap_or_default();
-        if self.read_at_once
-            && let Some(mime) = types.first()
+        let change = self.changes;
+        if let Some(asks) = self.read_at_once.clone()
+            && let Some(mime) = types.first().cloned()
         {
-            let pipe = self.open(mime);
-            std::thread::spawn(move || read_to_end(pipe));
+            std::thread::spawn(move || {
+                sleep(READS_AFTER);
+                let _ = asks.send(Box::new(move |d: &mut Desktop| {
+                    if d.changes == change {
+                        let pipe = d.open(&mime);
+                        std::thread::spawn(move || read_to_end(pipe));
+                    }
+                }));
+            });
         }
         if matches!(self.clipboard, Clipboard::Senju(_))
             && let Some(asks) = self.taken_over.clone()
@@ -340,7 +352,6 @@ impl Desktop {
                     (t, pipe)
                 })
                 .collect();
-            let change = self.changes;
             std::thread::spawn(move || {
                 let content: Vec<(String, Answer)> = pipes
                     .into_iter()

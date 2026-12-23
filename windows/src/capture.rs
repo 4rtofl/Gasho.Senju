@@ -352,3 +352,74 @@ impl<O: Shoot> Capture<O> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+
+    use super::*;
+
+    thread_local! {
+        /// How the test's outputs shoot, in turn.
+        static SHOTS: RefCell<VecDeque<std::result::Result<(), Missed>>> = const { RefCell::new(VecDeque::new()) };
+        /// How many times the test's outputs were made.
+        static MADE: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// An output of the test's, without a device: it shoots as `SHOTS` tells it.
+    struct TestOutput;
+
+    impl Shoot for TestOutput {
+        fn all() -> Result<HashMap<String, TestOutput>> {
+            MADE.set(MADE.get() + 1);
+            Ok(HashMap::from([("1".to_string(), TestOutput)]))
+        }
+
+        fn shoot(&mut self, width: u32, height: u32) -> std::result::Result<Frame, Missed> {
+            SHOTS.with_borrow_mut(|s| s.pop_front().expect("told how to shoot"))?;
+            Ok(Frame::new(width, height, vec![0; (width * height * 3) as usize]))
+        }
+    }
+
+    fn screen() -> Display {
+        Display {
+            id: "1".into(),
+            name: None,
+            primary: true,
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+            scale: None,
+        }
+    }
+
+    #[test]
+    fn a_capture_after_a_failed_one_makes_the_device_and_the_outputs_again() {
+        let mut c = Capture::<TestOutput>::default();
+        SHOTS.with_borrow_mut(|s| s.push_back(Ok(())));
+        c.capture(&screen()).unwrap();
+        assert_eq!(MADE.get(), 1);
+        // The graphics driver was updated: the device is lost, and what it does fails.
+        let removed = Failure::Failed("画面を撮れませんでした（Map: DXGI_ERROR_DEVICE_REMOVED）。".into());
+        SHOTS.with_borrow_mut(|s| s.extend([Err(Missed::Device(removed.clone())), Ok(())]));
+        assert_eq!(c.capture(&screen()).err(), Some(removed));
+        c.capture(&screen()).unwrap();
+        assert_eq!(MADE.get(), 2, "the device and the outputs are made again");
+
+        // The lock screen or UAC's (the secure desktop): it waits for the person, as before.
+        let secure = Failure::NeedsHuman(SECURE_DESKTOP.into());
+        SHOTS.with_borrow_mut(|s| s.extend([Err(Missed::Device(secure.clone())), Ok(())]));
+        assert_eq!(c.capture(&screen()).err(), Some(secure));
+        c.capture(&screen()).unwrap();
+        assert_eq!(MADE.get(), 3);
+
+        // No image in time: the duplication is made again, on the same device.
+        let late = Failure::Failed("画面の複製から、2 秒待っても画像が来ませんでした。".into());
+        SHOTS.with_borrow_mut(|s| s.extend([Err(Missed::Duplication(late.clone())), Ok(())]));
+        assert_eq!(c.capture(&screen()).err(), Some(late));
+        c.capture(&screen()).unwrap();
+        assert_eq!(MADE.get(), 3);
+    }
+}

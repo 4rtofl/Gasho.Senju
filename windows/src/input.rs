@@ -371,7 +371,116 @@ fn unicode(unit: u16, down: bool) -> INPUT {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_1, VK_OEM_PLUS, VK_W};
+
     use super::*;
+
+    type Layout = [(char, (VIRTUAL_KEY, bool))];
+
+    /// A desktop of the test's: it keeps what is sent, and has the window under the pointer and the layout it is told.
+    #[derive(Default)]
+    struct TestDesk {
+        sent: Mutex<Vec<INPUT>>,
+        at_cursor: Option<String>,
+        layout: Mutex<HashMap<char, (VIRTUAL_KEY, bool)>>,
+    }
+
+    impl TestDesk {
+        fn with_layout(layout: &Layout) -> TestDesk {
+            let desk = TestDesk::default();
+            desk.set_layout(layout);
+            desk
+        }
+
+        /// The window in front changes to one with `layout`.
+        fn set_layout(&self, layout: &Layout) {
+            *self.layout.lock().unwrap() = layout.iter().copied().collect();
+        }
+
+        fn sent(&self) -> usize {
+            self.sent.lock().unwrap().len()
+        }
+
+        /// The keys sent: each one's virtual key, and whether it went down.
+        fn keys(&self) -> Vec<(VIRTUAL_KEY, bool)> {
+            let sent = self.sent.lock().unwrap();
+            sent.iter()
+                .map(|i| {
+                    let ki = unsafe { i.Anonymous.ki };
+                    (ki.wVk, !ki.dwFlags.contains(KEYEVENTF_KEYUP))
+                })
+                .collect()
+        }
+    }
+
+    impl Desk for TestDesk {
+        fn send(&self, inputs: &[INPUT]) -> Result<()> {
+            self.sent.lock().unwrap().extend_from_slice(inputs);
+            Ok(())
+        }
+
+        fn window_at_cursor(&self) -> Option<String> {
+            self.at_cursor.clone()
+        }
+
+        fn foreground(&self) -> Option<String> {
+            None
+        }
+
+        fn char_key(&self, c: char) -> Result<(VIRTUAL_KEY, bool)> {
+            self.layout
+                .lock()
+                .unwrap()
+                .get(&c)
+                .copied()
+                .ok_or_else(|| Failure::Unsupported(format!("キーボードに「{c}」のキーがありません。")))
+        }
+    }
+
+    #[test]
+    fn the_wheel_over_a_window_it_may_not_operate_is_not_turned_and_waits_for_the_person() {
+        // An administrator's window under the pointer, not in front (in front, no command goes at all).
+        let why = "管理者の権限で動く窓（notepad.exe）が操作の先にあります。";
+        let admin = Input::on(TestDesk {
+            at_cursor: Some(why.into()),
+            ..TestDesk::default()
+        });
+        assert_eq!(admin.wheel(1, 3), Err(Failure::NeedsHuman(why.into())));
+        assert_eq!(admin.desk.sent(), 0);
+        // Over a window it may operate, the wheel turns.
+        let other = Input::on(TestDesk::default());
+        other.wheel(1, 3).unwrap();
+        assert_eq!(other.desk.sent(), 4);
+    }
+
+    #[test]
+    fn a_key_comes_up_as_it_went_down_though_the_window_in_front_and_its_layout_changed() {
+        // Pressed on a US keyboard's layout; ctrl+w closes the window in front, and the next has a layout of its own.
+        let us: &Layout = &[('w', (VK_W, false)), ('+', (VK_OEM_PLUS, true))];
+        let plus = [
+            (VK_LSHIFT, true),
+            (VK_OEM_PLUS, true),
+            (VK_OEM_PLUS, false),
+            (VK_LSHIFT, false),
+        ];
+        let cases: [(char, &Layout, &[(VIRTUAL_KEY, bool)]); 3] = [
+            // A Russian keyboard's has no "w".
+            ('w', &[], &[(VK_W, true), (VK_W, false)]),
+            // A German keyboard's has "+" on the same key without Shift; a Czech keyboard's, on "1" without Shift.
+            ('+', &[('+', (VK_OEM_PLUS, false))], &plus),
+            ('+', &[('+', (VK_1, false))], &plus),
+        ];
+        for (c, then, keys) in cases {
+            let input = Input::on(TestDesk::with_layout(us));
+            input.key(&Key::Char(c), true).unwrap();
+            input.desk.set_layout(then);
+            input.key(&Key::Char(c), false).unwrap();
+            assert_eq!(input.desk.keys(), keys, "{c:?}, then {then:?}");
+        }
+    }
 
     #[test]
     fn absolute_coordinates_come_back_as_the_same_pixel() {

@@ -226,8 +226,24 @@ impl<D: Desk> Input<D> {
     }
 
     fn pressed(&self, k: &Key) -> Result<Pressed> {
-        let (vk, extended, shift) = virtual_key(k, |c| self.desk.char_key(c))?;
+        let (vk, extended, shift) = virtual_key(k, |c| {
+            let on_layout = self.desk.char_key(c);
+            // Pressed alone, the letter's key would type another character.
+            if self.in_shortcut() {
+                on_layout.or_else(|e| latin_key(c).ok_or(e))
+            } else {
+                on_layout
+            }
+        })?;
         Ok(Pressed::new(vk, extended, shift))
+    }
+
+    /// Whether Ctrl, Alt or the Windows key is down: a key pressed now is a shortcut's.
+    fn in_shortcut(&self) -> bool {
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        [Modifier::Ctrl, Modifier::Alt, Modifier::Super]
+            .iter()
+            .any(|m| held.contains_key(&Key::Modifier(*m)))
     }
 
     pub fn type_text(&self, text: &str, interval: Duration, stopped: &dyn Fn() -> bool) -> Result<()> {
@@ -340,6 +356,14 @@ fn char_key(c: char, layout: HKL) -> Result<(VIRTUAL_KEY, bool)> {
     Ok((VIRTUAL_KEY(vk), state & 1 != 0))
 }
 
+/// The key of a letter or a digit on any layout, and whether Shift goes with it (a capital's). Programs read shortcuts
+/// by the virtual key, which is the letter's own even where the layout has no Latin letters (Russian, Greek): the
+/// person's Ctrl+C works there.
+fn latin_key(c: char) -> Option<(VIRTUAL_KEY, bool)> {
+    c.is_ascii_alphanumeric()
+        .then(|| (VIRTUAL_KEY(c.to_ascii_uppercase() as u16), c.is_ascii_uppercase()))
+}
+
 /// A key as it is sent: its virtual key and scan code, whether it is one of the extended keys, and whether Shift goes
 /// with it.
 #[derive(Clone, Copy)]
@@ -389,7 +413,7 @@ fn key_input(vk: VIRTUAL_KEY, extended: bool, down: bool) -> INPUT {
 
 /// The key of the stop key's combo on `layout`, for RegisterHotKey.
 pub(crate) fn hot_key(k: &Key, layout: HKL) -> Result<VIRTUAL_KEY> {
-    virtual_key(k, |c| char_key(c, layout)).map(|(vk, _, _)| vk)
+    virtual_key(k, |c| char_key(c, layout).or_else(|e| latin_key(c).ok_or(e))).map(|(vk, _, _)| vk)
 }
 
 fn unicode(unit: u16, down: bool) -> INPUT {

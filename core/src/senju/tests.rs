@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use base64::Engine;
@@ -216,7 +217,9 @@ fn run_as(s: &Senju, id: &str, command: Value) -> ScreenResult {
 
 fn run_of(s: &Senju, session: &ScreenSession, command: Value, waited: Duration) -> ScreenResult {
     let c: ScreenCommand = serde_json::from_value(command).unwrap();
-    s.run_waited("r", session, &c, waited)
+    let answer = s.run_waited("r", session, &c, waited);
+    s.saw(answer.view);
+    answer.result
 }
 
 fn picture(r: &ScreenResult) -> Frame {

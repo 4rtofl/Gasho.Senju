@@ -13,6 +13,7 @@ pub mod keys;
 pub mod message;
 pub mod platform;
 pub mod record;
+pub mod seen;
 // A refused command is answered as any other: its `Err` is the answer (ScreenResult) itself, made once a command.
 #[allow(clippy::result_large_err)]
 pub mod senju;

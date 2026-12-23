@@ -11,7 +11,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use futures_util::{Sink, SinkExt, StreamExt};
 use gasho_protocol::{
@@ -24,6 +24,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 use crate::credentials::{self, Credentials, Undiscovered};
 use crate::message::{self, Incoming};
+use crate::seen::View;
 use crate::senju::Senju;
 
 /// The Gasho server does not know the registration, or revoked it: register again.
@@ -78,8 +79,39 @@ pub struct Connect {
     pub backoff: Backoff,
 }
 
+/// When a command came, by two clocks: on Linux and macOS, `Instant` stands still while the machine sleeps.
+struct Came {
+    at: std::time::Instant,
+    date: SystemTime,
+}
+
+impl Came {
+    fn now() -> Came {
+        Came {
+            at: std::time::Instant::now(),
+            date: SystemTime::now(),
+        }
+    }
+
+    /// How long ago, by the clock that tells the longer time (the date may have been set back).
+    fn waited(&self) -> Duration {
+        self.at.elapsed().max(self.date.elapsed().unwrap_or_default())
+    }
+}
+
 /// A command, with the connection it came on and when it came.
-type Request = (u64, String, ScreenSession, ScreenCommand, std::time::Instant);
+type Request = (u64, String, ScreenSession, ScreenCommand, Came);
+/// Its answer, for that connection, and what the answer shows the session.
+type Reply = (u64, SenjuToHub, Option<View>);
+
+fn do_request(senju: &Senju, (conn, request_id, session, command, came): Request) -> Reply {
+    let answer = senju.run_waited(&request_id, &session, &command, came.waited());
+    let m = SenjuToHub::ScreenResult {
+        request_id,
+        result: answer.result,
+    };
+    (conn, m, answer.view)
+}
 
 fn text(m: &SenjuToHub) -> String {
     serde_json::to_string(m).expect("a message is JSON")
@@ -97,7 +129,7 @@ async fn send(to: &mut (impl Sink<Message> + Unpin), m: String, by: Instant) -> 
 /// Connects to the Gasho server and keeps connecting, until it says not to.
 pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
     let (requests, mut queued) = mpsc::unbounded_channel::<Request>();
-    let (answers, mut answered) = mpsc::unbounded_channel::<(u64, SenjuToHub)>();
+    let (answers, mut answered) = mpsc::unbounded_channel::<Reply>();
     // The connection now: a command that came on one before is not done (the Gasho server gave up on it).
     let current = Arc::new(AtomicU64::new(0));
     // The commands are done one at a time, in the order they came: the screen is one.
@@ -117,22 +149,18 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
                     continue;
                 }
             };
-            let Some((conn, id, session, command, came)) = request else {
+            let Some(request) = request else {
                 return;
             };
-            if now.load(Ordering::SeqCst) != conn {
-                worker.record().event("dropped", Some(&id));
+            let (conn, id, ..) = &request;
+            if now.load(Ordering::SeqCst) != *conn {
+                worker.record().event("dropped", Some(id));
                 continue;
             }
             let s = worker.clone();
-            let done = tokio::task::spawn_blocking(move || {
-                let result = s.run_waited(&id, &session, &command, came.elapsed());
-                SenjuToHub::ScreenResult { request_id: id, result }
-            })
-            .await;
-            match done {
-                Ok(m) => {
-                    let _ = answers.send((conn, m));
+            match tokio::task::spawn_blocking(move || do_request(&s, request)).await {
+                Ok(reply) => {
+                    let _ = answers.send(reply);
                 }
                 Err(e) => log(&format!("a command failed: {e}")),
             }
@@ -224,8 +252,7 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
                                         }
                                         Incoming::Message(HubToSenju::ScreenRequest { request_id, session, command }) => {
                                             if ready {
-                                                let came = std::time::Instant::now();
-                                                let _ = requests.send((conn, request_id, session, command, came));
+                                                let _ = requests.send((conn, request_id, session, command, Came::now()));
                                             }
                                         }
                                         Incoming::Message(HubToSenju::Unrecognized) => {}
@@ -257,9 +284,12 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
                                     Some(Err(_)) | None => break,
                                 }
                             }
-                            Some((from, m)) = answered.recv(), if ready => {
-                                if from == conn && !send(&mut write, text(&m), gone_at).await {
-                                    break;
+                            Some((from, m, view)) = answered.recv(), if ready => {
+                                if from == conn {
+                                    if !send(&mut write, text(&m), gone_at).await {
+                                        break;
+                                    }
+                                    senju.saw(view);
                                 }
                             }
                             Ok(()) = changes.changed(), if ready => {

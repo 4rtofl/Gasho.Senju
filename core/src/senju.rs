@@ -5,7 +5,6 @@
 //! What gasho-senju does with a command (ScreenCommand), the same on every desktop: refuses it while the stop switch is
 //! on or the desktop waits for the person, turns its coordinates (pixels of a screenshot) into the system's, has the
 //! desktop's part do it, waits until the screen settles, and answers with a new screenshot (ScreenResult).
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -21,6 +20,7 @@ use crate::image::{self, Frame, Rect};
 use crate::keys::{self, Key, Modifier};
 use crate::platform::{Button, Display, Event, Events, Failure, Platform, Shown};
 use crate::record::Record;
+use crate::seen::{Last, Seen, View};
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -35,7 +35,7 @@ pub struct Options {
     /// A command must be done in this from when it came, waiting for the ones before it included: the Gasho server
     /// waits 30 seconds for an answer, and one done later is one it told the agent had failed.
     pub budget: Duration,
-    /// A click (or the start of a drag) is not made where the screen changed since the last screenshot gasho-senju
+    /// A click (or the start of a drag) is not made where the screen changed since the last screenshot the session was
     /// sent (a list that moved would have the click land on something else): it answers with the screen as it is.
     pub guard: bool,
 }
@@ -72,9 +72,8 @@ struct State {
     told_needs_human: Option<String>,
     asked_needs_human: Option<String>,
     displays: Vec<Display>,
-    /// The last screenshot of each screen that went out (in the screenshot's pixels): what the agent saw. Kept through
-    /// a stop, so that what the person changed meanwhile is not clicked once started again.
-    last: HashMap<String, Frame>,
+    /// Kept through a stop and while a screen is away, so that what changed meanwhile is not clicked afterwards.
+    seen: Seen,
     connected: bool,
     working: bool,
     shown: Option<Shown>,
@@ -93,6 +92,19 @@ pub struct Senju {
     state: Mutex<State>,
     /// Bumped whenever what `status` says changes.
     changed: watch::Sender<u64>,
+}
+
+/// The answer to a command, and what its image shows the session: for `Senju::saw`, once the answer has been sent.
+pub struct Answer {
+    pub result: ScreenResult,
+    pub view: Option<View>,
+}
+
+/// An answer without an image.
+impl From<ScreenResult> for Answer {
+    fn from(result: ScreenResult) -> Answer {
+        Answer { result, view: None }
+    }
 }
 
 fn refused(kind: ScreenRefusalKind, reason: impl Into<String>) -> ScreenResult {
@@ -406,7 +418,6 @@ impl Senju {
         if s.displays == displays {
             return false;
         }
-        s.last.retain(|id, _| displays.iter().any(|d| &d.id == id));
         s.displays = displays;
         true
     }
@@ -471,37 +482,48 @@ impl Senju {
         now.map(|what| from_failure(Failure::NeedsHuman(what)))
     }
 
-    /// Does a command and records it with its answer.
+    /// Does a command and records it with its answer, which is taken to be sent.
     pub fn run(&self, request_id: &str, session: &ScreenSession, command: &ScreenCommand) -> ScreenResult {
-        self.run_waited(request_id, session, command, Duration::ZERO)
+        let answer = self.run_waited(request_id, session, command, Duration::ZERO);
+        self.saw(answer.view);
+        answer.result
     }
 
-    /// Does a command that waited `waited` since it came, and records it with its answer.
+    /// Does a command that waited `waited` since it came, and records it with its answer. Whoever sends the answer
+    /// tells `saw`: an image that was not sent (the connection dropped) is not what the agent clicks on.
     pub fn run_waited(
         &self,
         request_id: &str,
         session: &ScreenSession,
         command: &ScreenCommand,
         waited: Duration,
-    ) -> ScreenResult {
-        let result = self.answer(command, waited);
-        self.record.command(request_id, session, command, &result);
-        result
+    ) -> Answer {
+        let answer = self.answer(session, command, waited);
+        self.record.command(request_id, session, command, &answer.result);
+        answer
     }
 
-    fn answer(&self, command: &ScreenCommand, waited: Duration) -> ScreenResult {
+    /// The answer with `view` was sent.
+    pub fn saw(&self, view: Option<View>) {
+        if let Some(view) = view {
+            self.state().seen.add(view);
+        }
+    }
+
+    fn answer(&self, session: &ScreenSession, command: &ScreenCommand, waited: Duration) -> Answer {
         // Before the desktop is asked anything: whatever it did, the answer would come too late.
         if waited >= self.options.budget {
-            return too_late(waited);
+            return too_late(waited).into();
         }
         if let Some(r) = self.refusal() {
-            return r;
+            return r.into();
         }
         let Some(act) = action(command) else {
             return refused(
                 ScreenRefusalKind::Unsupported,
                 "この命令は、この版の gasho-senju には分かりません。",
-            );
+            )
+            .into();
         };
         if let Some(can) = self.platform.commands()
             && !can.contains(&act)
@@ -509,21 +531,22 @@ impl Senju {
             return refused(
                 ScreenRefusalKind::Unsupported,
                 format!("この画面（{:?}）では {act:?} ができません。", self.platform.platform()),
-            );
+            )
+            .into();
         }
         if self.refresh_displays() {
             self.bump();
         }
         self.state().working = true;
         self.show();
-        let result = self.dispatch(command, waited).unwrap_or_else(|r| r);
+        let answer = self.dispatch(session, command, waited).unwrap_or_else(|a| a);
         self.state().working = false;
         self.show();
         // The person touched meanwhile: whatever was done, the answer says it stopped.
-        if self.is_stopped() && result.refused.is_none() {
-            return from_failure(Failure::Stopped);
+        if self.is_stopped() && answer.result.refused.is_none() {
+            return from_failure(Failure::Stopped).into();
         }
-        result
+        answer
     }
 
     fn target(&self, screen: Option<&str>) -> Result<Target, ScreenResult> {
@@ -558,13 +581,6 @@ impl Senju {
 
     fn capture(&self, t: &Target) -> Result<Frame, ScreenResult> {
         self.platform.capture(&t.display).map_err(from_failure)
-    }
-
-    /// The screenshot of a frame, kept as what the agent saw.
-    fn shot(&self, t: &Target, frame: &Frame) -> Frame {
-        let shot = frame.resized(t.width, t.height);
-        self.state().last.insert(t.display.id.clone(), shot.clone());
-        shot
     }
 
     fn image(&self, t: &Target, f: &Frame) -> ScreenImage {
@@ -603,13 +619,20 @@ impl Senju {
     }
 
     /// The answer to an operation: what was done, and the screen once it settled (unless `screenshot` is false).
-    fn after(&self, t: &Target, screenshot: Option<bool>, done: String) -> Result<ScreenResult, ScreenResult> {
+    fn after(
+        &self,
+        session: &ScreenSession,
+        t: &Target,
+        screenshot: Option<bool>,
+        done: String,
+    ) -> Result<Answer, Answer> {
         if screenshot == Some(false) {
             return Ok(ScreenResult {
                 image: None,
                 text: Some(done),
                 refused: None,
-            });
+            }
+            .into());
         }
         let (frame, settled, waited) = self.settle(t).map_err(|mut r| {
             // Said, so that the agent does not do it again. A stop is answered as a stop, whatever was done.
@@ -618,7 +641,7 @@ impl Senju {
             }
             r
         })?;
-        let shot = self.shot(t, &frame);
+        let shot = frame.resized(t.width, t.height);
         let wait = if settled {
             format!("画面が落ち着くまで {} ms 待って撮った", waited.as_millis())
         } else {
@@ -627,25 +650,32 @@ impl Senju {
                 waited.as_secs_f32()
             )
         };
-        Ok(ScreenResult {
-            text: Some(format!(
-                "{done}{wait}{}（{}×{} px）を付けます。",
-                Self::screen_name(t),
-                shot.width,
-                shot.height
-            )),
-            image: Some(self.image(t, &shot)),
-            refused: None,
+        Ok(Answer {
+            result: ScreenResult {
+                text: Some(format!(
+                    "{done}{wait}{}（{}×{} px）を付けます。",
+                    Self::screen_name(t),
+                    shot.width,
+                    shot.height
+                )),
+                image: Some(self.image(t, &shot)),
+                refused: None,
+            },
+            view: Some(View::new(session, &t.display.id, shot, None)),
         })
     }
 
-    /// Refuses a click at `x`, `y` when the screen there changed since the agent's last screenshot.
-    fn guard(&self, t: &Target, x: i64, y: i64) -> Result<(), ScreenResult> {
+    /// Refuses a click at `x`, `y` when the screen there changed since what the session last saw of it, or when that is
+    /// kept no more.
+    fn guard(&self, session: &ScreenSession, t: &Target, x: i64, y: i64) -> Result<(), Answer> {
         if !self.options.guard {
             return Ok(());
         }
-        let Some(seen) = self.state().last.get(&t.display.id).cloned() else {
-            return Ok(());
+        let last = self.state().seen.last(session, &t.display.id);
+        let seen = match last {
+            Last::Never => return Ok(()),
+            Last::Dropped => None,
+            Last::Shot(shot) => Some(shot),
         };
         let now = self.capture(t)?.resized(t.width, t.height);
         let half = i64::from(GUARD_SIDE / 2);
@@ -656,16 +686,25 @@ impl Senju {
             width: (x0 + GUARD_SIDE).min(t.width) - x0,
             height: (y0 + GUARD_SIDE).min(t.height) - y0,
         };
-        let changed = seen.changed_in(&now, r);
-        if (changed as f64) <= GUARD_SHARE * f64::from(r.width * r.height) {
-            return Ok(());
-        }
-        self.state().last.insert(t.display.id.clone(), now.clone());
-        let mut r = failed(format!(
-            "前のスクリーンショットのあとで、({x}, {y}) のまわりの画面が変わっていたので、押していません。今の画面を付けます。見直してから、もう一度指してください。"
+        let why = if let Some(seen) = seen {
+            let changed = seen.changed_in(&now, r);
+            if (changed as f64) <= GUARD_SHARE * f64::from(r.width * r.height) {
+                return Ok(());
+            }
+            format!("前のスクリーンショットのあとで、({x}, {y}) のまわりの画面が変わっていたので、押していません。")
+        } else {
+            format!(
+                "前のスクリーンショットがもう残っていないので、({x}, {y}) のまわりの画面が変わったかを確かめられず、押していません。"
+            )
+        };
+        let mut result = failed(format!(
+            "{why}今の画面を付けます。見直してから、もう一度指してください。"
         ));
-        r.image = Some(self.image(t, &now));
-        Err(r)
+        result.image = Some(self.image(t, &now));
+        Err(Answer {
+            result,
+            view: Some(View::new(session, &t.display.id, now, None)),
+        })
     }
 
     fn modifiers(&self, text: Option<&str>) -> Result<Vec<Key>, ScreenResult> {
@@ -697,22 +736,24 @@ impl Senju {
         self.go()
     }
 
-    fn dispatch(&self, command: &ScreenCommand, waited: Duration) -> Result<ScreenResult, ScreenResult> {
+    fn dispatch(&self, session: &ScreenSession, command: &ScreenCommand, waited: Duration) -> Result<Answer, Answer> {
         let p = &self.platform;
         match command {
             ScreenCommand::Screenshot { screen } => {
                 let t = self.target(screen.as_deref())?;
-                let frame = self.capture(&t)?;
-                let shot = self.shot(&t, &frame);
-                Ok(ScreenResult {
-                    text: Some(format!(
-                        "{}の全体（{}×{} px）です。座標は、この画像の画素のまま（左上が原点）命令に渡してください。",
-                        Self::screen_name(&t),
-                        shot.width,
-                        shot.height
-                    )),
-                    image: Some(self.image(&t, &shot)),
-                    refused: None,
+                let shot = self.capture(&t)?.resized(t.width, t.height);
+                Ok(Answer {
+                    result: ScreenResult {
+                        text: Some(format!(
+                            "{}の全体（{}×{} px）です。座標は、この画像の画素のまま（左上が原点）命令に渡してください。",
+                            Self::screen_name(&t),
+                            shot.width,
+                            shot.height
+                        )),
+                        image: Some(self.image(&t, &shot)),
+                        refused: None,
+                    },
+                    view: Some(View::new(session, &t.display.id, shot, None)),
                 })
             }
             ScreenCommand::Zoom {
@@ -725,12 +766,11 @@ impl Senju {
                 let t = self.target(screen.as_deref())?;
                 let (x, y, w, h) = (**x, **y, **width, **height);
                 if w < 1 || h < 1 {
-                    return Err(failed("width と height は 1 以上にしてください。"));
+                    return Err(failed("width と height は 1 以上にしてください。").into());
                 }
                 t.check(x, y)?;
                 t.check(x + w - 1, y + h - 1)?;
                 let frame = self.capture(&t)?;
-                self.shot(&t, &frame);
                 // The part, in the frame's own pixels (more of them when the screenshot is smaller than the screen).
                 let fx = |v: i64| (v as u64 * u64::from(frame.width) / u64::from(t.width)) as u32;
                 let fy = |v: i64| (v as u64 * u64::from(frame.height) / u64::from(t.height)) as u32;
@@ -743,16 +783,26 @@ impl Senju {
                 };
                 let (ow, oh) = image::enlarge(w as u32, h as u32, self.options.max_image);
                 let zoomed = frame.crop(r).resized(ow, oh);
-                Ok(ScreenResult {
-                    text: Some(format!(
-                        "{}の x={x}〜{}, y={y}〜{} を {:.1} 倍にした画像（{ow}×{oh} px）です。この画像の画素は、スクリーンショットの画素とは違います。この画像の (px, py) は、スクリーンショットの ({x} + px × {w} / {ow}, {y} + py × {h} / {oh}) です。",
-                        Self::screen_name(&t),
-                        x + w,
-                        y + h,
-                        f64::from(ow) / w as f64
-                    )),
-                    image: Some(self.image(&t, &zoomed)),
-                    refused: None,
+                let part = Rect {
+                    x: x as u32,
+                    y: y as u32,
+                    width: w as u32,
+                    height: h as u32,
+                };
+                let shot = frame.resized(t.width, t.height);
+                Ok(Answer {
+                    result: ScreenResult {
+                        text: Some(format!(
+                            "{}の x={x}〜{}, y={y}〜{} を {:.1} 倍にした画像（{ow}×{oh} px）です。この画像の画素は、スクリーンショットの画素とは違います。この画像の (px, py) は、スクリーンショットの ({x} + px × {w} / {ow}, {y} + py × {h} / {oh}) です。",
+                            Self::screen_name(&t),
+                            x + w,
+                            y + h,
+                            f64::from(ow) / w as f64
+                        )),
+                        image: Some(self.image(&t, &zoomed)),
+                        refused: None,
+                    },
+                    view: Some(View::new(session, &t.display.id, shot, Some(part))),
                 })
             }
             ScreenCommand::Click {
@@ -768,11 +818,11 @@ impl Senju {
                 let b = button(*b)?;
                 let n = count.map_or(1, |c| *c);
                 if !(1..=3).contains(&n) {
-                    return Err(failed("count は 1 から 3 にしてください。"));
+                    return Err(failed("count は 1 から 3 にしてください。").into());
                 }
                 let mods = self.modifiers(modifiers.as_deref())?;
                 t.check(**x, **y)?;
-                self.guard(&t, **x, **y)?;
+                self.guard(session, &t, **x, **y)?;
                 let (sx, sy) = t.to_system(**x, **y);
                 self.input(p.move_to(sx, sy))?;
                 self.holding(&mods, || {
@@ -786,6 +836,7 @@ impl Senju {
                     Ok(())
                 })?;
                 self.after(
+                    session,
                     &t,
                     *screenshot,
                     format!("{}ボタンで ({}, {}) を {n} 回押しました。", button_name(b), **x, **y),
@@ -802,16 +853,22 @@ impl Senju {
                     let chars = text.chars().count();
                     let fits = (chars as f64 * room.as_secs_f64() / took.as_secs_f64()).floor() as usize;
                     if fits == 0 {
-                        return Err(too_late(waited));
+                        return Err(too_late(waited).into());
                     }
                     return Err(failed(format!(
                         "{chars} 字を打つと {} 秒ほどかかり、答えが間に合いません。1 回に {fits} 字ほどまでに分けて送ってください。",
                         took.as_secs()
-                    )));
+                    ))
+                    .into());
                 }
                 p.type_text(text, &|| self.is_stopped()).map_err(from_failure)?;
                 self.go()?;
-                self.after(&t, *screenshot, format!("{} 字を打ちました。", text.chars().count()))
+                self.after(
+                    session,
+                    &t,
+                    *screenshot,
+                    format!("{} 字を打ちました。", text.chars().count()),
+                )
             }
             ScreenCommand::Key {
                 keys,
@@ -823,11 +880,11 @@ impl Senju {
                 if let Some(stop) = p.stop_key()
                     && keys::same_keys(&combo, &stop)
                 {
-                    return Err(failed("このキーは gasho-senju を止めるキーなので、押せません。"));
+                    return Err(failed("このキーは gasho-senju を止めるキーなので、押せません。").into());
                 }
                 let n = count.map_or(1, |c| *c);
                 if !(1..=100).contains(&n) {
-                    return Err(failed("count は 1 から 100 にしてください。"));
+                    return Err(failed("count は 1 から 100 にしてください。").into());
                 }
                 for i in 0..n {
                     if i > 0 {
@@ -836,7 +893,7 @@ impl Senju {
                     self.holding(&combo, || Ok(()))?;
                     self.go()?;
                 }
-                self.after(&t, *screenshot, format!("{keys} を {n} 回押しました。"))
+                self.after(session, &t, *screenshot, format!("{keys} を {n} 回押しました。"))
             }
             ScreenCommand::Scroll {
                 screen,
@@ -849,17 +906,27 @@ impl Senju {
             } => {
                 let t = self.target(screen.as_deref())?;
                 if dx.abs() > 50 || dy.abs() > 50 {
-                    return Err(failed("dx と dy は -50 から 50 にしてください。"));
+                    return Err(failed("dx と dy は -50 から 50 にしてください。").into());
                 }
+                let (dx, dy) = (**dx as i32, **dy as i32);
                 let mods = self.modifiers(modifiers.as_deref())?;
                 t.check(**x, **y)?;
                 let (sx, sy) = t.to_system(**x, **y);
                 self.input(p.move_to(sx, sy))?;
-                self.holding(&mods, || self.input(p.wheel(**dx as i32, **dy as i32)))?;
+                self.holding(&mods, || {
+                    // A notch each way at a time: once the stop switch is on, the rest is not turned.
+                    for i in 0..dx.abs().max(dy.abs()) {
+                        self.go()?;
+                        let notch = |n: i32| if i < n.abs() { n.signum() } else { 0 };
+                        p.wheel(notch(dx), notch(dy)).map_err(from_failure)?;
+                    }
+                    self.go()
+                })?;
                 self.after(
+                    session,
                     &t,
                     *screenshot,
-                    format!("({}, {}) で横に {}、縦に {} 回まわしました。", **x, **y, **dx, **dy),
+                    format!("({}, {}) で横に {dx}、縦に {dy} 回まわしました。", **x, **y),
                 )
             }
             ScreenCommand::Move {
@@ -873,6 +940,7 @@ impl Senju {
                 let (sx, sy) = t.to_system(**x, **y);
                 self.input(p.move_to(sx, sy))?;
                 self.after(
+                    session,
                     &t,
                     *screenshot,
                     format!("ポインターを ({}, {}) に動かしました。", **x, **y),
@@ -893,7 +961,7 @@ impl Senju {
                 let mods = self.modifiers(modifiers.as_deref())?;
                 t.check(**x, **y)?;
                 t.check(**to_x, **to_y)?;
-                self.guard(&t, **x, **y)?;
+                self.guard(session, &t, **x, **y)?;
                 let (sx, sy) = t.to_system(**x, **y);
                 let (ex, ey) = t.to_system(**to_x, **to_y);
                 self.input(p.move_to(sx, sy))?;
@@ -912,6 +980,7 @@ impl Senju {
                     moved.and(up)
                 })?;
                 self.after(
+                    session,
                     &t,
                     *screenshot,
                     format!(
@@ -927,7 +996,8 @@ impl Senju {
             ScreenCommand::Unrecognized => Err(refused(
                 ScreenRefusalKind::Unsupported,
                 "この命令は、この版の gasho-senju には分かりません。",
-            )),
+            )
+            .into()),
         }
     }
 }

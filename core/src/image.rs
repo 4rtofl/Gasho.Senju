@@ -88,6 +88,15 @@ impl Frame {
         Frame::new(r.width, r.height, rgb)
     }
 
+    /// Takes the pixels of `r` from `other`, of the same size.
+    pub fn copy_part(&mut self, other: &Frame, r: Rect) {
+        for y in r.y..r.y + r.height {
+            let start = (y as usize * self.width as usize + r.x as usize) * 3;
+            let row = start..start + r.width as usize * 3;
+            self.rgb[row.clone()].copy_from_slice(&other.rgb[row]);
+        }
+    }
+
     /// Made `width` × `height`: smaller by the mean of the pixels each new one covers, larger by repeating pixels
     /// (so that text stays sharp when zoomed).
     pub fn resized(&self, width: u32, height: u32) -> Frame {

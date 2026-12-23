@@ -471,7 +471,17 @@ impl Shared {
                 return false;
             }
         }
-        (self.events)(Event::Touched);
+        // What the person lets go of was a touch when it went down. The stop key's own keys are let go after it started
+        // gasho-senju again.
+        let let_go = ty == CGEventType::KeyUp
+            || (ty == CGEventType::FlagsChanged
+                && !keycode::modifier_went_down(
+                    field(CGEventField::KeyboardEventKeycode) as KeyCode,
+                    CGEvent::flags(Some(e)).0,
+                ));
+        if !let_go {
+            (self.events)(Event::Touched);
+        }
         true
     }
 

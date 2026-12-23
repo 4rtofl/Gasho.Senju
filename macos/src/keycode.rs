@@ -20,6 +20,36 @@ pub const CAPS_LOCK: KeyCode = 0x39;
 pub const OPTION: KeyCode = 0x3a;
 pub const CONTROL: KeyCode = 0x3b;
 
+/// The keys that change an event's flags as they go down and up, by IOKit's IOLLEvent.h: the key, the flag of its
+/// modifier (the left key's and the right one's), and the flag of the key itself.
+const FLAG_KEYS: [(KeyCode, u64, u64); 9] = [
+    (CONTROL, 0x4_0000, 0x1),
+    (0x3e, 0x4_0000, 0x2000),
+    (SHIFT, 0x2_0000, 0x2),
+    (0x3c, 0x2_0000, 0x4),
+    (COMMAND, 0x10_0000, 0x8),
+    (0x36, 0x10_0000, 0x10),
+    (OPTION, 0x8_0000, 0x20),
+    (0x3d, 0x8_0000, 0x40),
+    // fn has no flag besides its modifier's.
+    (0x3f, 0x80_0000, 0x80_0000),
+];
+
+/// Whether `code` went down, by the flags its event (kCGEventFlagsChanged) carries; it went up otherwise. Caps Lock,
+/// whose flag says that it is on, not that it is held, and keys not known here are taken as going down.
+pub fn modifier_went_down(code: KeyCode, flags: u64) -> bool {
+    let Some((_, modifier, own)) = FLAG_KEYS.iter().find(|k| k.0 == code) else {
+        return true;
+    };
+    let keys = FLAG_KEYS
+        .iter()
+        .filter(|k| k.1 == *modifier)
+        .fold(0, |all, k| all | k.2);
+    // An event a program made may have the modifier's flag alone.
+    let flag = if flags & keys == 0 { modifier } else { own };
+    flags & flag != 0
+}
+
 /// The key of a modifier (the left one).
 pub fn of_modifier(m: Modifier) -> KeyCode {
     match m {
@@ -213,6 +243,30 @@ mod tests {
         assert_eq!(of_key(&parse_combo("BackSpace").unwrap()[0]), Some((DELETE, false)));
         assert_eq!(of_key(&parse_combo("Menu").unwrap()[0]), None);
         assert_eq!(of_key(&parse_combo("F21").unwrap()[0]), None);
+    }
+
+    #[test]
+    fn a_modifier_goes_down_and_up_by_its_own_flag() {
+        const RIGHT_SHIFT: KeyCode = 0x3c;
+        const FN: KeyCode = 0x3f;
+        // Control, Option and Shift go down, then up the other way round.
+        assert!(modifier_went_down(CONTROL, 0x4_0101));
+        assert!(modifier_went_down(OPTION, 0xc_0121));
+        assert!(modifier_went_down(SHIFT, 0xe_0123));
+        assert!(!modifier_went_down(SHIFT, 0xc_0121));
+        assert!(!modifier_went_down(OPTION, 0x4_0101));
+        assert!(!modifier_went_down(CONTROL, 0x100));
+        // The left Shift goes up while the right one is held, and the right one goes down while the left one is.
+        assert!(!modifier_went_down(SHIFT, 0x2_0104));
+        assert!(modifier_went_down(RIGHT_SHIFT, 0x2_0106));
+        // The modifier's flag alone.
+        assert!(modifier_went_down(SHIFT, 0x2_0000));
+        assert!(!modifier_went_down(SHIFT, 0x4_0000));
+        assert!(modifier_went_down(FN, 0x80_0100));
+        assert!(!modifier_went_down(FN, 0x100));
+        // Caps Lock is pressed to turn it off, too.
+        assert!(modifier_went_down(CAPS_LOCK, 0x1_0100));
+        assert!(modifier_went_down(CAPS_LOCK, 0x100));
     }
 
     #[test]

@@ -6,7 +6,8 @@
 // over the main screen, white, with a square that is red until it is clicked and a text view that takes the text
 // typed (Unicode: Japanese too). It writes what it is given to --out, a JSON object a line, and does what the test
 // writes to --commands (a FIFO), a line each: "move X Y" moves the mouse as the person, "stopkey" presses
-// Control+Option+Shift+S as the person, "marks" lists the windows of the menu bar's items.
+// Control+Option+Shift+S as the person (each key goes down, then up), "arrow" presses the right arrow as the person,
+// "marks" lists the windows of the menu bar's items.
 //
 // Built by macos/ci/prepare-test.sh into an app of its own (org.4rtofl.gasho-senju.testwindow), which may send input
 // (the test's preparation allows it, in CI only).
@@ -73,6 +74,15 @@ final class Board: NSView {
 /// Input as the person's: from a source of its own, without gasho-senju's user data.
 let person = CGEventSource(stateID: .hidSystemState)
 
+/// A key goes down or up as the person's, with the modifiers held then.
+func key(_ code: CGKeyCode, down: Bool, _ flags: CGEventFlags, modifier: Bool = false) {
+  let e = CGEvent(keyboardEventSource: person, virtualKey: code, keyDown: down)
+  if modifier { e?.type = .flagsChanged }
+  e?.flags = flags
+  e?.post(tap: .cghidEventTap)
+  usleep(30_000)
+}
+
 func command(_ line: String) {
   let parts = line.split(separator: " ").map(String.init)
   switch parts.first {
@@ -82,15 +92,28 @@ func command(_ line: String) {
       .post(tap: .cghidEventTap)
     say(["done": "move"])
   case "stopkey":
-    let flags: CGEventFlags = [.maskControl, .maskAlternate, .maskShift]
-    for down in [true, false] {
-      // kVK_ANSI_S
-      let e = CGEvent(keyboardEventSource: person, virtualKey: 0x01, keyDown: down)
-      e?.flags = flags
-      e?.post(tap: .cghidEventTap)
-      usleep(30_000)
+    // kVK_Control, kVK_Option, kVK_Shift
+    let modifiers: [(CGKeyCode, CGEventFlags)] = [
+      (0x3b, .maskControl), (0x3a, .maskAlternate), (0x38, .maskShift),
+    ]
+    var held: CGEventFlags = []
+    for (code, flag) in modifiers {
+      held.insert(flag)
+      key(code, down: true, held, modifier: true)
+    }
+    // kVK_ANSI_S
+    key(0x01, down: true, held)
+    key(0x01, down: false, held)
+    for (code, flag) in modifiers.reversed() {
+      held.remove(flag)
+      key(code, down: false, held, modifier: true)
     }
     say(["done": "stopkey"])
+  case "arrow":
+    // kVK_RightArrow
+    key(0x7c, down: true, [])
+    key(0x7c, down: false, [])
+    say(["done": "arrow"])
   case "marks":
     let list = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]]) ?? []
     // kCGStatusWindowLevel: the menu bar's items.

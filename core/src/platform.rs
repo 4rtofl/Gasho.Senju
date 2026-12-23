@@ -120,6 +120,12 @@ pub trait Platform: Send + Sync + 'static {
         None
     }
 
+    /// Whether it still does, asked every few seconds once `needs_human` said so. It only looks: where `needs_human`
+    /// does something to the screen, this does not.
+    fn still_needs_human(&self) -> Option<String> {
+        self.needs_human()
+    }
+
     /// The key that stops gasho-senju (and starts it again, pressed by the person): commands may not press it.
     fn stop_key(&self) -> Option<Combo> {
         None

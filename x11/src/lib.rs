@@ -7,10 +7,12 @@
 //! root window, a small mark of gasho-senju's state in a corner, and the screen saver as a reason to wait for the
 //! person.
 //!
-//! Characters the keyboard has in the layout in use (XKB's group) are typed as their keys. One it does not have there
-//! (Japanese, or a Latin letter while a Russian layout is in use) is put on a spare key for a moment, as xdotool does:
-//! at 15-40 ms apart, apps read some of them under the next one (characters dropped and doubled), so these go at least
-//! 80 ms apart.
+//! Characters are looked for on XTest's keyboard, which may have another layout than the person's: the X server's
+//! settings (localectl set-x11-keymap) give one to the physical keyboards alone, and the master keyboard has the layout
+//! of whichever was used last. Those it has in the layout in use (XKB's group) are typed as their keys. One it does not
+//! have there (Japanese, or a Latin letter while a Russian layout is in use) is put on a spare key for a moment, as
+//! xdotool does: at 15-40 ms apart, apps read some of them under the next one (characters dropped and doubled), so
+//! these go at least 80 ms apart.
 pub mod keysym;
 mod pixels;
 
@@ -114,7 +116,7 @@ fn level(t: &xkb::KeyType, mods: ModMask) -> usize {
         .map_or(0, |e| usize::from(e.level))
 }
 
-/// The keyboard's mapping, from XKB: where each keysym is in the group (layout) in use, its key and whether Shift is
+/// A keyboard's mapping, from XKB: where each keysym is in the group (layout) in use, its key and whether Shift is
 /// needed for it; and a key with none for characters it lacks.
 struct Keyboard {
     keys: BTreeMap<u8, KeyGroups>,
@@ -139,6 +141,8 @@ struct Shared {
     epoch: Instant,
     /// The XTest devices (by XInput2's ids): what gasho-senju sends input with.
     xtest: Mutex<HashSet<u16>>,
+    /// The keyboard among them: `keyboard` is its mapping.
+    xtest_keyboard: u16,
     options: Options,
     stop_keycode: Option<u8>,
     mark: Option<Window>,
@@ -178,6 +182,13 @@ impl Keyboard {
         self.at = self.table(group);
     }
 
+    /// Whether a key has no keysym.
+    fn is_empty(&self, kc: u8) -> bool {
+        self.keys
+            .get(&kc)
+            .is_some_and(|k| k.syms.iter().flatten().all(|s| *s == keysym::NO_SYMBOL))
+    }
+
     /// The key of a keysym in the first group that has it: the stop key is grabbed by its key, the same one whatever
     /// group is in use, now or later.
     fn key_of(&self, sym: Keysym) -> Option<u8> {
@@ -185,11 +196,15 @@ impl Keyboard {
     }
 }
 
-fn load_keyboard(conn: &RustConnection, spare: Option<Option<u8>>) -> std::result::Result<Keyboard, String> {
-    let kbd = xkb::ID::USE_CORE_KBD.into();
+/// The mapping of the keyboard `device`, in the group in use (the master keyboard's: apps read every key in it).
+fn load_keyboard(
+    conn: &RustConnection,
+    device: xkb::DeviceSpec,
+    spare: Option<u8>,
+) -> std::result::Result<Keyboard, String> {
     let m = conn
         .send_trait_request_with_reply(xkb::GetMapRequest {
-            device_spec: kbd,
+            device_spec: device,
             full: xkb::MapPart::KEY_TYPES | xkb::MapPart::KEY_SYMS,
             ..Default::default()
         })
@@ -197,7 +212,7 @@ fn load_keyboard(conn: &RustConnection, spare: Option<Option<u8>>) -> std::resul
         .reply()
         .map_err(|e| e.to_string())?;
     let group = conn
-        .xkb_get_state(kbd)
+        .xkb_get_state(xkb::ID::USE_CORE_KBD.into())
         .map_err(|e| e.to_string())?
         .reply()
         .map_err(|e| e.to_string())?
@@ -236,13 +251,6 @@ fn load_keyboard(conn: &RustConnection, spare: Option<Option<u8>>) -> std::resul
             },
         );
     }
-    // The highest key with no keysym, chosen once: later mappings have gasho-senju's own on it.
-    let spare = spare.unwrap_or_else(|| {
-        keys.iter()
-            .rev()
-            .find(|(_, k)| k.syms.iter().flatten().all(|s| *s == keysym::NO_SYMBOL))
-            .map(|(kc, _)| *kc)
-    });
     // What the spare key has now: gasho-senju's own, or nothing once a new keyboard (setxkbmap) took it off.
     let bound = spare
         .and_then(|kc| keys.get(&kc))
@@ -260,15 +268,19 @@ fn load_keyboard(conn: &RustConnection, spare: Option<Option<u8>>) -> std::resul
     Ok(kb)
 }
 
-fn xtest_devices(conn: &RustConnection) -> HashSet<u16> {
+/// The XTest devices, by XInput2's ids, and the keyboard among them.
+fn xtest_devices(conn: &RustConnection) -> (HashSet<u16>, Option<u16>) {
     let Ok(Ok(r)) = conn.xinput_xi_query_device(xinput::Device::ALL).map(|c| c.reply()) else {
-        return HashSet::new();
+        return Default::default();
     };
-    r.infos
-        .iter()
-        .filter(|d| String::from_utf8_lossy(&d.name).contains("XTEST"))
-        .map(|d| d.deviceid)
-        .collect()
+    let xtest = || {
+        r.infos
+            .iter()
+            .filter(|d| String::from_utf8_lossy(&d.name).contains("XTEST"))
+    };
+    // The first: a second pointer and keyboard (MPX) bring devices of their own, which come after it.
+    let keyboard = xtest().find(|d| d.type_ == xinput::DeviceType::SLAVE_KEYBOARD);
+    (xtest().map(|d| d.deviceid).collect(), keyboard.map(|d| d.deviceid))
 }
 
 fn mod_mask(m: Modifier) -> ModMask {
@@ -369,13 +381,18 @@ impl X11 {
         .map_err(|e| e.to_string())?
         .check()
         .map_err(|e| format!("cannot follow the keyboard's changes: {e}"))?;
-        let keyboard = load_keyboard(&conn, None)?;
-        let xtest = xtest_devices(&conn);
-        if xtest.is_empty() {
+        let (xtest, Some(xtest_keyboard)) = xtest_devices(&conn) else {
             return Err(
                 "the X server shows no XTEST device: the person's input could not be told from gasho-senju's".into(),
             );
-        }
+        };
+        let mut keyboard = load_keyboard(&conn, xtest_keyboard, None)?;
+        let persons = load_keyboard(&conn, kbd, None)?;
+        // The highest key with no keysym on both (what is put on it goes on every keyboard), chosen once: later
+        // mappings have gasho-senju's own on it.
+        keyboard.spare = (0..=u8::MAX)
+            .rev()
+            .find(|kc| keyboard.is_empty(*kc) && persons.is_empty(*kc));
         // The person's input, from every device, and the devices coming and going.
         conn.xinput_xi_select_events(
             root,
@@ -405,7 +422,7 @@ impl X11 {
             let _ = conn.randr_select_input(root, randr::NotifyMask::SCREEN_CHANGE);
         }
 
-        // The stop key, whatever Caps Lock and Num Lock are.
+        // The stop key, on the person's keyboard, whatever Caps Lock and Num Lock are.
         let mut mods = ModMask::from(0u16);
         let mut main_key = None;
         for k in &options.stop_key {
@@ -415,7 +432,7 @@ impl X11 {
             }
         }
         let stop_keycode = if let Some(sym) = main_key
-            && let Some(kc) = keyboard.key_of(sym)
+            && let Some(kc) = persons.key_of(sym)
         {
             let mut grabbed = true;
             for extra in [
@@ -463,6 +480,7 @@ impl X11 {
             own_until: AtomicU64::new(0),
             epoch: Instant::now(),
             xtest: Mutex::new(xtest),
+            xtest_keyboard,
             options,
             stop_keycode,
             mark,
@@ -583,7 +601,7 @@ impl Shared {
                 XEvent::XinputRawMotion(r) => self.raw(r.sourceid),
                 XEvent::XinputRawKeyPress(r) => self.raw(r.sourceid),
                 XEvent::XinputRawButtonPress(r) => self.raw(r.sourceid),
-                XEvent::XinputHierarchy(_) => *self.xtest.lock().unwrap() = xtest_devices(&self.conn),
+                XEvent::XinputHierarchy(_) => *self.xtest.lock().unwrap() = xtest_devices(&self.conn).0,
                 XEvent::KeyPress(k) if Some(k.detail) == self.stop_keycode => {
                     // Held down, the X server repeats the press: one press, however long. A repeat comes without a
                     // release before it (detectable autorepeat), or right after one of the same time from a server
@@ -599,9 +617,10 @@ impl Shared {
                     released_at = Some(k.time);
                 }
                 XEvent::XkbStateNotify(e) => self.keyboard.lock().unwrap().use_group(e.group.into()),
+                // Of any keyboard, XTest's too: the X server tells these whatever device was asked about.
                 XEvent::XkbMapNotify(_) | XEvent::XkbNewKeyboardNotify(_) => {
                     let mut kb = self.keyboard.lock().unwrap();
-                    if let Ok(mut fresh) = load_keyboard(&self.conn, Some(kb.spare)) {
+                    if let Ok(mut fresh) = load_keyboard(&self.conn, self.xtest_keyboard, kb.spare) {
                         fresh.pressed = kb.pressed;
                         *kb = fresh;
                     }

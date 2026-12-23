@@ -9,14 +9,16 @@
 //! focus goes back to the window it came from, where Ctrl+V pastes. Then it comes again to put back what was there.
 //!
 //! What a person copied is not lost to it: when nothing of what is on the clipboard can be read, the text is not put
-//! there, and when another client set the clipboard after the text, what was there before is not put back over it.
+//! there, and when another client set the clipboard after the text, what was there before is not put back over it. Only
+//! where that client has the same text there is it put back: wl-clip-persist sets what others copied again, itself.
 //!
 //! A Wayland clipboard is served by the client that set it: gasho-senju keeps what it put back for as long as it
-//! runs, on a thread of its own (until another client sets the clipboard).
+//! runs, on a thread of its own (until another client sets the clipboard). The thread ends with its connection to the
+//! display; the next text to paste begins another.
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -53,6 +55,15 @@ const FOCUS_WAIT: Duration = Duration::from_millis(1500);
 /// How long one type of the clipboard may take to read, and all of them together.
 const READ_WAIT: Duration = Duration::from_millis(500);
 const KEEP_WAIT: Duration = Duration::from_secs(2);
+/// How long the text stays for the window it is pasted in: until it was read, for no longer than this.
+pub(crate) const PASTE_WAIT: Duration = Duration::from_secs(2);
+/// And then a moment, for more of its types.
+pub(crate) const PASTE_GRACE: Duration = Duration::from_millis(200);
+/// What `put` and `put_back` say when the thread ended before it answered.
+pub(crate) const ENDED: &str = "the clipboard's thread ended";
+
+/// What connects to the display: once at first, and again when that connection ended.
+pub(crate) type Connect = Box<dyn Fn() -> Result<Connection, String> + Send + Sync>;
 
 /// What a data source serves: its types and their bytes.
 type Content = Vec<(String, Vec<u8>)>;
@@ -65,6 +76,13 @@ enum Job {
 }
 
 pub struct Clipboard {
+    connect: Connect,
+    app_id: String,
+    thread: Mutex<Thread>,
+}
+
+/// The thread that serves the clipboard, for as long as its connection to the display lasts.
+struct Thread {
     jobs: mpsc::Sender<Job>,
     wake: OwnedFd,
 }
@@ -72,12 +90,48 @@ pub struct Clipboard {
 impl Clipboard {
     /// Connects to the Wayland display (WAYLAND_DISPLAY), and serves the clipboard on a thread of its own.
     pub fn open(app_id: &str) -> Result<Clipboard, String> {
-        let conn = Connection::connect_to_env().map_err(|e| format!("cannot connect to the Wayland display: {e}"))?;
-        Clipboard::on(conn, app_id)
+        Clipboard::on(
+            || Connection::connect_to_env().map_err(|e| format!("cannot connect to the Wayland display: {e}")),
+            app_id,
+        )
     }
 
-    /// The clipboard of the display `conn` is connected to.
-    pub fn on(conn: Connection, app_id: &str) -> Result<Clipboard, String> {
+    /// The clipboard of the display that `connect` connects to.
+    pub fn on(
+        connect: impl Fn() -> Result<Connection, String> + Send + Sync + 'static,
+        app_id: &str,
+    ) -> Result<Clipboard, String> {
+        let thread = Thread::start(connect()?, app_id)?;
+        Ok(Clipboard {
+            connect: Box::new(connect),
+            app_id: app_id.to_string(),
+            thread: Mutex::new(thread),
+        })
+    }
+
+    /// Puts `text` on the clipboard (keeping what was there), and gives the focus back. When what was there cannot be
+    /// kept, it stays, and this is an error.
+    pub fn put(&self, text: &str) -> Result<(), String> {
+        let mut thread = self.thread.lock().unwrap_or_else(|e| e.into_inner());
+        let put = |thread: &Thread| thread.ask(|tx| Job::Put(text.to_string(), tx));
+        if let Some(answer) = put(&thread) {
+            return answer;
+        }
+        // Its connection to the display ended (kwin crashed, and started again): this one is to the display of now.
+        *thread = Thread::start((self.connect)()?, &self.app_id)?;
+        put(&thread).unwrap_or_else(|| Err(ENDED.into()))
+    }
+
+    /// Puts back what was on the clipboard, once the text was pasted (or after a while), unless another client set the
+    /// clipboard to something else meanwhile.
+    pub fn put_back(&self) -> Result<(), String> {
+        let thread = self.thread.lock().unwrap_or_else(|e| e.into_inner());
+        thread.ask(Job::PutBack).unwrap_or_else(|| Err(ENDED.into()))
+    }
+}
+
+impl Thread {
+    fn start(conn: Connection, app_id: &str) -> Result<Thread, String> {
         let (wake_rx, wake) = rustix::pipe::pipe().map_err(|e| e.to_string())?;
         let (jobs, rx) = mpsc::channel();
         let mut client = Client::new(conn, app_id.to_string())?;
@@ -85,29 +139,19 @@ impl Clipboard {
             .name("wayland-clipboard".into())
             .spawn(move || client.serve(rx, wake_rx))
             .map_err(|e| e.to_string())?;
-        Ok(Clipboard { jobs, wake })
+        Ok(Thread { jobs, wake })
     }
 
-    fn ask(&self, job: impl FnOnce(mpsc::Sender<Result<(), String>>) -> Job) -> Result<(), String> {
+    /// The thread's answer (None: it ended before it answered).
+    fn ask(&self, job: impl FnOnce(mpsc::Sender<Result<(), String>>) -> Job) -> Option<Result<(), String>> {
         let (tx, rx) = mpsc::channel();
-        self.jobs
-            .send(job(tx))
-            .map_err(|_| "the clipboard's thread ended".to_string())?;
+        self.jobs.send(job(tx)).ok()?;
         let _ = rustix::io::write(&self.wake, &[1]);
-        rx.recv_timeout(Duration::from_secs(10))
-            .map_err(|_| "the clipboard did not answer".to_string())?
-    }
-
-    /// Puts `text` on the clipboard (keeping what was there), and gives the focus back. When what was there cannot be
-    /// kept, it stays, and this is an error.
-    pub fn put(&self, text: &str) -> Result<(), String> {
-        self.ask(|tx| Job::Put(text.to_string(), tx))
-    }
-
-    /// Puts back what was on the clipboard, once the text was pasted (or after a while), unless another client set the
-    /// clipboard meanwhile.
-    pub fn put_back(&self) -> Result<(), String> {
-        self.ask(Job::PutBack)
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(answer) => Some(answer),
+            Err(mpsc::RecvTimeoutError::Timeout) => Some(Err("the clipboard did not answer".into())),
+            Err(mpsc::RecvTimeoutError::Disconnected) => None,
+        }
     }
 }
 
@@ -130,7 +174,7 @@ struct State {
     sources: HashMap<wayland_client::backend::ObjectId, Content>,
     /// gasho-senju's data source that has the clipboard now, if one has it.
     owner: Option<wayland_client::backend::ObjectId>,
-    /// How many times the text put on the clipboard was read.
+    /// How many times the text was read since it could be pasted.
     pasted: usize,
     pasting: Option<wayland_client::backend::ObjectId>,
 }
@@ -144,6 +188,8 @@ struct Client {
     app_id: String,
     /// What was on the clipboard before the text was put there (None: nothing).
     kept: Option<Content>,
+    /// The text that was put there last.
+    text: String,
 }
 
 impl Client {
@@ -171,45 +217,13 @@ impl Client {
             manager,
             app_id,
             kept: None,
+            text: String::new(),
         })
     }
 
     /// Reads and dispatches the display's events for up to `wait`, or until `done`.
     fn pump(&mut self, wait: Duration, done: impl Fn(&State) -> bool) -> Result<bool, String> {
-        let end = Instant::now() + wait;
-        loop {
-            self.queue
-                .dispatch_pending(&mut self.st)
-                .map_err(|e| format!("Wayland: {e}"))?;
-            if done(&self.st) {
-                return Ok(true);
-            }
-            let left = end.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Ok(false);
-            }
-            match self.queue.flush() {
-                Err(e) if would_block(&e) => {}
-                r => r.map_err(|e| format!("Wayland: {e}"))?,
-            }
-            let Some(guard) = self.queue.prepare_read() else {
-                continue;
-            };
-            let ready = {
-                let fd = guard.connection_fd();
-                let mut fds = [PollFd::new(&fd, PollFlags::IN)];
-                let t = Timespec::try_from(left.min(Duration::from_millis(50))).unwrap_or_default();
-                poll(&mut fds, Some(&t)).map_err(|e| e.to_string())? > 0
-            };
-            if ready {
-                match guard.read() {
-                    Err(e) if would_block(&e) => {}
-                    r => {
-                        r.map_err(|e| format!("Wayland: {e}"))?;
-                    }
-                }
-            }
-        }
+        pump(&mut self.queue, &mut self.st, wait, done)
     }
 
     fn serve(&mut self, jobs: mpsc::Receiver<Job>, wake: OwnedFd) {
@@ -342,13 +356,7 @@ impl Client {
             if wait.is_zero() {
                 break;
             }
-            let Ok((rx, tx)) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC) else {
-                continue;
-            };
-            offer.receive(t.clone(), tx.as_fd());
-            let _ = self.conn.flush();
-            drop(tx);
-            let Some(bytes) = read_all(rx, wait, KEEP_AT_MOST - total) else {
+            let Some(bytes) = self.receive(&offer, t, wait, KEEP_AT_MOST - total) else {
                 continue;
             };
             total += bytes.len();
@@ -365,6 +373,34 @@ impl Client {
             return Err("the clipboard changed while it was read".into());
         }
         Ok(Some(out))
+    }
+
+    /// What the offer has of the type: None when it takes longer than `wait` or is longer than `limit`.
+    fn receive(&self, offer: &WlDataOffer, mime: &str, wait: Duration, limit: usize) -> Option<Vec<u8>> {
+        let (rx, tx) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).ok()?;
+        offer.receive(mime.to_string(), tx.as_fd());
+        let _ = self.conn.flush();
+        drop(tx);
+        read_all(rx, wait, limit)
+    }
+
+    /// Whether another client has the text on the clipboard now, the same as it was put there. When what it has cannot
+    /// be read, or changes meanwhile, it is taken for something else.
+    fn text_is_still_there(&mut self) -> bool {
+        if self.catch_up().is_err() {
+            return false;
+        }
+        let Some(offer) = self.st.selection.clone() else {
+            return false;
+        };
+        let types = self.st.offers.get(&offer.id()).cloned().unwrap_or_default();
+        let Some(mime) = TEXT_TYPES.into_iter().find(|t| types.iter().any(|o| o == t)) else {
+            return false;
+        };
+        let there = self.receive(&offer, mime, READ_WAIT, self.text.len());
+        there.as_deref() == Some(self.text.as_bytes())
+            && self.catch_up().is_ok()
+            && self.st.selection.as_ref() == Some(&offer)
     }
 
     fn source(&mut self, content: Content) -> WlDataSource {
@@ -395,21 +431,26 @@ impl Client {
             .map(|t| (t.to_string(), text.as_bytes().to_vec()))
             .collect();
         let source = self.source(content);
-        self.st.pasted = 0;
+        self.text = text.to_string();
         self.st.pasting = Some(source.id());
         self.st.owner = Some(source.id());
         self.st.device.as_ref().unwrap().set_selection(Some(&source), serial);
-        self.leave(parts)
+        self.leave(parts)?;
+        // mutter and Klipper read what is new on the clipboard at once, to keep a copy of it, and have done so by now:
+        // who reads it from here on is the window it is pasted in.
+        self.st.pasted = 0;
+        Ok(())
     }
 
     fn put_back(&mut self) -> Result<(), String> {
-        // Until the text was read (the window it was pasted in asks for it), and a moment for more of its types.
-        self.pump(Duration::from_millis(2000), |s| s.pasted > 0)?;
-        self.pump(Duration::from_millis(200), |_| false)?;
+        // Where another client has set the text again, the window it is pasted in reads it from there, and nothing says
+        // so here: it has the whole of the time.
+        self.pump(PASTE_WAIT, |s| s.pasted > 0)?;
+        self.pump(PASTE_GRACE, |_| false)?;
         let pasting = self.st.pasting.take();
         let parts = self.come()?;
-        // Another client set the clipboard after the text (the person copied something): it stays.
-        if self.st.owner != pasting {
+        // Another client set the clipboard after the text: what the person copied stays.
+        if self.st.owner != pasting && !self.text_is_still_there() {
             self.kept = None;
             return self.leave(parts);
         }
@@ -431,9 +472,50 @@ impl Client {
     }
 }
 
+/// Reads and dispatches the display's events for up to `wait`, or until `done`.
+pub(crate) fn pump<S>(
+    queue: &mut EventQueue<S>,
+    st: &mut S,
+    wait: Duration,
+    done: impl Fn(&S) -> bool,
+) -> Result<bool, String> {
+    let end = Instant::now() + wait;
+    loop {
+        queue.dispatch_pending(st).map_err(|e| format!("Wayland: {e}"))?;
+        if done(st) {
+            return Ok(true);
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(false);
+        }
+        match queue.flush() {
+            Err(e) if would_block(&e) => {}
+            r => r.map_err(|e| format!("Wayland: {e}"))?,
+        }
+        let Some(guard) = queue.prepare_read() else {
+            continue;
+        };
+        let ready = {
+            let fd = guard.connection_fd();
+            let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+            let t = Timespec::try_from(left.min(Duration::from_millis(50))).unwrap_or_default();
+            poll(&mut fds, Some(&t)).map_err(|e| e.to_string())? > 0
+        };
+        if ready {
+            match guard.read() {
+                Err(e) if would_block(&e) => {}
+                r => {
+                    r.map_err(|e| format!("Wayland: {e}"))?;
+                }
+            }
+        }
+    }
+}
+
 /// The display had nothing to read (or write) just then. `read` and `flush` say so as an error that is not final: the
 /// connection goes on, and the caller asks again.
-fn would_block(e: &WaylandError) -> bool {
+pub(crate) fn would_block(e: &WaylandError) -> bool {
     matches!(e, WaylandError::Io(io) if io.kind() == ErrorKind::WouldBlock)
 }
 

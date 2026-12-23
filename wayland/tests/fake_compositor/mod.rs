@@ -4,9 +4,11 @@
 
 //! A Wayland compositor with no screen, in the test's process: what gasho-senju's clipboards ask of a desktop
 //! (wl_data_device for a window with the keyboard's focus, and ext-data-control). The other apps are the test itself:
-//! it copies, slowly or without ever handing it over, and pastes.
+//! it copies, slowly or without ever handing it over, and pastes. So are the programs that follow the clipboard: one
+//! that reads it as soon as it changes, and one that takes it over with the same content.
 use std::fs::File;
 use std::io::{Read, Write};
+use std::net::Shutdown;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, mpsc};
@@ -41,6 +43,9 @@ use wayland_server::{Client, DataInit, Dispatch, Display, DisplayHandle, GlobalD
 
 /// How long the test waits for what comes at once.
 const WAIT: Duration = Duration::from_secs(5);
+/// How long after a change the desktop reads the clipboard: a program of its own gets to it a moment later, when
+/// gasho-senju's set_selection is done.
+const READS_AFTER: Duration = Duration::from_millis(20);
 
 /// How an app hands over what was copied from it.
 #[derive(Clone, Copy)]
@@ -66,22 +71,24 @@ pub struct FakeCompositor {
 }
 
 impl FakeCompositor {
-    /// A desktop with nothing on its clipboard, and gasho-senju's connection to it.
-    pub fn start() -> (FakeCompositor, wayland_client::Connection) {
-        let (ours, theirs) = UnixStream::pair().unwrap();
+    /// A desktop with nothing on its clipboard.
+    pub fn start() -> FakeCompositor {
         let (asks, rx) = mpsc::channel::<Ask>();
         std::thread::spawn(move || {
             let mut display = Display::<Desktop>::new().unwrap();
-            let mut dh = display.handle();
+            let dh = display.handle();
             dh.create_global::<Desktop, WlCompositor, _>(4, ());
             dh.create_global::<Desktop, WlShm, _>(1, ());
             dh.create_global::<Desktop, WlSeat, _>(5, ());
             dh.create_global::<Desktop, XdgWmBase, _>(1, ());
             dh.create_global::<Desktop, WlDataDeviceManager, _>(3, ());
             dh.create_global::<Desktop, ExtDataControlManagerV1, _>(1, ());
-            dh.insert_client(ours, Arc::new(())).unwrap();
             let mut desktop = Desktop {
                 dh,
+                ended: false,
+                socket: None,
+                read_at_once: None,
+                taken_over: None,
                 serial: 0,
                 clipboard: Clipboard::Nobody,
                 changes: 0,
@@ -92,21 +99,57 @@ impl FakeCompositor {
                 keyboard: None,
                 window: None,
             };
-            loop {
+            while !desktop.ended {
                 let _ = display.dispatch_clients(&mut desktop);
-                loop {
-                    match rx.try_recv() {
-                        Ok(ask) => ask(&mut desktop),
-                        Err(mpsc::TryRecvError::Empty) => break,
-                        Err(mpsc::TryRecvError::Disconnected) => return,
-                    }
+                while let Ok(ask) = rx.try_recv() {
+                    ask(&mut desktop);
                 }
                 let _ = display.flush_clients();
                 sleep(Duration::from_millis(2));
             }
         });
-        let conn = wayland_client::Connection::from_socket(theirs).unwrap();
-        (FakeCompositor { asks }, conn)
+        FakeCompositor { asks }
+    }
+
+    /// Connects gasho-senju to it, each time it is called.
+    pub fn connector(&self) -> impl Fn() -> Result<wayland_client::Connection, String> + Send + Sync + use<> {
+        let asks = self.asks.clone();
+        move || {
+            let (ours, theirs) = UnixStream::pair().map_err(|e| e.to_string())?;
+            asks.send(Box::new(move |desktop: &mut Desktop| desktop.connect(ours)))
+                .map_err(|_| "the compositor ended".to_string())?;
+            wayland_client::Connection::from_socket(theirs).map_err(|e| e.to_string())
+        }
+    }
+
+    /// The compositor ends and starts again, as kwin does after a crash: gasho-senju's connection is cut, and nothing
+    /// is on the clipboard.
+    pub fn restart(&self) {
+        self.ask(|d| {
+            if let Some(socket) = d.socket.take() {
+                socket.shutdown(Shutdown::Both).unwrap();
+            }
+            d.device = None;
+            d.control = None;
+            d.keyboard = None;
+            d.window = None;
+            d.clipboard = Clipboard::Nobody;
+            d.changes += 1;
+        });
+    }
+
+    /// From now on, the desktop reads what is on the clipboard as soon as it changes, to keep a copy of it: mutter and
+    /// KDE's Klipper do.
+    pub fn read_at_once(&self) {
+        let asks = self.asks.clone();
+        self.ask(move |d| d.read_at_once = Some(asks));
+    }
+
+    /// From now on, what gasho-senju puts on the clipboard is read at once and set again, the same, by another client:
+    /// wl-clip-persist does.
+    pub fn take_over_at_once(&self) {
+        let asks = self.asks.clone();
+        self.ask(move |d| d.taken_over = Some(asks));
     }
 
     fn ask<T: Send + 'static>(&self, f: impl FnOnce(&mut Desktop) -> T + Send + 'static) -> T {
@@ -132,16 +175,10 @@ impl FakeCompositor {
             if !d.types()?.contains(&mime) {
                 return None;
             }
-            let (rx, tx) = rustix::pipe::pipe().unwrap();
-            d.hand_over(&mime, tx);
-            Some(rx)
+            Some(d.open(&mime))
         })?;
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut out = Vec::new();
-            let _ = File::from(pipe).read_to_end(&mut out);
-            let _ = tx.send(out);
-        });
+        std::thread::spawn(move || tx.send(read_to_end(pipe)));
         Some(rx.recv_timeout(WAIT).expect("what is on the clipboard is handed over"))
     }
 
@@ -151,6 +188,18 @@ impl FakeCompositor {
             Clipboard::App(_) => Holder::App,
             Clipboard::Senju(_) => Holder::Senju,
         })
+    }
+
+    /// Waits until the clipboard is `holder`'s.
+    pub fn until_held_by(&self, holder: Holder) {
+        let end = Instant::now() + WAIT;
+        while self.holder() != holder {
+            assert!(
+                Instant::now() < end,
+                "timed out waiting for the clipboard to change hands"
+            );
+            sleep(Duration::from_millis(5));
+        }
     }
 
     /// Whether gasho-senju's window is there.
@@ -166,6 +215,18 @@ impl FakeCompositor {
             sleep(Duration::from_millis(5));
         }
     }
+}
+
+impl Drop for FakeCompositor {
+    fn drop(&mut self) {
+        let _ = self.asks.send(Box::new(|d: &mut Desktop| d.ended = true));
+    }
+}
+
+fn read_to_end(pipe: OwnedFd) -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = File::from(pipe).read_to_end(&mut out);
+    out
 }
 
 /// The types a source of gasho-senju offers.
@@ -217,6 +278,14 @@ struct Window {
 
 struct Desktop {
     dh: DisplayHandle,
+    /// Whether the test is done with it.
+    ended: bool,
+    /// gasho-senju's connection, to cut it.
+    socket: Option<UnixStream>,
+    /// Where the desktop that reads the clipboard as soon as it changes asks for it, when it does.
+    read_at_once: Option<mpsc::Sender<Ask>>,
+    /// Where the client that takes the clipboard over from gasho-senju says so, when there is one.
+    taken_over: Option<mpsc::Sender<Ask>>,
     serial: u32,
     clipboard: Clipboard,
     /// How many times the clipboard was set: an offer made before the last one hands nothing over.
@@ -237,6 +306,11 @@ impl Desktop {
         self.serial
     }
 
+    fn connect(&mut self, socket: UnixStream) {
+        self.socket = Some(socket.try_clone().unwrap());
+        self.dh.insert_client(socket, Arc::new(())).unwrap();
+    }
+
     fn set_clipboard(&mut self, to: Clipboard) {
         if let Clipboard::Senju(source) = std::mem::replace(&mut self.clipboard, to) {
             source.cancelled();
@@ -248,6 +322,48 @@ impl Desktop {
             self.tell_device();
         }
         self.tell_control();
+        self.follow();
+    }
+
+    /// The programs that follow the clipboard do their part: it has just changed.
+    fn follow(&mut self) {
+        let types = self.types().unwrap_or_default();
+        let change = self.changes;
+        if let Some(asks) = self.read_at_once.clone()
+            && let Some(mime) = types.first().cloned()
+        {
+            std::thread::spawn(move || {
+                sleep(READS_AFTER);
+                let _ = asks.send(Box::new(move |d: &mut Desktop| {
+                    if d.changes == change {
+                        let pipe = d.open(&mime);
+                        std::thread::spawn(move || read_to_end(pipe));
+                    }
+                }));
+            });
+        }
+        if matches!(self.clipboard, Clipboard::Senju(_))
+            && let Some(asks) = self.taken_over.clone()
+        {
+            let pipes: Vec<(String, OwnedFd)> = types
+                .into_iter()
+                .map(|t| {
+                    let pipe = self.open(&t);
+                    (t, pipe)
+                })
+                .collect();
+            std::thread::spawn(move || {
+                let content: Vec<(String, Answer)> = pipes
+                    .into_iter()
+                    .map(|(t, pipe)| (t, Answer::Now(Vec::leak(read_to_end(pipe)))))
+                    .collect();
+                let _ = asks.send(Box::new(move |d: &mut Desktop| {
+                    if d.changes == change {
+                        d.set_clipboard(Clipboard::App(content));
+                    }
+                }));
+            });
+        }
     }
 
     /// The types on the clipboard (None: nothing is there).
@@ -257,6 +373,13 @@ impl Desktop {
             Clipboard::App(content) => Some(content.iter().map(|(t, _)| t.clone()).collect()),
             Clipboard::Senju(source) => Some(source.types()),
         }
+    }
+
+    /// The pipe that whoever has the clipboard writes what it has of the type to.
+    fn open(&mut self, mime: &str) -> OwnedFd {
+        let (rx, tx) = rustix::pipe::pipe().unwrap();
+        self.hand_over(mime, tx);
+        rx
     }
 
     /// Whoever has the clipboard writes what it has of the type to `fd`.

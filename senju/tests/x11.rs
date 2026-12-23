@@ -4,8 +4,8 @@
 
 //! gasho-senju on an X display of its own (Xvfb), with a fake Gasho server: it registers, connects, and a test window
 //! is captured, clicked and typed into (Japanese too); it waits for the person while the screen is locked, their touch
-//! and the stop key stop it (held down, the key is one press), it types what it is asked in a second layout, and a
-//! command it cannot read is answered by its requestId.
+//! and the stop key stop it (held down, the key is one press), it types what it is asked in a second layout and where
+//! XTest's keyboard has another layout than the person's, and a command it cannot read is answered by its requestId.
 //!
 //! It sends input to the display, so it runs only on the one GASHO_SENJU_TEST_DISPLAY names (":99"), never on
 //! DISPLAY. Without it, it is skipped; with GASHO_SENJU_REQUIRE_X11=1 (CI), it fails instead.
@@ -20,9 +20,10 @@ use base64::Engine;
 use gasho_senju_core::image::Frame;
 use gasho_senju_testhub::{Answer, CODE, DEVICE_ID, TestHub};
 use serde_json::{Value, json};
-use x11rb::connection::Connection;
+use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::Event;
 use x11rb::protocol::screensaver::{self, ConnectionExt as _};
+use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{self, ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask, Rectangle};
 use x11rb::protocol::xtest::ConnectionExt as _;
@@ -274,6 +275,11 @@ impl Locked {
 struct Person {
     conn: RustConnection,
     root: xproto::Window,
+    /// XInput2's ids of XTest's keyboard, and of the display's own (Xvfb's), which stands for a physical one.
+    xtest_keyboard: u8,
+    own_keyboard: u8,
+    /// Where XInput's events start among the X server's.
+    xinput_events: u8,
 }
 
 impl Person {
@@ -281,7 +287,32 @@ impl Person {
         let (conn, screen) = x11rb::connect(Some(display)).unwrap();
         let root = conn.setup().roots[screen].root;
         conn.xkb_use_extension(1, 0).unwrap().reply().unwrap();
-        Person { conn, root }
+        conn.xinput_xi_query_version(2, 2).unwrap().reply().unwrap();
+        let devices = conn
+            .xinput_xi_query_device(xinput::Device::ALL)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .infos;
+        let keyboard = |xtest: bool| {
+            devices
+                .iter()
+                .find(|d| {
+                    d.type_ == xinput::DeviceType::SLAVE_KEYBOARD
+                        && String::from_utf8_lossy(&d.name).contains("XTEST") == xtest
+                })
+                .expect("the display has XTest's keyboard and one of its own")
+                .deviceid as u8
+        };
+        let (xtest_keyboard, own_keyboard) = (keyboard(true), keyboard(false));
+        let extension = conn.extension_information(xinput::X11_EXTENSION_NAME).unwrap().unwrap();
+        Person {
+            conn,
+            root,
+            xtest_keyboard,
+            own_keyboard,
+            xinput_events: extension.first_event,
+        }
     }
 
     fn moves(&self, x: i16, y: i16) {
@@ -314,10 +345,26 @@ impl Person {
 
     /// Presses keys together and keeps them down for `held` (the X server repeats the last one meanwhile).
     fn holds(&self, syms: &[u32], held: Duration) {
+        self.sends(syms, held, [xproto::KEY_PRESS_EVENT, xproto::KEY_RELEASE_EVENT], 0);
+    }
+
+    /// Presses keys together on the display's own keyboard, as on a physical one: the master keyboard takes its layout.
+    fn presses_on_own_keyboard(&self, syms: &[u32]) {
+        let events = [xinput::DEVICE_KEY_PRESS_EVENT, xinput::DEVICE_KEY_RELEASE_EVENT];
+        self.sends(
+            syms,
+            Duration::ZERO,
+            events.map(|e| self.xinput_events + e),
+            self.own_keyboard,
+        );
+    }
+
+    /// Keys go down with the first of `events`, and up with the other, on `device` (XTest's own for the core events).
+    fn sends(&self, syms: &[u32], held: Duration, [press, release]: [u8; 2], device: u8) {
         let codes: Vec<u8> = syms.iter().map(|s| self.keycode(*s)).collect();
         for c in &codes {
             self.conn
-                .xtest_fake_input(xproto::KEY_PRESS_EVENT, *c, 0, self.root, 0, 0, 0)
+                .xtest_fake_input(press, *c, 0, self.root, 0, 0, device)
                 .unwrap();
             self.conn.sync().unwrap();
             sleep(Duration::from_millis(30));
@@ -325,7 +372,7 @@ impl Person {
         sleep(held);
         for c in codes.iter().rev() {
             self.conn
-                .xtest_fake_input(xproto::KEY_RELEASE_EVENT, *c, 0, self.root, 0, 0, 0)
+                .xtest_fake_input(release, *c, 0, self.root, 0, 0, device)
                 .unwrap();
             self.conn.sync().unwrap();
         }
@@ -355,6 +402,16 @@ struct Layouts(String);
 impl Layouts {
     fn set(display: &str, layouts: &str) -> Layouts {
         let out = setxkbmap(display, layouts).expect("setxkbmap runs (x11-xkb-utils)");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        Layouts(display.to_string())
+    }
+
+    /// Gives one keyboard (XInput2's id) a layout, with xkbcomp (of x11-xkb-utils too). The master keyboard takes it
+    /// as well when that keyboard was used last.
+    fn set_one(display: &str, keyboard: u8, layout: &str) -> Layouts {
+        let script =
+            format!("setxkbmap -display {display} -layout {layout} -print | xkbcomp -w 0 -i {keyboard} - {display}");
+        let out = Command::new("sh").args(["-c", &script]).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         Layouts(display.to_string())
     }
@@ -631,6 +688,18 @@ async fn on_xvfb_it_captures_clicks_and_types_japanese_and_the_person_stops_it()
     person.uses_layout(0);
     sleep(Duration::from_millis(500));
     types(&mut conn, &window, "first-layout-again", "Back, 2*2=4.").await;
+    drop(layouts);
+
+    // XTest's keyboard has another layout than the person's, as where the X server's settings give one to the physical
+    // keyboards alone (localectl set-x11-keymap). After the person used theirs, what it types comes as it was asked
+    // from the first character (4rtofl/Gasho.Epic#1650).
+    let layouts = Layouts::set_one(&display, person.xtest_keyboard, "jp");
+    person.presses_on_own_keyboard(&STOP_KEY);
+    conn.status_until(|s| s["stopped"] == true).await;
+    sleep(Duration::from_millis(1200));
+    person.presses_on_own_keyboard(&STOP_KEY);
+    conn.status_until(|s| s["stopped"] == false).await;
+    types(&mut conn, &window, "layout-of-xtest", "@abc [x] こんにちは").await;
     drop(layouts);
 
     // The record has the commands and their answers, not the images.

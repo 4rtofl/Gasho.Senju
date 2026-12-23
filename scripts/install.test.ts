@@ -152,11 +152,23 @@ function makeRelease(machine: Machine, o: { registerExit?: number; versionExit?:
   return { dir, home, apps, releases, script, log };
 }
 
-/** Runs install.sh as `curl … | sh -s -- …` does (the script on stdin), as `machine`, in a desktop session or not. */
-function runScript(m: Made, machine: string, args: string[], o: { desktop?: boolean; env?: Record<string, string> } = {}) {
+/**
+ * A program of the system's that fails as on a full disk, a part of its file written, when `when` (a condition of sh)
+ * holds: install.sh runs it as <name> <from> <to>.
+ */
+function failing(name: "cp" | "mv", when: string, part: string): string {
+  return `if ${when}; then\n  ${part}\n  echo "${name}: $2: No space left on device" >&2\n  exit 1\nfi\nexec /bin/${name} "$@"`;
+}
+
+/**
+ * Runs install.sh as `curl … | sh -s -- …` does (the script on stdin), as `machine`, in a desktop session or not, with
+ * `tools` (the text of each) in place of the system's.
+ */
+function runScript(m: Made, machine: string, args: string[], o: { desktop?: boolean; env?: Record<string, string>; tools?: Record<string, string> } = {}) {
   const tmp = path.join(m.dir, "tmp");
   fs.mkdirSync(tmp, { recursive: true });
   const bin = fs.existsSync(path.join(m.dir, "bin")) ? path.join(m.dir, "bin") : fakeTools(m.dir, machine, m.log);
+  for (const [name, body] of Object.entries(o.tools ?? {})) fs.writeFileSync(path.join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (v !== undefined && !/^(DISPLAY|WAYLAND_DISPLAY|XDG_CONFIG_HOME|GASHO_SENJU_CONFIG|GASHO_SENJU_CODE)$/.test(k)) env[k] = v;
@@ -250,6 +262,61 @@ test("on macOS, an app there is replaced by the new one", () => {
   assert.ok(!fs.existsSync(path.join(old, "old-file")));
   assert.ok(fs.existsSync(path.join(old, "MacOS/gasho-senju")));
   assert.deepEqual(fs.readdirSync(m.apps), [APP]);
+});
+
+test("on Linux, a new gasho-senju that cannot be written leaves the one running as it is", () => {
+  const m = makeRelease("linux-x64");
+  const bin = path.join(m.home, ".local/bin");
+  fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(path.join(bin, "gasho-senju"), "the version before\n");
+  const r = runScript(m, "linux-x64", REGISTER, { desktop: true, tools: { cp: failing("cp", "true", 'echo part > "$2"') } });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /No space left on device/);
+  assert.match(r.stderr, /could not write .*\/\.local\/bin\/gasho-senju\.new, so the gasho-senju here was left as it was/);
+  assert.ok(!ran(m).some((l) => l.startsWith("pkill")), ran(m).join("\n"));
+  assert.deepEqual(fs.readdirSync(bin), ["gasho-senju"]);
+  assert.equal(fs.readFileSync(path.join(bin, "gasho-senju"), "utf8"), "the version before\n");
+});
+
+test("on macOS, an app that cannot be replaced is opened again as it was", () => {
+  const cases = {
+    "the new one cannot be put there": failing("mv", `[ "\${1%/release/*}" != "$1" ]`, 'mkdir -p "$2/Contents" && echo part > "$2/Contents/part"'),
+    "the one before cannot be moved away": failing("mv", `[ "\${2%/before.app}" != "$2" ]`, ":"),
+  };
+  for (const [what, mv] of Object.entries(cases)) {
+    const m = makeRelease("darwin-arm64");
+    const app = path.join(m.apps, APP);
+    fs.mkdirSync(path.join(app, "Contents"), { recursive: true });
+    fs.writeFileSync(path.join(app, "Contents/old-file"), "of the version before\n");
+    const r = runScript(m, "darwin-arm64", REGISTER, { tools: { mv } });
+    assert.equal(r.status, 1, what);
+    assert.match(r.stderr, /No space left on device/, what);
+    assert.deepEqual(ran(m).slice(-2), [`pkill -U ${UID} -x gasho-senju`, `open -a ${app}`], what);
+    assert.deepEqual(fs.readdirSync(app), ["Contents"], what);
+    assert.deepEqual(fs.readdirSync(path.join(app, "Contents")), ["old-file"], what);
+  }
+
+  // With none before, nothing is left there, nor opened.
+  const m = makeRelease("darwin-arm64");
+  const r = runScript(m, "darwin-arm64", REGISTER, { tools: { mv: cases["the new one cannot be put there"] } });
+  assert.equal(r.status, 1);
+  assert.deepEqual(fs.readdirSync(m.apps), []);
+  assert.ok(!ran(m).some((l) => l.startsWith("open")), ran(m).join("\n"));
+});
+
+test("the new gasho-senju is started even when its start at each login cannot be written", async () => {
+  for (const machine of ["linux-x64", "darwin-arm64"] as const) {
+    const m = makeRelease(machine);
+    // A file where the folder goes.
+    const folder = path.join(m.home, machine === "linux-x64" ? ".config/autostart" : "Library/LaunchAgents");
+    fs.mkdirSync(path.dirname(folder), { recursive: true });
+    fs.writeFileSync(folder, "");
+    const r = runScript(m, machine, REGISTER, { desktop: true });
+    assert.equal(r.status, 1, machine);
+    assert.match(r.stderr, /gasho-senju does not start at the next login/, machine);
+    const started = machine === "linux-x64" ? "gasho-senju run" : `open -a ${path.join(m.apps, APP)}`;
+    assert.ok((await ranEventually(m, started)).includes(started), `${machine}: ${ran(m).join("\n")}`);
+  }
 });
 
 test("another user's gasho-senju is neither stopped nor waited for", () => {

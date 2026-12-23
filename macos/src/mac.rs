@@ -830,3 +830,27 @@ impl Platform for Macos {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_keys_own_flags_are_those_macos_gives_it() {
+        // A source with a state of its own: no key held on this Mac counts. The event is made, not posted.
+        let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
+        let named = "Left Right Up Down Home End PageUp PageDown Delete Insert Return Tab Space Escape BackSpace";
+        let keys = named
+            .split(' ')
+            .map(str::to_string)
+            .chain((1..=19).map(|n| format!("F{n}")))
+            .map(|k| keys::parse_key(&k).unwrap())
+            .chain(('!'..='~').map(Key::Char));
+        for key in keys {
+            let (code, _) = keycode::of_key(&key).unwrap();
+            let e = CGEvent::new_keyboard_event(Some(&source), code, true).unwrap();
+            let own = CGEvent::flags(Some(&e)) & (CGEventFlags::MaskSecondaryFn | CGEventFlags::MaskNumericPad);
+            assert_eq!(keycode::flags_of(code, 0), own.0, "{key:?}");
+        }
+    }
+}

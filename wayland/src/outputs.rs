@@ -7,12 +7,16 @@
 //! kwin's goes on as it was when only the scale or the place of its output changes, and KDE's portal keeps moving the
 //! pointer in the coordinates the session started with.
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
 
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::error::TryRecvError;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_output::{self, Transform, WlOutput};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::{self, ZxdgOutputManagerV1};
 use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::{self, ZxdgOutputV1};
 
@@ -59,10 +63,103 @@ impl Watch {
     }
 }
 
-/// Tells `changed` whenever the outputs change, from a thread of its own. One change may be told more than once, as
-/// the compositor tells it in pieces.
-pub fn watch(changed: UnboundedSender<()>) -> Result<(), String> {
-    let conn = Connection::connect_to_env().map_err(|e| format!("cannot connect to the Wayland display: {e}"))?;
+/// How long the compositor is waited for as a watch begins.
+const ANSWER: Duration = Duration::from_secs(5);
+
+type Connect = dyn Fn() -> Result<Connection, String> + Send + Sync;
+
+/// The changes of the desktop's outputs, watched for on a connection to the compositor of its own. The connection goes
+/// with the compositor (kwin started again, 4rtofl/Gasho.Epic#1646), and `watch` makes another.
+pub struct Outputs {
+    connect: Arc<Connect>,
+    /// The changes of the watch under way. It is closed when that watch is over.
+    changes: Option<UnboundedReceiver<()>>,
+    /// The outputs as they were when that watch began have not come yet.
+    beginning: Option<oneshot::Receiver<Result<(), String>>>,
+}
+
+impl Outputs {
+    /// `connect`: makes a connection to the compositor.
+    pub fn new(connect: impl Fn() -> Result<Connection, String> + Send + Sync + 'static) -> Outputs {
+        Outputs {
+            connect: Arc::new(connect),
+            changes: None,
+            beginning: None,
+        }
+    }
+
+    /// Watches the outputs from as they are now on: the changes until now are let go of, and a watch that is over
+    /// begins anew.
+    pub async fn watch(&mut self) -> Result<(), String> {
+        let over = |changes: &mut UnboundedReceiver<()>| loop {
+            match changes.try_recv() {
+                Ok(()) => {}
+                Err(e) => return e == TryRecvError::Disconnected,
+            }
+        };
+        if self.changes.as_mut().is_none_or(over) {
+            let (told, changes) = unbounded_channel();
+            let (began, beginning) = oneshot::channel();
+            let connect = self.connect.clone();
+            // In a thread from the connection on: a compositor that is just coming back takes it, and answers later.
+            std::thread::Builder::new()
+                .name("wayland-outputs".into())
+                .spawn(move || tell_changes(connect.as_ref(), began, &told))
+                .map_err(|e| e.to_string())?;
+            self.changes = Some(changes);
+            self.beginning = Some(beginning);
+        }
+        let Some(beginning) = &mut self.beginning else {
+            return Ok(());
+        };
+        let Ok(began) = tokio::time::timeout(ANSWER, beginning).await else {
+            return Err("the compositor does not answer".into());
+        };
+        self.beginning = None;
+        let began = began.unwrap_or_else(|_| Err("the watch ended".into()));
+        if began.is_err() {
+            self.changes = None;
+        }
+        began
+    }
+
+    /// Until the outputs change, or the compositor goes and they go with it. Never, while nothing is watched. One
+    /// change may be told more than once, as the compositor tells it in pieces.
+    pub async fn changed(&mut self) {
+        let Some(changes) = &mut self.changes else {
+            return std::future::pending().await;
+        };
+        if changes.recv().await.is_none() {
+            self.changes = None;
+        }
+    }
+}
+
+/// Tells `changed` whenever the outputs change, until the compositor goes. `began`: told once the outputs are there as
+/// they are now, or why they are not.
+fn tell_changes(connect: &Connect, began: oneshot::Sender<Result<(), String>>, changed: &UnboundedSender<()>) {
+    let (mut queue, mut w) = match begin(connect) {
+        Ok(watch) => watch,
+        Err(e) => {
+            let _ = began.send(Err(e));
+            return;
+        }
+    };
+    let mut told = w.outputs.clone();
+    let _ = began.send(Ok(()));
+    while queue.blocking_dispatch(&mut w).is_ok() {
+        if w.outputs != told {
+            told = w.outputs.clone();
+            if changed.send(()).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// Connects to the compositor and has the outputs as they are now.
+fn begin(connect: &Connect) -> Result<(EventQueue<Watch>, Watch), String> {
+    let conn = connect()?;
     let (globals, mut queue) = registry_queue_init::<Watch>(&conn).map_err(|e| e.to_string())?;
     let qh = queue.handle();
     let mut w = Watch {
@@ -80,26 +177,10 @@ pub fn watch(changed: UnboundedSender<()>) -> Result<(), String> {
     for (name, version) in there {
         w.bind(name, version, &qh);
     }
-    // The outputs as they are now, which is no change.
     for _ in 0..2 {
         queue.roundtrip(&mut w).map_err(|e| e.to_string())?;
     }
-    std::thread::Builder::new()
-        .name("wayland-outputs".into())
-        .spawn(move || {
-            let mut told = w.outputs.clone();
-            // Until the compositor goes.
-            while queue.blocking_dispatch(&mut w).is_ok() {
-                if w.outputs != told {
-                    told = w.outputs.clone();
-                    if changed.send(()).is_err() {
-                        return;
-                    }
-                }
-            }
-        })
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    Ok((queue, w))
 }
 
 impl Dispatch<WlRegistry, GlobalListContents> for Watch {

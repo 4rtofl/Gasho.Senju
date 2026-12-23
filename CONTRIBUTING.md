@@ -105,6 +105,7 @@ Xvfb を入れられない機械では、Xvfb の入ったコンテナー（`ubu
 
 - 画面の構成が変わると（GNOME は向き、KDE は拡大率）、変わったあとの大きさの、今の絵が返り、変わったあとの座標で押すと届くこと。restore token が使えないと、人を待つこと
 - GNOME がロックでセッションを閉じると、人を待ち、解けると、また命令が通ること。ロックされていないのにセッションが閉じると、止まること（この 2 つは GNOME だけ）
+- ポータル（xdg-desktop-portal）か、その裏の xdg-desktop-portal-gnome・-kde を終わらせて起動し直すと、止めるキーを 1 度だけ頼み直し、共有を開き直して、押すと届き、止めるキーで止まること
 
 この試験は画面に入力を送るので、`GASHO_SENJU_TEST_WAYLAND` で名前を挙げた Wayland の画面でだけ動き、`WAYLAND_DISPLAY` の画面では動きません。名前が無いときは飛ばします。CI は `GASHO_SENJU_REQUIRE_WAYLAND=1` を付けるので、飛ばさずに落ちます。
 
@@ -139,6 +140,11 @@ CI の `test (linux-wayland-kde)` は、`ubuntu-22.04` のランナーで流し�
 `GASHO_SENJU_SHOT_DIR` にフォルダーを渡すと、試験で撮った画面を PNG で残します。CI では、artifact `wayland-gnome-shots`・`wayland-kde-shots` に置きます。試験が落ちると、`desktop.sh` が画面の記録（コンポジターとポータルの出力）の末尾を出します。
 
 日本語を貼るときに、コピーしてあった中身を消さないことは、`wayland/tests/clipboard.rs` でも確かめます。試験の中に仮のコンポジター（`wayland/tests/fake_compositor/`）を立て、GNOME・KDE 用と Hyprland 用のクリップボードの両方を、中身を渡さないアプリや、貼っているあいだにコピーするアプリを相手に動かします。画面は要らず、CI の `test (linux-x64)` で流れます。
+
+次の 2 つも、画面は要らず、CI の `test (linux-x64)` で流れます。
+
+- `wayland/tests/stop_key.rs`：ポータルが起動し直したときに止めるキーを頼み直すこと、起動し直しが無ければ 1 度しか頼まないこと、1 回押すと 1 回だけ届くこと、人が断ったら頼み直さないこと。試験ごとに `dbus-daemon`（Debian・Ubuntu の `dbus` パッケージ）で自分の D-Bus を立て、仮のポータルを相手に動かします。Hyprland の止めるキーも同じコードです
+- `wayland/tests/outputs.rs`：コンポジターが起動し直したあとも、画面の構成の変化を知ること。試験の中の仮のコンポジターを相手に動かします
 
 ### Windows の試験
 

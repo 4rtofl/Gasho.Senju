@@ -15,7 +15,8 @@
 //! A session is of the screens as they were when it started. When they change, the desktop ends the streams of those
 //! that did (GNOME) or goes on as before (KDE, when only the scale or the place changes: `outputs` tells): gasho-senju
 //! closes the session and opens another with the restore token, and refuses commands meanwhile. GNOME also closes every
-//! session as it locks: gasho-senju waits for the person to unlock it, and opens another. A session that the desktop
+//! session as it locks: gasho-senju waits for the person to unlock it, and opens another. A session is gone too when
+//! the portals are started again (an update or a crash: `bus` tells), and another takes its place. One that the desktop
 //! closes otherwise is one the person ended, and stops gasho-senju.
 //!
 //! What X11's part has and this does not: Wayland lets no client see the person's input or take a key for itself, so
@@ -23,11 +24,13 @@
 //! stops gasho-senju by ending the sharing where the desktop shows it (GNOME's top bar, KDE's notification), and the
 //! desktop's own mark says that the screen is shared.
 #![cfg(target_os = "linux")]
+pub mod bus;
 pub mod capture;
 pub mod clipboard;
 pub mod hyprland;
 pub mod outputs;
 pub mod portal;
+pub mod stop_key;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -36,17 +39,20 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use ashpd::desktop::remote_desktop::Axis;
+use ashpd::zbus;
 use futures_util::StreamExt;
 use gasho_senju_core::image::Frame;
 use gasho_senju_core::keys::{self, Combo, Key, Modifier, Named};
 use gasho_senju_core::platform::{Button, Display, Event, Events, Failure, Platform, Result};
 use gasho_senju_core::protocol::SenjuPlatform;
 use gasho_senju_x11::keysym;
-use tokio::sync::mpsc::{self, UnboundedReceiver};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
+use crate::bus::{Portals, path_of};
 use crate::capture::Capture;
 use crate::clipboard::Clipboard;
+use crate::outputs::Outputs;
 use crate::portal::{Live, NotStarted, StreamInfo};
 
 /// gasho-senju's app ID: the portals know it by this, with its .desktop file.
@@ -125,8 +131,8 @@ struct Sharing {
 
 /// How a session came to its end.
 enum End {
-    /// The desktop's screens changed.
-    Changed,
+    /// It is over, and not by the person: why.
+    Changed(&'static str),
     /// The desktop closed it.
     Closed,
     /// It did not start: the person said no.
@@ -143,6 +149,9 @@ impl From<NotStarted> for End {
         }
     }
 }
+
+const SCREENS_CHANGED: &str = "the desktop's screens changed";
+const PORTAL_AGAIN: &str = "the portal was started again";
 
 const ASKING: &str = "デスクトップが、gasho-senju に画面を見せて操作させてよいかを人に聞いています。人がデスクトップの問いに答えてください（次からは聞かずに戻ります）。";
 const DENIED: &str = "デスクトップの問いで、gasho-senju に画面を見せて操作させることが許されませんでした。許すときは、人が gasho-senju を起動し直して、問いに答えてください。";
@@ -180,7 +189,7 @@ struct Inner {
     /// of that one.
     began_with: AtomicU64,
     clipboard: Mutex<Option<Clipboard>>,
-    bus: Option<ashpd::zbus::Connection>,
+    portals: Portals,
     events: Events,
     options: Options,
     /// KDE's portal takes a wheel's turn as a distance, not as notches.
@@ -191,7 +200,7 @@ struct Inner {
     sent_at: Mutex<Option<Instant>>,
     /// The stop key the desktop gave (GlobalShortcuts), when it gave one gasho-senju can read.
     stop_key: Mutex<Option<Combo>>,
-    /// It is asked for once: its session is apart from the screens'.
+    /// It is asked for with the first session of the screens, and kept apart from them after (`stop_key::keep`).
     stop_key_asked: AtomicBool,
 }
 
@@ -401,10 +410,10 @@ impl Wayland {
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
-        let bus = rt.block_on(async {
-            portal::register(APP_ID).await;
-            portal::check().await?;
-            Ok::<_, String>(ashpd::zbus::Connection::session().await.ok())
+        let portals = rt.block_on(async {
+            let portals = Portals::open(None, APP_ID).await?;
+            portal::check(&portals.now().conn).await?;
+            Ok::<_, String>(portals)
         })?;
         let kde = std::env::var("XDG_CURRENT_DESKTOP")
             .unwrap_or_default()
@@ -418,7 +427,7 @@ impl Wayland {
             opened: AtomicU64::new(0),
             began_with: AtomicU64::new(0),
             clipboard: Mutex::default(),
-            bus,
+            portals,
             events,
             options,
             kde,
@@ -427,10 +436,10 @@ impl Wayland {
             stop_key: Mutex::new(None),
             stop_key_asked: AtomicBool::new(false),
         });
-        let (changed, outputs) = mpsc::unbounded_channel();
-        if let Err(e) = outputs::watch(changed) {
-            eprintln!("gasho-senju: cannot see the desktop's outputs change ({e}): only the ends of their streams");
-        }
+        let outputs = Outputs::new(|| {
+            wayland_client::Connection::connect_to_env()
+                .map_err(|e| format!("cannot connect to the Wayland display: {e}"))
+        });
         let me = s.clone();
         s.rt.spawn(async move { me.run(outputs).await });
         Ok(Wayland { s })
@@ -447,16 +456,42 @@ impl Inner {
         self.changed.notify_all();
     }
 
-    /// Keeps a session of the desktop's: opens another when the screens changed and when a lock is over, until the
-    /// person ends the sharing or has to start gasho-senju again.
-    async fn run(self: Arc<Inner>, mut outputs: UnboundedReceiver<()>) {
+    /// Keeps a session of the desktop's: opens another when the screens changed, when a lock is over and when the
+    /// portal was started again, until the person ends the sharing or has to start gasho-senju again.
+    async fn run(self: Arc<Inner>, mut outputs: Outputs) {
         let (mut failed, mut short) = (0, 0);
         loop {
             let began = Instant::now();
-            let end = self.share(&mut outputs).await;
+            let at = self.portals.now();
+            let mut session = None;
+            let mut end = tokio::select! {
+                biased;
+                // Nothing of the session's tells: it only stops working.
+                () = self.portals.started_again(&at) => End::Changed(PORTAL_AGAIN),
+                end = self.share(&at.conn, &mut outputs, &mut session) => end,
+            };
+            let mut locked = false;
+            if matches!(end, End::Closed) {
+                tokio::select! {
+                    biased;
+                    // It may be back only by the call that asked for the session's end.
+                    () = self.portals.started_again(&at) => {}
+                    l = self.locked_within(LOCK_SEEN) => locked = l,
+                }
+            }
+            if self.portals.now().portal != at.portal {
+                self.set_phase(Phase::Reopening);
+                if let Some(session) = &session {
+                    self.portals.close(session).await;
+                }
+                // The session went with the portal: no one ended the sharing.
+                if !locked && !matches!(end, End::Denied) {
+                    end = End::Changed(PORTAL_AGAIN);
+                }
+            }
             match end {
-                End::Changed => {
-                    eprintln!("gasho-senju: the desktop's screens changed: opening the session again");
+                End::Changed(why) => {
+                    eprintln!("gasho-senju: {why}: opening the session again");
                     failed = 0;
                     // Screens that keep changing are not asked for one time after another.
                     short = if began.elapsed() < Duration::from_secs(10) {
@@ -469,7 +504,7 @@ impl Inner {
                     }
                 }
                 End::Closed => {
-                    if self.locked_within(LOCK_SEEN).await {
+                    if locked {
                         self.until_unlocked().await;
                         failed = 0;
                         continue;
@@ -501,15 +536,23 @@ impl Inner {
         }
     }
 
-    /// One session of the desktop's, from its start to its end.
-    async fn share(self: &Arc<Inner>, outputs: &mut UnboundedReceiver<()>) -> End {
+    /// One session of the desktop's, from its start to its end. `path`: where it is on the bus, once it is there.
+    async fn share(
+        self: &Arc<Inner>,
+        conn: &zbus::Connection,
+        outputs: &mut Outputs,
+        path: &mut Option<String>,
+    ) -> End {
         // The session starts with the screens as they are now.
-        while outputs.try_recv().is_ok() {}
+        if let Err(e) = outputs.watch().await {
+            eprintln!("gasho-senju: cannot see the desktop's outputs change ({e}): only the ends of their streams");
+        }
         let asking = self.say_asking();
-        let (remote, session) = match portal::create().await {
+        let (remote, session) = match portal::create(conn).await {
             Ok((remote, session)) => (remote, Arc::new(session)),
             Err(e) => return e.into(),
         };
+        *path = Some(path_of(&session));
         // Heard from the first: the desktop may close it while it asks the person, or before the first frames.
         let closed = match session.receive_closed().await {
             Ok(closed) => closed,
@@ -518,7 +561,7 @@ impl Inner {
         let mut closed = std::pin::pin!(closed);
         let token_path = self.token_path();
         let token = portal::load_token(&token_path);
-        let mut start = std::pin::pin!(portal::start(remote, session.clone(), token.as_deref()));
+        let mut start = std::pin::pin!(portal::start(conn, remote, session.clone(), token.as_deref()));
         let started = tokio::select! {
             biased;
             started = &mut start => started,
@@ -549,11 +592,8 @@ impl Inner {
             None => eprintln!("gasho-senju: the desktop gave no restore token: it will ask again next time"),
         }
         // The stop key: the desktop may ask the person too.
-        if !self.stop_key_asked.swap(true, Ordering::SeqCst)
-            && let Some(stop) = self.take_stop_key().await
-        {
-            let me = self.clone();
-            tokio::spawn(async move { me.listen(stop).await });
+        if !self.stop_key_asked.swap(true, Ordering::SeqCst) {
+            self.take_stop_key().await;
         }
         drop(asking);
         let (over, mut changed) = mpsc::unbounded_channel();
@@ -593,7 +633,7 @@ impl Inner {
         tokio::select! {
             _ = closed.next() => ended = true,
             _ = changed.recv() => {}
-            Some(()) = outputs.recv() => moved = true,
+            () = outputs.changed() => moved = true,
         }
         // No picture and no input of the screens as they were, from here on.
         self.set_phase(Phase::Reopening);
@@ -601,7 +641,7 @@ impl Inner {
             tokio::select! {
                 _ = closed.next(), if !ended => ended = true,
                 Some(()) = changed.recv() => {}
-                Some(()) = outputs.recv() => moved = true,
+                () = outputs.changed() => moved = true,
                 () = tokio::time::sleep(QUIET) => break,
             }
         }
@@ -611,7 +651,7 @@ impl Inner {
         if ended && !(self.kde && moved) {
             End::Closed
         } else {
-            End::Changed
+            End::Changed(SCREENS_CHANGED)
         }
     }
 
@@ -637,9 +677,8 @@ impl Inner {
 
     /// Whether the desktop says that it is locked, now or within `wait`.
     async fn locked_within(&self, wait: Duration) -> bool {
-        let Some(bus) = &self.bus else { return false };
         let locked = async {
-            while !portal::locked(bus).await {
+            while !portal::locked(self.portals.bus()).await {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         };
@@ -648,54 +687,47 @@ impl Inner {
 
     /// Waits for the person to unlock the desktop.
     async fn until_unlocked(&self) {
-        let Some(bus) = &self.bus else { return };
         eprintln!("gasho-senju: the desktop is locked: the session opens again once it is unlocked");
         self.set_phase(Phase::Locked);
         (self.events)(Event::NeedsHuman(Some(LOCKED.into())));
-        while portal::locked(bus).await {
+        while portal::locked(self.portals.bus()).await {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         self.set_phase(Phase::Reopening);
     }
 
-    /// Asks the desktop for the stop key. Without one (no GlobalShortcuts portal, as on GNOME 45 to 47, or the person
-    /// said no), the person stops gasho-senju by ending the desktop's sharing.
-    async fn take_stop_key(&self) -> Option<portal::StopKey> {
-        let trigger = trigger_of(&self.options.stop_key).expect("the stop key was read at the start");
-        let got = portal::stop_key(&trigger, STOP_DESCRIPTION).await;
-        let (combo, said) = stop_key_given(
-            &self.options.stop_key,
-            &trigger,
-            got.as_ref().map(|k| k.trigger.as_str()).map_err(String::as_str),
-        );
-        eprintln!("gasho-senju: {said}");
-        (self.events)(Event::Note(said));
-        *self.stop_key.lock().unwrap_or_else(|e| e.into_inner()) = combo;
-        got.ok()
+    /// Asks the desktop for the stop key, and keeps it from then on. Without one (no GlobalShortcuts portal, as on
+    /// GNOME 45 to 47, or the person said no), the person stops gasho-senju by ending the desktop's sharing. Returns
+    /// once the desktop has answered.
+    async fn take_stop_key(self: &Arc<Inner>) {
+        let (tell, answered) = oneshot::channel();
+        let me = self.clone();
+        tokio::spawn(async move {
+            let asked = &me.options.stop_key;
+            let trigger = trigger_of(asked).expect("the stop key was read at the start");
+            let mut tell = Some(tell);
+            let given = |got: std::result::Result<String, String>| {
+                let (combo, said) = stop_key_given(asked, &trigger, got.as_deref().map_err(String::as_str));
+                eprintln!("gasho-senju: {said}");
+                (me.events)(Event::Note(said));
+                *me.stop_key.lock().unwrap_or_else(|e| e.into_inner()) = combo;
+                if let Some(tell) = tell.take() {
+                    let _ = tell.send(());
+                }
+            };
+            stop_key::keep(&me.portals, &trigger, given, || me.stop_key_pressed()).await;
+        });
+        let _ = answered.await;
     }
 
-    /// For as long as gasho-senju runs: the stop key pressed is the core's.
-    async fn listen(&self, stop: portal::StopKey) {
-        let activated = match stop.portal.receive_activated().await {
-            Ok(a) => a,
-            Err(e) => {
-                eprintln!("gasho-senju: the stop key is not heard ({e})");
-                return;
-            }
-        };
-        let mut activated = std::pin::pin!(activated);
-        while let Some(a) = activated.next().await {
-            // gasho-senju has one session of the portal: its shortcut is the stop key.
-            if a.shortcut_id() != portal::STOP_SHORTCUT {
-                continue;
-            }
-            let own = self
-                .sent_at
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some_and(|t| t.elapsed() < OWN_INPUT);
-            (self.events)(Event::StopKey { person: !own });
-        }
+    /// The stop key pressed is the core's.
+    fn stop_key_pressed(&self) {
+        let own = self
+            .sent_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|t| t.elapsed() < OWN_INPUT);
+        (self.events)(Event::StopKey { person: !own });
     }
 
     fn fail(&self, e: String) {
@@ -896,8 +928,8 @@ impl Platform for Wayland {
         if let Some(why) = phase.waits_for() {
             return Some(why);
         }
-        let bus = self.s.bus.as_ref()?;
-        self.s.rt.block_on(portal::locked(bus)).then(|| LOCKED.to_string())
+        let locked = self.s.rt.block_on(portal::locked(self.s.portals.bus()));
+        locked.then(|| LOCKED.to_string())
     }
 
     fn stop_key(&self) -> Option<Combo> {

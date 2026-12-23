@@ -9,7 +9,6 @@ use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ashpd::desktop::global_shortcuts::{BindShortcutsOptions, GlobalShortcuts, ListShortcutsOptions, NewShortcut};
 use ashpd::desktop::remote_desktop::{
     Axis, DeviceType, KeyState, NotifyKeyboardKeysymOptions, NotifyPointerAxisDiscreteOptions,
     NotifyPointerAxisOptions, NotifyPointerButtonOptions, NotifyPointerMotionAbsoluteOptions, RemoteDesktop,
@@ -17,6 +16,7 @@ use ashpd::desktop::remote_desktop::{
 };
 use ashpd::desktop::screencast::{CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType};
 use ashpd::desktop::{PersistMode, ResponseError, Session};
+use ashpd::zbus::Connection;
 
 /// A stream of the ScreenCast: one screen.
 #[derive(Clone, Debug, PartialEq)]
@@ -49,18 +49,18 @@ fn failed(what: &str) -> impl Fn(ashpd::Error) -> NotStarted + '_ {
 /// Says who gasho-senju is (its app ID, with its .desktop file) to xdg-desktop-portal 1.19 and later, before any
 /// other call: the desktop's question names it, and its consent is kept for it. Older portals take the app ID from
 /// the systemd unit gasho-senju runs in, if any.
-pub async fn register(app_id: &str) {
+pub async fn register(conn: &Connection, app_id: &str) {
     let Ok(id) = ashpd::AppID::try_from(app_id) else {
         return;
     };
-    if let Err(e) = ashpd::register_host_app(id).await {
+    if let Err(e) = ashpd::register_host_app_with_connection(conn.clone(), id).await {
         eprintln!("gasho-senju: the portals do not take the app ID {app_id} ({e}); they may not name gasho-senju");
     }
 }
 
 /// Whether this desktop has the RemoteDesktop portal (wlroots' desktops do not).
-pub async fn check() -> Result<(), String> {
-    let remote = RemoteDesktop::new().await.map_err(|e| {
+pub async fn check(conn: &Connection) -> Result<(), String> {
+    let remote = RemoteDesktop::with_connection(conn.clone()).await.map_err(|e| {
         format!(
             "this Wayland desktop has no RemoteDesktop portal ({e}): gasho-senju runs on GNOME 45 and KDE Plasma 6.1 or later, not on wlroots' desktops"
         )
@@ -69,15 +69,17 @@ pub async fn check() -> Result<(), String> {
     if !devices.contains(DeviceType::KEYBOARD | DeviceType::POINTER) {
         return Err("the RemoteDesktop portal of this desktop has no keyboard and pointer to send input with".into());
     }
-    Screencast::new()
+    Screencast::with_connection(conn.clone())
         .await
         .map_err(|e| format!("this Wayland desktop has no ScreenCast portal ({e})"))?;
     Ok(())
 }
 
 /// Makes a session, which asks nothing yet (`start` does): its end can be listened for from here on.
-pub async fn create() -> Result<(RemoteDesktop, Session<RemoteDesktop>), NotStarted> {
-    let remote = RemoteDesktop::new().await.map_err(failed("RemoteDesktop"))?;
+pub async fn create(conn: &Connection) -> Result<(RemoteDesktop, Session<RemoteDesktop>), NotStarted> {
+    let remote = RemoteDesktop::with_connection(conn.clone())
+        .await
+        .map_err(failed("RemoteDesktop"))?;
     let session = remote
         .create_session(Default::default())
         .await
@@ -88,11 +90,14 @@ pub async fn create() -> Result<(RemoteDesktop, Session<RemoteDesktop>), NotStar
 /// Starts the session: asks the desktop (which asks the person, unless `token` restores the consent), and opens
 /// PipeWire for its screens. The new restore token comes with it.
 pub async fn start(
+    conn: &Connection,
     remote: RemoteDesktop,
     session: Arc<Session<RemoteDesktop>>,
     token: Option<&str>,
 ) -> Result<(Live, Option<String>, OwnedFd), NotStarted> {
-    let cast = Screencast::new().await.map_err(failed("ScreenCast"))?;
+    let cast = Screencast::with_connection(conn.clone())
+        .await
+        .map_err(failed("ScreenCast"))?;
     remote
         .select_devices(
             &session,
@@ -254,11 +259,12 @@ pub fn save_token(path: &Path, token: &str) -> std::io::Result<()> {
 }
 
 /// Whether the screen is locked (org.freedesktop.ScreenSaver, which KDE has, or GNOME's org.gnome.ScreenSaver).
-pub async fn locked(conn: &ashpd::zbus::Connection) -> bool {
-    for (name, path) in [
-        ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver"),
-        ("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver"),
-    ] {
+/// `kde`: GNOME's is not asked. Where gnome-shell is installed too, the bus starts GNOME's for the call, and it does not
+/// always come up without gnome-shell running: the call is then not answered for 2 minutes, and no command is either.
+pub async fn locked(conn: &Connection, kde: bool) -> bool {
+    let gnome = ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver");
+    let freedesktop = ("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver");
+    for (name, path) in (!kde).then_some(gnome).into_iter().chain([freedesktop]) {
         let reply = conn.call_method(Some(name), path, Some(name), "GetActive", &()).await;
         if let Ok(m) = reply
             && let Ok(active) = m.body().deserialize::<bool>()
@@ -267,79 +273,4 @@ pub async fn locked(conn: &ashpd::zbus::Connection) -> bool {
         }
     }
     false
-}
-
-/// The stop key, taken from the desktop with the GlobalShortcuts portal (GNOME 48 and later, KDE Plasma 6).
-pub struct StopKey {
-    pub portal: GlobalShortcuts,
-    pub session: Session<GlobalShortcuts>,
-    /// What the desktop says the keys are: those asked for, or those the person chose.
-    pub trigger: String,
-}
-
-/// The id of the stop key's shortcut.
-pub const STOP_SHORTCUT: &str = "stop";
-
-/// Asks the desktop for the stop key: `trigger` as the shortcuts specification writes it ("CTRL+ALT+SHIFT+s"). The
-/// desktop may ask the person (GNOME's dialog), who may choose other keys. A shortcut the desktop keeps from before
-/// (KDE keeps it) is taken as it is, without binding it again: KDE shows its shortcut settings at every binding.
-pub async fn stop_key(trigger: &str, description: &str) -> Result<StopKey, String> {
-    let portal = GlobalShortcuts::new()
-        .await
-        .map_err(|e| format!("this desktop has no GlobalShortcuts portal ({e})"))?;
-    let session = portal
-        .create_session(Default::default())
-        .await
-        .map_err(|e| format!("GlobalShortcuts' CreateSession: {e}"))?;
-    if let Some(trigger) = bound(&portal, &session).await {
-        return Ok(StopKey {
-            portal,
-            session,
-            trigger,
-        });
-    }
-    let shortcut = NewShortcut::new(STOP_SHORTCUT, description).preferred_trigger(trigger);
-    let answer = portal
-        .bind_shortcuts(&session, &[shortcut], None, BindShortcutsOptions::default())
-        .await
-        .and_then(|r| r.response());
-    let trigger = match answer {
-        Ok(b) => b
-            .shortcuts()
-            .iter()
-            .find(|s| s.id() == STOP_SHORTCUT)
-            .map(|s| s.trigger_description().to_string()),
-        Err(ashpd::Error::Response(ResponseError::Cancelled)) => {
-            return Err("the person did not let gasho-senju take the keys".into());
-        }
-        // GNOME's portal 48.0 answers a binding that went well as if it had not (its 27511907 mends that): what the
-        // session has bound tells.
-        Err(e @ ashpd::Error::Response(ResponseError::Other)) => Some(
-            bound(&portal, &session)
-                .await
-                .ok_or(format!("GlobalShortcuts' BindShortcuts: {e}"))?,
-        ),
-        Err(e) => return Err(format!("GlobalShortcuts' BindShortcuts: {e}")),
-    }
-    .ok_or("the desktop bound no stop key")?;
-    Ok(StopKey {
-        portal,
-        session,
-        trigger,
-    })
-}
-
-/// The stop key the session has bound, as the desktop says it is: one it kept from before (KDE keeps it), or one just
-/// bound.
-async fn bound(portal: &GlobalShortcuts, session: &Session<GlobalShortcuts>) -> Option<String> {
-    portal
-        .list_shortcuts(session, ListShortcutsOptions::default())
-        .await
-        .and_then(|r| r.response())
-        .ok()?
-        .shortcuts()
-        .iter()
-        .find(|s| s.id() == STOP_SHORTCUT)
-        .map(|s| s.trigger_description().to_string())
-        .filter(|t| !t.is_empty())
 }

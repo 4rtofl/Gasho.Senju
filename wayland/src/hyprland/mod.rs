@@ -11,7 +11,7 @@
 //! - Keyboard input: `zwp_virtual_keyboard_manager_v1` (self-contained US XKB keymap, no `libxkbcommon`)
 //! - Non-ASCII text (Japanese, etc.): clipboard paste via `ext_data_control_manager_v1` (preferred) or
 //!   `zwlr_data_control_manager_v1`, restoring the previous clipboard contents afterward
-//! - Stop key: `xdg-desktop-portal-hyprland`'s `GlobalShortcuts` portal
+//! - Stop key: `xdg-desktop-portal-hyprland`'s `GlobalShortcuts` portal, asked for again when it was started again
 //! - Lock detection: `org.freedesktop.login1` (`LockedHint`) and `ScreenSaver.GetActive`
 //!
 //! Because Hyprland lacks a `RemoteDesktop` consent dialog and wlroots protocols cannot observe the person's raw
@@ -28,7 +28,6 @@ use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use futures_util::StreamExt;
 use gasho_senju_core::image::Frame;
 use gasho_senju_core::keys::{self, Combo, Key};
 use gasho_senju_core::platform::{Button, Display, Event, Events, Failure, Platform, Result};
@@ -47,9 +46,10 @@ use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::Z
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
 
+use crate::bus::Portals;
 use crate::hyprland::clipboard::Clipboard;
 use crate::hyprland::input::Input;
-use crate::portal;
+use crate::stop_key;
 
 /// Returns `true` when the environment looks like a Hyprland session.
 pub fn is_hyprland(env: impl Fn(&str) -> Option<String>) -> bool {
@@ -86,14 +86,27 @@ impl Default for Options {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 struct OutputInfo {
     name: Option<String>,
     logical_pos: Option<(i32, i32)>,
     logical_size: Option<(i32, i32)>,
     physical_size: Option<(i32, i32)>,
     scale: i32,
-    rotated: bool,
+    transform: Transform,
+}
+
+impl Default for OutputInfo {
+    fn default() -> OutputInfo {
+        OutputInfo {
+            name: None,
+            logical_pos: None,
+            logical_size: None,
+            physical_size: None,
+            scale: 1,
+            transform: Transform::Normal,
+        }
+    }
 }
 
 struct BoundOutput {
@@ -129,10 +142,7 @@ impl WaylandState {
             BoundOutput {
                 wl,
                 xdg,
-                info: OutputInfo {
-                    scale: 1,
-                    ..OutputInfo::default()
-                },
+                info: OutputInfo::default(),
             },
         );
         self.outputs_dirty = true;
@@ -144,7 +154,8 @@ impl WaylandState {
     }
 }
 
-fn is_rotated(transform: Transform) -> bool {
+/// Whether the screen stands on its side: what it shows is as wide as the output's own pixels are high.
+pub(crate) fn is_rotated(transform: Transform) -> bool {
     matches!(
         transform,
         Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270
@@ -157,7 +168,7 @@ fn displays_from_outputs(outputs: &[(u32, &OutputInfo)]) -> Vec<(Display, u32)> 
         .filter_map(|(global_id, info)| {
             let phys = info
                 .physical_size
-                .map(|(w, h)| if info.rotated { (h, w) } else { (w, h) })
+                .map(|(w, h)| if is_rotated(info.transform) { (h, w) } else { (w, h) })
                 .filter(|(w, h)| *w > 0 && *h > 0);
             // Skip outputs that have not yet reported their dimensions.
             let (lw, lh) = info.logical_size.filter(|(w, h)| *w > 0 && *h > 0).or_else(|| {
@@ -290,7 +301,7 @@ impl Dispatch<WlOutput, u32> for WaylandState {
                 transform: WEnum::Value(t),
                 ..
             } => {
-                output.info.rotated = is_rotated(t);
+                output.info.transform = t;
                 state.outputs_dirty = true;
             }
             _ => {}
@@ -412,7 +423,8 @@ struct Inner {
     rt: tokio::runtime::Runtime,
     session: Mutex<Session>,
     clipboard: Mutex<Option<Clipboard>>,
-    session_bus: Option<ashpd::zbus::Connection>,
+    /// The session bus with the portals on it, or why there is none.
+    portals: std::result::Result<Portals, String>,
     system_bus: Option<ashpd::zbus::Connection>,
     events: Events,
     options: Options,
@@ -447,18 +459,17 @@ impl Hyprland {
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
-        let (session_bus, system_bus) = rt.block_on(async {
-            portal::register(crate::APP_ID).await;
-            let session_bus = ashpd::zbus::Connection::session().await.ok();
+        let (portals, system_bus) = rt.block_on(async {
+            let portals = Portals::open(None, crate::APP_ID).await;
             let system_bus = ashpd::zbus::Connection::system().await.ok();
-            (session_bus, system_bus)
+            (portals, system_bus)
         });
 
         let inner = Arc::new(Inner {
             rt,
             session: Mutex::new(session),
             clipboard: Mutex::default(),
-            session_bus,
+            portals,
             system_bus,
             events,
             options,
@@ -468,7 +479,7 @@ impl Hyprland {
 
         let me = inner.clone();
         inner.rt.spawn(async move {
-            me.setup_stop_key().await;
+            me.keep_stop_key().await;
         });
 
         eprintln!(
@@ -480,42 +491,29 @@ impl Hyprland {
 }
 
 impl Inner {
-    async fn setup_stop_key(self: Arc<Inner>) {
-        let trigger = crate::trigger_of(&self.options.stop_key).expect("the stop key was validated at start");
-        let got = portal::stop_key(&trigger, crate::STOP_DESCRIPTION).await;
-        let (combo, said) = stop_key_note(
-            &self.options.stop_key,
-            &trigger,
-            got.as_ref().map(|k| k.trigger.as_str()).map_err(String::as_str),
-        );
-        eprintln!("gasho-senju: {said}");
-        (self.events)(Event::Note(said));
-        *self.stop_key.lock().unwrap_or_else(|e| e.into_inner()) = combo;
-        if let Ok(stop) = got {
-            self.listen_stop_key(stop).await;
+    /// Asks for the stop key, and hears it from then on.
+    async fn keep_stop_key(&self) {
+        let asked = &self.options.stop_key;
+        let trigger = crate::trigger_of(asked).expect("the stop key was validated at start");
+        let given = |got: std::result::Result<String, String>| {
+            let (combo, said) = stop_key_note(asked, &trigger, got.as_deref().map_err(String::as_str));
+            eprintln!("gasho-senju: {said}");
+            (self.events)(Event::Note(said));
+            *self.stop_key.lock().unwrap_or_else(|e| e.into_inner()) = combo;
+        };
+        match &self.portals {
+            Ok(portals) => stop_key::keep(portals, &trigger, given, || self.stop_key_pressed()).await,
+            Err(why) => given(Err(why.clone())),
         }
     }
 
-    async fn listen_stop_key(&self, stop: portal::StopKey) {
-        let activated = match stop.portal.receive_activated().await {
-            Ok(a) => a,
-            Err(e) => {
-                eprintln!("gasho-senju: the stop key is not heard ({e})");
-                return;
-            }
-        };
-        let mut activated = std::pin::pin!(activated);
-        while let Some(a) = activated.next().await {
-            if a.shortcut_id() != portal::STOP_SHORTCUT {
-                continue;
-            }
-            let own = self
-                .sent_at
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some_and(|t| t.elapsed() < crate::OWN_INPUT);
-            (self.events)(Event::StopKey { person: !own });
-        }
+    fn stop_key_pressed(&self) {
+        let own = self
+            .sent_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|t| t.elapsed() < crate::OWN_INPUT);
+        (self.events)(Event::StopKey { person: !own });
     }
 
     fn note_sent(&self) {
@@ -573,7 +571,7 @@ fn stop_key_note(asked: &Combo, trigger: &str, got: std::result::Result<&str, &s
             format!(
                 "the stop key is {trigger} (the desktop returned no trigger description; bind `global, {}:{}` in Hyprland)",
                 crate::APP_ID,
-                portal::STOP_SHORTCUT
+                stop_key::SHORTCUT
             ),
         ),
         Ok(said) => crate::stop_key_given(asked, trigger, Ok(said)),
@@ -610,6 +608,10 @@ impl Platform for Hyprland {
             let res = match displays.iter().find(|(d, _)| d.id == display.id) {
                 Some((_, global_id)) => match session.state.outputs.get(global_id) {
                     Some(bound) => capture::capture_output(&session.conn, &session.screencopy, &session.shm, &bound.wl)
+                        .map(|frame| match bound.info.physical_size {
+                            Some(size) => capture::upright(frame, bound.info.transform, size),
+                            None => frame,
+                        })
                         .map_err(Failure::Failed),
                     None => Err(Failure::Failed(format!("画面 {} はもうありません。", display.id))),
                 },
@@ -694,7 +696,7 @@ impl Platform for Hyprland {
 
     fn needs_human(&self) -> Option<String> {
         match self.inner.rt.block_on(lock::status(
-            self.inner.session_bus.as_ref(),
+            self.inner.portals.as_ref().ok().map(Portals::bus),
             self.inner.system_bus.as_ref(),
         )) {
             lock::Status::Unlocked => None,
@@ -734,7 +736,7 @@ mod tests {
             logical_size: Some((1920, 1080)),
             physical_size: Some((3840, 2160)),
             scale: 2,
-            rotated: false,
+            transform: Transform::Normal,
         };
         let b = OutputInfo {
             name: Some("HDMI-A-1".into()),
@@ -742,7 +744,7 @@ mod tests {
             logical_size: Some((1280, 1024)),
             physical_size: Some((1024, 1280)),
             scale: 1,
-            rotated: true,
+            transform: Transform::_90,
         };
         let ds = displays_from_outputs(&[(2, &a), (1, &b)]);
         assert_eq!(ds.len(), 2);

@@ -28,7 +28,8 @@ wayland-protocols = { version = "0.32", features = ["client", "staging", "unstab
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 
-# The server's side of the protocols, for the compositor the clipboard's test runs in its own process (tests/clipboard.rs).
+# The server's side of the protocols, for the compositors that tests run in their own process (tests/clipboard.rs,
+# tests/outputs.rs).
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 wayland-protocols = { version = "0.32", features = ["server", "staging"] }
 wayland-server = "0.31"

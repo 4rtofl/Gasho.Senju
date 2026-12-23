@@ -4,7 +4,8 @@
 
 //! Input with SendInput, marked as gasho-senju's own (dwExtraInfo): the pointer in absolute coordinates of the virtual
 //! desktop, the buttons as the person set them (left-handed too), the wheel, keys as virtual keys, and text as
-//! KEYEVENTF_UNICODE (VK_PACKET), whatever the keyboard's layout or the IME.
+//! KEYEVENTF_UNICODE (VK_PACKET), whatever the keyboard's layout or the IME. [`Input`] checks first the window it goes
+//! to, through a [`Desk`]: the session's desktop, or a test's.
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -25,9 +26,42 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos,
 };
 
-use crate::{OWN_INPUT, Shared};
+use crate::{OWN_INPUT, Shared, guard};
 
 const WHEEL_DELTA: i32 = 120;
+
+/// Where input goes: what is sent, what the windows it would go to are, and the keyboard's layout.
+pub(crate) trait Desk {
+    /// Sends the inputs in one go.
+    fn send(&self, inputs: &[INPUT]) -> Result<()>;
+    /// Why gasho-senju may not operate the window under the pointer, if it may not.
+    fn window_at_cursor(&self) -> Option<String>;
+    /// Why gasho-senju may not operate the window in front, if it may not.
+    fn foreground(&self) -> Option<String>;
+    /// The key of a character on the keyboard's layout of the window in front, and whether Shift is needed for it.
+    fn char_key(&self, c: char) -> Result<(VIRTUAL_KEY, bool)>;
+}
+
+/// The session's desktop: SendInput, the windows as [`guard`] tells them, and the layout of the window in front.
+pub(crate) struct Desktop;
+
+impl Desk for Desktop {
+    fn send(&self, inputs: &[INPUT]) -> Result<()> {
+        send(inputs)
+    }
+
+    fn window_at_cursor(&self) -> Option<String> {
+        guard::window_at_cursor()
+    }
+
+    fn foreground(&self) -> Option<String> {
+        guard::foreground()
+    }
+
+    fn char_key(&self, c: char) -> Result<(VIRTUAL_KEY, bool)> {
+        char_key(c)
+    }
+}
 
 fn send(inputs: &[INPUT]) -> Result<()> {
     let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
@@ -105,7 +139,7 @@ pub(crate) fn move_to(s: &Shared, x: i32, y: i32) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn button(b: Button, down: bool) -> Result<()> {
+fn button_input(b: Button, down: bool) -> INPUT {
     // The buttons are sent as the mouse's: left-handed, the main one is the right.
     let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
     let b = match (b, swapped) {
@@ -121,23 +155,98 @@ pub(crate) fn button(b: Button, down: bool) -> Result<()> {
         (Button::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
         (Button::Middle, false) => MOUSEEVENTF_MIDDLEUP,
     };
-    send(&[mouse(flags, 0, 0, 0)])
+    mouse(flags, 0, 0, 0)
 }
 
-pub(crate) fn wheel(dx: i32, dy: i32) -> Result<()> {
-    // The wheel turned forward (up) is positive on Windows; down is positive in commands. Right is positive on both.
-    for (n, flags, sign) in [(dy, MOUSEEVENTF_WHEEL, -1), (dx, MOUSEEVENTF_HWHEEL, 1)] {
-        for _ in 0..n.unsigned_abs() {
-            send(&[mouse(flags, 0, 0, sign * n.signum() * WHEEL_DELTA)])?;
-            sleep(Duration::from_millis(15));
-        }
+/// Input to the windows. Where it would go to a window gasho-senju may not operate (Windows drops input to a window of
+/// a higher integrity level without an error: UIPI), it is not sent and waits for the person: a button's press by
+/// the window under the pointer, a key's press and text by the window in front.
+pub(crate) struct Input<D = Desktop> {
+    desk: D,
+}
+
+impl Default for Input {
+    fn default() -> Input {
+        Input::on(Desktop)
     }
-    Ok(())
 }
 
-/// A virtual key, and whether it is one of the extended keys (on the keyboard's own block, not the numeric pad's).
-fn virtual_key(k: &Key) -> Result<(VIRTUAL_KEY, bool)> {
-    Ok(match k {
+impl<D: Desk> Input<D> {
+    pub fn on(desk: D) -> Input<D> {
+        Input { desk }
+    }
+
+    pub fn button(&self, b: Button, down: bool) -> Result<()> {
+        if down && let Some(why) = self.desk.window_at_cursor() {
+            return Err(Failure::NeedsHuman(why));
+        }
+        self.desk.send(&[button_input(b, down)])
+    }
+
+    pub fn wheel(&self, dx: i32, dy: i32) -> Result<()> {
+        // The wheel turned forward (up) is positive on Windows; down is positive in commands. Right is positive on both.
+        for (n, flags, sign) in [(dy, MOUSEEVENTF_WHEEL, -1), (dx, MOUSEEVENTF_HWHEEL, 1)] {
+            for _ in 0..n.unsigned_abs() {
+                self.desk.send(&[mouse(flags, 0, 0, sign * n.signum() * WHEEL_DELTA)])?;
+                sleep(Duration::from_millis(15));
+            }
+        }
+        Ok(())
+    }
+
+    /// Presses or lets go a key: a character's with Shift when the layout needs it for it ("+" on a US keyboard).
+    pub fn key(&self, k: &Key, down: bool) -> Result<()> {
+        if down && let Some(why) = self.desk.foreground() {
+            return Err(Failure::NeedsHuman(why));
+        }
+        let (vk, extended, shift) = virtual_key(k, |c| self.desk.char_key(c))?;
+        self.desk.send(&Pressed::new(vk, extended, shift).inputs(down))
+    }
+
+    pub fn type_text(&self, text: &str, interval: Duration, stopped: &dyn Fn() -> bool) -> Result<()> {
+        if let Some(why) = self.desk.foreground() {
+            return Err(Failure::NeedsHuman(why));
+        }
+        for c in text.chars() {
+            if c == '\r' {
+                continue;
+            }
+            if stopped() {
+                return Err(Failure::Stopped);
+            }
+            match c {
+                // As the keys, as the person types them: an edit box takes Enter as a new line.
+                '\n' => self
+                    .desk
+                    .send(&[key_input(VK_RETURN, false, true), key_input(VK_RETURN, false, false)])?,
+                '\t' => self
+                    .desk
+                    .send(&[key_input(VK_TAB, false, true), key_input(VK_TAB, false, false)])?,
+                _ => {
+                    let mut buf = [0u16; 2];
+                    let units = c.encode_utf16(&mut buf);
+                    // A character beyond the BMP goes as its two halves (a surrogate pair), each down and up.
+                    let inputs: Vec<INPUT> = units
+                        .iter()
+                        .map(|u| unicode(*u, true))
+                        .chain(units.iter().map(|u| unicode(*u, false)))
+                        .collect();
+                    self.desk.send(&inputs)?;
+                }
+            }
+            sleep(interval);
+        }
+        Ok(())
+    }
+}
+
+/// A key's virtual key, whether it is one of the extended keys (on the keyboard's own block, not the numeric pad's),
+/// and whether Shift goes with it: a character's is where `char_key` finds it on the layout.
+fn virtual_key(
+    k: &Key,
+    char_key: impl FnOnce(char) -> Result<(VIRTUAL_KEY, bool)>,
+) -> Result<(VIRTUAL_KEY, bool, bool)> {
+    let (vk, extended) = match k {
         Key::Modifier(Modifier::Shift) => (VK_LSHIFT, false),
         Key::Modifier(Modifier::Ctrl) => (VK_LCONTROL, false),
         Key::Modifier(Modifier::Alt) => (VK_LMENU, false),
@@ -164,8 +273,12 @@ fn virtual_key(k: &Key) -> Result<(VIRTUAL_KEY, bool)> {
             Named::Pause => (VK_PAUSE, false),
             Named::F(n) => (VIRTUAL_KEY(VK_F1.0 + u16::from(*n) - 1), false),
         },
-        Key::Char(c) => (char_key(*c)?.0, false),
-    })
+        Key::Char(c) => {
+            let (vk, shift) = char_key(*c)?;
+            return Ok((vk, false, shift));
+        }
+    };
+    Ok((vk, extended, false))
 }
 
 /// The key of a character on the keyboard's layout of the window in front, and whether Shift is needed for it.
@@ -196,39 +309,56 @@ fn char_key(c: char) -> Result<(VIRTUAL_KEY, bool)> {
     Ok((VIRTUAL_KEY(vk), state & 1 != 0))
 }
 
-pub(crate) fn key_input(vk: VIRTUAL_KEY, extended: bool, down: bool) -> INPUT {
-    let scan = unsafe { MapVirtualKeyW(u32::from(vk.0), MAPVK_VK_TO_VSC) } as u16;
-    let mut flags = KEYBD_EVENT_FLAGS(0);
-    if extended {
-        flags |= KEYEVENTF_EXTENDEDKEY;
-    }
-    if !down {
-        flags |= KEYEVENTF_KEYUP;
-    }
-    keyboard(vk, scan, flags)
+/// A key as it is sent: its virtual key and scan code, whether it is one of the extended keys, and whether Shift goes
+/// with it.
+#[derive(Clone, Copy)]
+struct Pressed {
+    vk: VIRTUAL_KEY,
+    scan: u16,
+    extended: bool,
+    shift: bool,
 }
 
-/// Presses or lets go a key: a character's with Shift when the layout needs it for it ("+" on a US keyboard).
-pub(crate) fn key(k: &Key, down: bool) -> Result<()> {
-    let (vk, extended) = virtual_key(k)?;
-    let shift = match k {
-        Key::Char(c) => char_key(*c)?.1,
-        _ => false,
-    };
-    let it = key_input(vk, extended, down);
-    if !shift {
-        return send(&[it]);
+impl Pressed {
+    fn new(vk: VIRTUAL_KEY, extended: bool, shift: bool) -> Pressed {
+        let scan = unsafe { MapVirtualKeyW(u32::from(vk.0), MAPVK_VK_TO_VSC) } as u16;
+        Pressed {
+            vk,
+            scan,
+            extended,
+            shift,
+        }
     }
-    let sh = key_input(VK_LSHIFT, false, down);
-    if down { send(&[sh, it]) } else { send(&[it, sh]) }
+
+    fn input(&self, down: bool) -> INPUT {
+        let mut flags = KEYBD_EVENT_FLAGS(0);
+        if self.extended {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if !down {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        keyboard(self.vk, self.scan, flags)
+    }
+
+    /// The key going down after Shift, or coming up before it.
+    fn inputs(&self, down: bool) -> Vec<INPUT> {
+        let it = self.input(down);
+        if !self.shift {
+            return vec![it];
+        }
+        let sh = key_input(VK_LSHIFT, false, down);
+        if down { vec![sh, it] } else { vec![it, sh] }
+    }
+}
+
+fn key_input(vk: VIRTUAL_KEY, extended: bool, down: bool) -> INPUT {
+    Pressed::new(vk, extended, false).input(down)
 }
 
 /// The key of the stop key's combo, for RegisterHotKey.
 pub(crate) fn hot_key(k: &Key) -> Result<VIRTUAL_KEY> {
-    match k {
-        Key::Char(c) => char_key(*c).map(|(vk, _)| vk),
-        other => virtual_key(other).map(|(vk, _)| vk),
-    }
+    virtual_key(k, char_key).map(|(vk, _, _)| vk)
 }
 
 fn unicode(unit: u16, down: bool) -> INPUT {
@@ -237,35 +367,6 @@ fn unicode(unit: u16, down: bool) -> INPUT {
         flags |= KEYEVENTF_KEYUP;
     }
     keyboard(VIRTUAL_KEY(0), unit, flags)
-}
-
-pub(crate) fn type_text(text: &str, interval: Duration, stopped: &dyn Fn() -> bool) -> Result<()> {
-    for c in text.chars() {
-        if c == '\r' {
-            continue;
-        }
-        if stopped() {
-            return Err(Failure::Stopped);
-        }
-        match c {
-            // As the keys, as the person types them: an edit box takes Enter as a new line.
-            '\n' => send(&[key_input(VK_RETURN, false, true), key_input(VK_RETURN, false, false)])?,
-            '\t' => send(&[key_input(VK_TAB, false, true), key_input(VK_TAB, false, false)])?,
-            _ => {
-                let mut buf = [0u16; 2];
-                let units = c.encode_utf16(&mut buf);
-                // A character beyond the BMP goes as its two halves (a surrogate pair), each down and up.
-                let inputs: Vec<INPUT> = units
-                    .iter()
-                    .map(|u| unicode(*u, true))
-                    .chain(units.iter().map(|u| unicode(*u, false)))
-                    .collect();
-                send(&inputs)?;
-            }
-        }
-        sleep(interval);
-    }
-    Ok(())
 }
 
 #[cfg(test)]

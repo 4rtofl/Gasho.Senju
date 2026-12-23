@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use gasho_senju_core::image::Frame;
 use gasho_senju_core::keys::{self, Combo, Key};
-use gasho_senju_core::platform::{Button, Display, Events, Failure, Platform, Result, Shown};
+use gasho_senju_core::platform::{Button, Display, Events, Platform, Result, Shown};
 use gasho_senju_core::protocol::SenjuPlatform;
 use windows::Win32::UI::HiDpi::{
     AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetThreadDpiAwarenessContext,
@@ -180,6 +180,7 @@ impl Shared {
 pub struct Windows {
     s: Arc<Shared>,
     capture: Mutex<capture::Capture>,
+    input: input::Input,
 }
 
 impl Windows {
@@ -221,6 +222,7 @@ impl Windows {
         Ok(Windows {
             s,
             capture: Mutex::new(capture::Capture::default()),
+            input: input::Input::default(),
         })
     }
 
@@ -284,28 +286,19 @@ impl Platform for Windows {
     }
 
     fn button(&self, button: Button, down: bool) -> Result<()> {
-        if down && let Some(why) = guard::window_at_cursor() {
-            return Err(Failure::NeedsHuman(why));
-        }
-        input::button(button, down)
+        self.input.button(button, down)
     }
 
     fn wheel(&self, dx: i32, dy: i32) -> Result<()> {
-        input::wheel(dx, dy)
+        self.input.wheel(dx, dy)
     }
 
     fn key(&self, key: &Key, down: bool) -> Result<()> {
-        if down && let Some(why) = guard::foreground() {
-            return Err(Failure::NeedsHuman(why));
-        }
-        input::key(key, down)
+        self.input.key(key, down)
     }
 
     fn type_text(&self, text: &str, stopped: &dyn Fn() -> bool) -> Result<()> {
-        if let Some(why) = guard::foreground() {
-            return Err(Failure::NeedsHuman(why));
-        }
-        input::type_text(text, self.s.options.char_interval, stopped)
+        self.input.type_text(text, self.s.options.char_interval, stopped)
     }
 
     fn typing_time(&self, text: &str) -> Duration {

@@ -32,7 +32,8 @@ pub struct Options {
     pub settle_first: Duration,
     pub settle_step: Duration,
     pub settle_max: Duration,
-    /// A command must be done in this: the Gasho server waits 30 seconds for an answer.
+    /// A command must be done in this from when it came, waiting for the ones before it included: the Gasho server
+    /// waits 30 seconds for an answer, and one done later is one it told the agent had failed.
     pub budget: Duration,
     /// A click (or the start of a drag) is not made where the screen changed since the last screenshot gasho-senju
     /// sent (a list that moved would have the click land on something else): it answers with the screen as it is.
@@ -71,7 +72,8 @@ struct State {
     told_needs_human: Option<String>,
     asked_needs_human: Option<String>,
     displays: Vec<Display>,
-    /// The last screenshot of each screen that went out (in the screenshot's pixels): what the agent saw.
+    /// The last screenshot of each screen that went out (in the screenshot's pixels): what the agent saw. Kept through
+    /// a stop, so that what the person changed meanwhile is not clicked once started again.
     last: HashMap<String, Frame>,
     connected: bool,
     working: bool,
@@ -106,6 +108,14 @@ fn refused(kind: ScreenRefusalKind, reason: impl Into<String>) -> ScreenResult {
 
 fn failed(reason: impl Into<String>) -> ScreenResult {
     refused(ScreenRefusalKind::Failed, reason)
+}
+
+/// The answer to a command that waited for the ones before it too long to be done in time.
+fn too_late(waited: Duration) -> ScreenResult {
+    failed(format!(
+        "前の命令に時間がかかり、届いてから {} 秒たって答えが間に合わないので、この命令は行っていません。画面を撮り直してから、もう一度送ってください。",
+        waited.as_secs()
+    ))
 }
 
 fn action(c: &ScreenCommand) -> Option<ScreenAction> {
@@ -292,8 +302,6 @@ impl Senju {
                 at: Instant::now(),
                 why: why.to_string(),
             });
-            // The screen is the person's now: what the agent saw is no longer what is there.
-            s.last.clear();
         }
         self.record.event("stopped", Some(why));
         eprintln!("gasho-senju: stopped ({why})");
@@ -465,12 +473,27 @@ impl Senju {
 
     /// Does a command and records it with its answer.
     pub fn run(&self, request_id: &str, session: &ScreenSession, command: &ScreenCommand) -> ScreenResult {
-        let result = self.answer(command);
+        self.run_waited(request_id, session, command, Duration::ZERO)
+    }
+
+    /// Does a command that waited `waited` since it came, and records it with its answer.
+    pub fn run_waited(
+        &self,
+        request_id: &str,
+        session: &ScreenSession,
+        command: &ScreenCommand,
+        waited: Duration,
+    ) -> ScreenResult {
+        let result = self.answer(command, waited);
         self.record.command(request_id, session, command, &result);
         result
     }
 
-    fn answer(&self, command: &ScreenCommand) -> ScreenResult {
+    fn answer(&self, command: &ScreenCommand, waited: Duration) -> ScreenResult {
+        // Before the desktop is asked anything: whatever it did, the answer would come too late.
+        if waited >= self.options.budget {
+            return too_late(waited);
+        }
         if let Some(r) = self.refusal() {
             return r;
         }
@@ -493,7 +516,7 @@ impl Senju {
         }
         self.state().working = true;
         self.show();
-        let result = self.dispatch(command).unwrap_or_else(|r| r);
+        let result = self.dispatch(command, waited).unwrap_or_else(|r| r);
         self.state().working = false;
         self.show();
         // The person touched meanwhile: whatever was done, the answer says it stopped.
@@ -588,7 +611,13 @@ impl Senju {
                 refused: None,
             });
         }
-        let (frame, settled, waited) = self.settle(t)?;
+        let (frame, settled, waited) = self.settle(t).map_err(|mut r| {
+            // Said, so that the agent does not do it again. A stop is answered as a stop, whatever was done.
+            if let Some(x) = r.refused.as_mut().filter(|x| x.kind != ScreenRefusalKind::Stopped) {
+                x.reason = format!("{done}そのあと画面を撮れませんでした。{}", x.reason);
+            }
+            r
+        })?;
         let shot = self.shot(t, &frame);
         let wait = if settled {
             format!("画面が落ち着くまで {} ms 待って撮った", waited.as_millis())
@@ -668,7 +697,7 @@ impl Senju {
         self.go()
     }
 
-    fn dispatch(&self, command: &ScreenCommand) -> Result<ScreenResult, ScreenResult> {
+    fn dispatch(&self, command: &ScreenCommand, waited: Duration) -> Result<ScreenResult, ScreenResult> {
         let p = &self.platform;
         match command {
             ScreenCommand::Screenshot { screen } => {
@@ -768,10 +797,13 @@ impl Senju {
                 let room = self
                     .options
                     .budget
-                    .saturating_sub(self.options.settle_max + Duration::from_secs(2));
+                    .saturating_sub(waited + self.options.settle_max + Duration::from_secs(2));
                 if took > room {
                     let chars = text.chars().count();
                     let fits = (chars as f64 * room.as_secs_f64() / took.as_secs_f64()).floor() as usize;
+                    if fits == 0 {
+                        return Err(too_late(waited));
+                    }
                     return Err(failed(format!(
                         "{chars} 字を打つと {} 秒ほどかかり、答えが間に合いません。1 回に {fits} 字ほどまでに分けて送ってください。",
                         took.as_secs()

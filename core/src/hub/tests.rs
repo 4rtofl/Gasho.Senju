@@ -103,6 +103,19 @@ fn senju_with(record: Record) -> Arc<Senju> {
 }
 
 fn senju_on(waits: Arc<Waits>, record: Record) -> Arc<Senju> {
+    senju_made(waits, record, quick())
+}
+
+fn quick() -> Options {
+    Options {
+        settle_first: Duration::from_millis(1),
+        settle_step: Duration::from_millis(1),
+        settle_max: Duration::from_millis(20),
+        ..Options::default()
+    }
+}
+
+fn senju_made(waits: Arc<Waits>, record: Record, options: Options) -> Arc<Senju> {
     Senju::start(
         |events| {
             Ok(Small {
@@ -110,12 +123,7 @@ fn senju_on(waits: Arc<Waits>, record: Record) -> Arc<Senju> {
                 waits,
             })
         },
-        Options {
-            settle_first: Duration::from_millis(1),
-            settle_step: Duration::from_millis(1),
-            settle_max: Duration::from_millis(20),
-            ..Options::default()
-        },
+        options,
         record,
     )
     .unwrap()
@@ -219,6 +227,43 @@ async fn it_says_hello_tells_its_state_and_answers_commands() {
     conn.status_until(|s| s["stopped"] == false).await;
     let r = conn.request("r5", json!({ "type": "screenshot" })).await;
     assert!(r.get("refused").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_that_waited_for_the_one_before_past_the_budget_is_not_done() {
+    let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
+    // An operation takes 1.5 s to settle: three times the budget.
+    let options = Options {
+        settle_first: Duration::from_millis(1500),
+        budget: Duration::from_millis(500),
+        ..quick()
+    };
+    let s = senju_made(Arc::default(), Record::none(), options);
+    let _run = connect(&s, &hub.url, None);
+    let mut conn = hub.next().await;
+    conn.status().await;
+    for id in ["slow", "late"] {
+        conn.send(json!({
+            "type": "screen.request",
+            "requestId": id,
+            "session": { "machine": "m1", "sessionId": "s1" },
+            "command": { "type": "move", "x": 1, "y": 1 },
+        }))
+        .await;
+    }
+    let r = conn.result("slow").await;
+    assert!(r.get("refused").is_none(), "{r}");
+    let r = conn.result("late").await;
+    assert_eq!(r["refused"]["kind"], "failed", "{r}");
+    assert!(
+        r["refused"]["reason"].as_str().unwrap().contains("行っていません"),
+        "{r}"
+    );
+    // One that came after them did not wait: it is done.
+    let r = conn
+        .request("next", json!({ "type": "move", "x": 1, "y": 1, "screenshot": false }))
+        .await;
+    assert!(r.get("refused").is_none(), "{r}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

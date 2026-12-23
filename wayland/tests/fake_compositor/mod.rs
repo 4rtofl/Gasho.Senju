@@ -177,9 +177,13 @@ impl FakeCompositor {
             }
             Some(d.open(&mime))
         })?;
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || tx.send(read_to_end(pipe)));
-        Some(rx.recv_timeout(WAIT).expect("what is on the clipboard is handed over"))
+        read_each(vec![pipe]).pop()
+    }
+
+    /// A client asks for all of the types at once, as wl-clip-persist does: the pipes to read them from.
+    pub fn ask_for(&self, mimes: &[String]) -> Vec<OwnedFd> {
+        let mimes = mimes.to_vec();
+        self.ask(move |d| mimes.iter().map(|m| d.open(m)).collect())
     }
 
     pub fn holder(&self) -> Holder {
@@ -221,6 +225,13 @@ impl Drop for FakeCompositor {
     fn drop(&mut self) {
         let _ = self.asks.send(Box::new(|d: &mut Desktop| d.ended = true));
     }
+}
+
+/// What is handed over in each of the pipes, read one after another.
+pub fn read_each(pipes: Vec<OwnedFd>) -> Vec<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || tx.send(pipes.into_iter().map(read_to_end).collect()));
+    rx.recv_timeout(WAIT).expect("what is on the clipboard is handed over")
 }
 
 fn read_to_end(pipe: OwnedFd) -> Vec<u8> {

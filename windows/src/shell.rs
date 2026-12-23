@@ -121,7 +121,7 @@ fn modifiers(combo: &[Key]) -> HOT_KEY_MODIFIERS {
 /// A stop key's key (not its modifiers), as a virtual key.
 pub(crate) fn stop_vk(combo: &[Key]) -> Option<u16> {
     let main = combo.iter().find(|k| !matches!(k, Key::Modifier(_)))?;
-    input::hot_key(main).ok().map(|vk| vk.0)
+    input::hot_key(main, input::layout_in_front()).ok().map(|vk| vk.0)
 }
 
 /// Holds `combo` as the hot key of the window `w` (on its thread).

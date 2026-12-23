@@ -15,7 +15,7 @@ use gasho_senju_core::keys::{Key, Modifier, Named};
 use gasho_senju_core::platform::{Button, Failure, Result};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyboardLayout, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS,
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
     MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
@@ -61,7 +61,7 @@ impl Desk for Desktop {
     }
 
     fn char_key(&self, c: char) -> Result<(VIRTUAL_KEY, bool)> {
-        char_key(c)
+        char_key(c, layout_in_front())
     }
 }
 
@@ -308,14 +308,18 @@ fn virtual_key(
     Ok((vk, extended, false))
 }
 
-/// The key of a character on the keyboard's layout of the window in front, and whether Shift is needed for it.
-fn char_key(c: char) -> Result<(VIRTUAL_KEY, bool)> {
-    let mut units = [0u16; 2];
-    let units = c.encode_utf16(&mut units);
-    let layout = unsafe {
+/// The keyboard's layout of the window in front.
+pub(crate) fn layout_in_front() -> HKL {
+    unsafe {
         let thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
         GetKeyboardLayout(thread)
-    };
+    }
+}
+
+/// The key of a character on `layout`, and whether Shift is needed for it.
+fn char_key(c: char, layout: HKL) -> Result<(VIRTUAL_KEY, bool)> {
+    let mut units = [0u16; 2];
+    let units = c.encode_utf16(&mut units);
     let scan = if units.len() == 1 {
         unsafe { VkKeyScanExW(units[0], layout) }
     } else {
@@ -383,9 +387,9 @@ fn key_input(vk: VIRTUAL_KEY, extended: bool, down: bool) -> INPUT {
     Pressed::new(vk, extended, false).input(down)
 }
 
-/// The key of the stop key's combo, for RegisterHotKey.
-pub(crate) fn hot_key(k: &Key) -> Result<VIRTUAL_KEY> {
-    virtual_key(k, char_key).map(|(vk, _, _)| vk)
+/// The key of the stop key's combo on `layout`, for RegisterHotKey.
+pub(crate) fn hot_key(k: &Key, layout: HKL) -> Result<VIRTUAL_KEY> {
+    virtual_key(k, |c| char_key(c, layout)).map(|(vk, _, _)| vk)
 }
 
 fn unicode(unit: u16, down: bool) -> INPUT {

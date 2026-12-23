@@ -8,7 +8,8 @@
 //!
 //! The duplication is lost when the desktop switches (the lock screen, the secure desktop of UAC, a full-screen app
 //! changing the mode): it is made again, and cannot be while the secure desktop is the input desktop (E_ACCESSDENIED),
-//! which is waiting for the person.
+//! which is waiting for the person. The device is lost when the graphics driver is updated or reset, and stays lost:
+//! after any other failure, the next capture makes the devices and the outputs again.
 use std::collections::HashMap;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -36,7 +37,7 @@ use windows::core::Interface;
 use crate::displays::{id_of, wide};
 
 /// The duplication of one output.
-struct Output {
+pub(crate) struct Output {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     output: IDXGIOutput1,
@@ -46,15 +47,39 @@ struct Output {
     staging: Option<(ID3D11Texture2D, u32, u32)>,
 }
 
+/// Why a capture failed, and what the next one makes again.
+pub(crate) enum Missed {
+    /// The duplication only: no image came in time, or the desktop switched twice (DXGI_ERROR_ACCESS_LOST).
+    Duplication(Failure),
+    /// The device and the outputs too: any other failure may come of a lost device (the graphics driver updated or
+    /// reset), which stays lost.
+    Device(Failure),
+}
+
+/// The outputs that are captured: the screens' ([`Output`]), or a test's.
+pub(crate) trait Shoot: Sized {
+    /// Every output, by its screen's id.
+    fn all() -> Result<HashMap<String, Self>>;
+    /// The screen's image now, `width` × `height` (its size).
+    fn shoot(&mut self, width: u32, height: u32) -> std::result::Result<Frame, Missed>;
+}
+
 /// The outputs, by their screens' ids. A D3D11 device may be used from any thread, and its immediate context and the
 /// duplications from one at a time: the Windows part keeps this in a Mutex.
-#[derive(Default)]
-pub(crate) struct Capture {
-    outputs: HashMap<String, Output>,
+pub(crate) struct Capture<O = Output> {
+    outputs: HashMap<String, O>,
+}
+
+impl<O> Default for Capture<O> {
+    fn default() -> Capture<O> {
+        Capture {
+            outputs: HashMap::new(),
+        }
+    }
 }
 
 // The COM objects are used under the Windows part's Mutex only (see Capture).
-unsafe impl Send for Capture {}
+unsafe impl Send for Capture<Output> {}
 
 fn failed(what: &str, e: windows::core::Error) -> Failure {
     Failure::Failed(format!("画面を撮れませんでした（{what}: {e}）。"))
@@ -259,10 +284,62 @@ fn outputs() -> Result<HashMap<String, Output>> {
     Ok(out)
 }
 
-impl Capture {
+impl Shoot for Output {
+    fn all() -> Result<HashMap<String, Output>> {
+        outputs()
+    }
+
+    fn shoot(&mut self, width: u32, height: u32) -> std::result::Result<Frame, Missed> {
+        // Lost once (the desktop switched): duplicated again.
+        for attempt in 0..2 {
+            if self.dup.is_none() {
+                self.staging = None;
+                self.duplicate().map_err(Missed::Device)?;
+            }
+            // Whether an image came.
+            let r = if self.staging.is_none() {
+                // The first image: it comes at once, unless the screen has nothing to show yet.
+                let end = Instant::now() + Duration::from_secs(2);
+                loop {
+                    match self.take(Duration::from_millis(100)) {
+                        Ok(_) if self.staging.is_some() => break Ok(true),
+                        Ok(_) if Instant::now() < end => sleep(Duration::from_millis(10)),
+                        Ok(_) => break Ok(false),
+                        Err(e) => break Err(e),
+                    }
+                }
+            } else {
+                self.take(Duration::ZERO).map(|_| true)
+            };
+            match r {
+                Ok(true) => return self.read(width, height).map_err(Missed::Device),
+                Ok(false) => {
+                    self.dup = None;
+                    return Err(Missed::Duplication(Failure::Failed(
+                        "画面の複製から、2 秒待っても画像が来ませんでした。".into(),
+                    )));
+                }
+                Err(Failure::Failed(why)) if why == "ACCESS_LOST" && attempt == 0 => self.dup = None,
+                Err(Failure::Failed(why)) if why == "ACCESS_LOST" => {
+                    self.dup = None;
+                    return Err(Missed::Duplication(Failure::Failed(
+                        "画面の複製が続けて切れました（DXGI_ERROR_ACCESS_LOST）。もう一度撮ってください。".into(),
+                    )));
+                }
+                Err(e) => {
+                    self.dup = None;
+                    return Err(Missed::Device(e));
+                }
+            }
+        }
+        unreachable!("the loop returns")
+    }
+}
+
+impl<O: Shoot> Capture<O> {
     pub fn capture(&mut self, d: &Display) -> Result<Frame> {
         if !self.outputs.contains_key(&d.id) {
-            self.outputs = outputs()?;
+            self.outputs = O::all()?;
         }
         let Some(o) = self.outputs.get_mut(&d.id) else {
             return Err(Failure::Failed(format!(
@@ -270,45 +347,84 @@ impl Capture {
                 d.id
             )));
         };
-        // Lost once (the desktop switched): duplicated again.
-        for attempt in 0..2 {
-            if o.dup.is_none() {
-                o.staging = None;
-                o.duplicate()?;
-            }
-            let r = if o.staging.is_none() {
-                // The first image: it comes at once, unless the screen has nothing to show yet.
-                let end = Instant::now() + Duration::from_secs(2);
-                loop {
-                    match o.take(Duration::from_millis(100)) {
-                        Ok(_) if o.staging.is_some() => break Ok(()),
-                        Ok(_) if Instant::now() < end => sleep(Duration::from_millis(10)),
-                        Ok(_) => {
-                            break Err(Failure::Failed(
-                                "画面の複製から、2 秒待っても画像が来ませんでした。".into(),
-                            ));
-                        }
-                        Err(e) => break Err(e),
-                    }
-                }
-            } else {
-                o.take(Duration::ZERO).map(|_| ())
-            };
-            match r {
-                Ok(()) => return o.read(d.width, d.height),
-                Err(Failure::Failed(why)) if why == "ACCESS_LOST" && attempt == 0 => o.dup = None,
-                Err(Failure::Failed(why)) if why == "ACCESS_LOST" => {
-                    o.dup = None;
-                    return Err(Failure::Failed(
-                        "画面の複製が続けて切れました（DXGI_ERROR_ACCESS_LOST）。もう一度撮ってください。".into(),
-                    ));
-                }
-                Err(e) => {
-                    o.dup = None;
-                    return Err(e);
-                }
+        match o.shoot(d.width, d.height) {
+            Ok(f) => Ok(f),
+            Err(Missed::Duplication(f)) => Err(f),
+            Err(Missed::Device(f)) => {
+                self.outputs.clear();
+                Err(f)
             }
         }
-        unreachable!("the loop returns")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+
+    use super::*;
+
+    thread_local! {
+        /// How the test's outputs shoot, in turn.
+        static SHOTS: RefCell<VecDeque<std::result::Result<(), Missed>>> = const { RefCell::new(VecDeque::new()) };
+        /// How many times the test's outputs were made.
+        static MADE: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// An output of the test's, without a device: it shoots as `SHOTS` tells it.
+    struct TestOutput;
+
+    impl Shoot for TestOutput {
+        fn all() -> Result<HashMap<String, TestOutput>> {
+            MADE.set(MADE.get() + 1);
+            Ok(HashMap::from([("1".to_string(), TestOutput)]))
+        }
+
+        fn shoot(&mut self, width: u32, height: u32) -> std::result::Result<Frame, Missed> {
+            SHOTS.with_borrow_mut(|s| s.pop_front().expect("told how to shoot"))?;
+            Ok(Frame::new(width, height, vec![0; (width * height * 3) as usize]))
+        }
+    }
+
+    fn screen() -> Display {
+        Display {
+            id: "1".into(),
+            name: None,
+            primary: true,
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+            scale: None,
+        }
+    }
+
+    #[test]
+    fn a_capture_after_a_failed_one_makes_the_device_and_the_outputs_again() {
+        let mut c = Capture::<TestOutput>::default();
+        SHOTS.with_borrow_mut(|s| s.push_back(Ok(())));
+        c.capture(&screen()).unwrap();
+        assert_eq!(MADE.get(), 1);
+        // The graphics driver was updated: the device is lost, and what it does fails.
+        let removed = Failure::Failed("画面を撮れませんでした（Map: DXGI_ERROR_DEVICE_REMOVED）。".into());
+        SHOTS.with_borrow_mut(|s| s.extend([Err(Missed::Device(removed.clone())), Ok(())]));
+        assert_eq!(c.capture(&screen()).err(), Some(removed));
+        c.capture(&screen()).unwrap();
+        assert_eq!(MADE.get(), 2, "the device and the outputs are made again");
+
+        // The lock screen or UAC's (the secure desktop): it waits for the person, as before.
+        let secure = Failure::NeedsHuman(SECURE_DESKTOP.into());
+        SHOTS.with_borrow_mut(|s| s.extend([Err(Missed::Device(secure.clone())), Ok(())]));
+        assert_eq!(c.capture(&screen()).err(), Some(secure));
+        c.capture(&screen()).unwrap();
+        assert_eq!(MADE.get(), 3);
+
+        // No image in time: the duplication is made again, on the same device.
+        let late = Failure::Failed("画面の複製から、2 秒待っても画像が来ませんでした。".into());
+        SHOTS.with_borrow_mut(|s| s.extend([Err(Missed::Duplication(late.clone())), Ok(())]));
+        assert_eq!(c.capture(&screen()).err(), Some(late));
+        c.capture(&screen()).unwrap();
+        assert_eq!(MADE.get(), 3);
     }
 }

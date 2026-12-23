@@ -132,6 +132,8 @@ struct Shared {
     root_size: (u16, u16),
     format: PixelFormat,
     keyboard: Mutex<Keyboard>,
+    /// The keys `press` has down, by keysym: each key, and the Shift pressed for it.
+    down: Mutex<HashMap<Keysym, (u8, Option<u8>)>>,
     /// Until when (ms since `epoch`) raw events of XTest are gasho-senju's own.
     own_until: AtomicU64,
     epoch: Instant,
@@ -151,9 +153,9 @@ pub struct X11 {
 }
 
 impl Keyboard {
-    /// Reads where each keysym is in the group `group` (XKB's state).
-    fn use_group(&mut self, group: u8) {
-        self.at.clear();
+    /// Where each keysym is in the group `group`.
+    fn table(&self, group: u8) -> HashMap<Keysym, (u8, bool)> {
+        let mut at = HashMap::new();
         // Without Shift first: a keysym the group has without it is typed so.
         for shift in [false, true] {
             for (kc, k) in &self.keys {
@@ -163,22 +165,23 @@ impl Keyboard {
                 if let Some(syms) = k.group(group) {
                     let sym = syms[usize::from(shift)];
                     if sym != keysym::NO_SYMBOL {
-                        self.at.entry(sym).or_insert((*kc, shift));
+                        at.entry(sym).or_insert((*kc, shift));
                     }
                 }
             }
         }
+        at
     }
 
-    /// The key of a keysym in the group in use, else in any group: the stop key is grabbed by its key, which it is
-    /// in whatever group.
+    /// Takes the group `group` (XKB's state) as the one in use.
+    fn use_group(&mut self, group: u8) {
+        self.at = self.table(group);
+    }
+
+    /// The key of a keysym in the first group that has it: the stop key is grabbed by its key, the same one whatever
+    /// group is in use, now or later.
     fn key_of(&self, sym: Keysym) -> Option<u8> {
-        self.at.get(&sym).map(|(kc, _)| *kc).or_else(|| {
-            self.keys
-                .iter()
-                .find(|(kc, k)| Some(**kc) != self.spare && k.syms.iter().any(|s| s.contains(&sym)))
-                .map(|(kc, _)| *kc)
-        })
+        (0..4).find_map(|group| self.table(group).get(&sym).map(|(kc, _)| *kc))
     }
 }
 
@@ -456,6 +459,7 @@ impl X11 {
             root_size,
             format,
             keyboard: Mutex::new(keyboard),
+            down: Mutex::new(HashMap::new()),
             own_until: AtomicU64::new(0),
             epoch: Instant::now(),
             xtest: Mutex::new(xtest),
@@ -706,35 +710,39 @@ impl Shared {
         self.keyboard.lock().unwrap().bound = None;
     }
 
-    fn pressed_spare(&self) {
-        self.keyboard.lock().unwrap().pressed = Some(Instant::now());
+    /// The key to press for a keysym, and the Shift to press for it: the spare key when the group in use lacks it.
+    fn place(&self, sym: Keysym) -> Result<(u8, Option<u8>)> {
+        Ok(match self.find(sym) {
+            Some((kc, true)) => (kc, self.find(keysym::SHIFT_L).map(|(k, _)| k)),
+            Some((kc, false)) => (kc, None),
+            None => (self.bind(sym)?, None),
+        })
     }
 
     /// Presses or lets go a keysym, with Shift when it needs it, or on the spare key when the keyboard lacks it.
     fn press(&self, sym: Keysym, down: bool) -> Result<()> {
-        match self.find(sym) {
-            Some((kc, shift)) => {
-                let shift_kc = if shift {
-                    self.find(keysym::SHIFT_L).map(|(k, _)| k)
-                } else {
-                    None
-                };
-                if down {
-                    if let Some(s) = shift_kc {
-                        self.key_code(s, true)?;
-                    }
-                    self.key_code(kc, true)?;
-                } else {
-                    self.key_code(kc, false)?;
-                    if let Some(s) = shift_kc {
-                        self.key_code(s, false)?;
-                    }
-                }
+        // Let go, it is the key that was pressed, even when the group in use has changed since.
+        let pressed = self.down.lock().unwrap().remove(&sym);
+        let (kc, shift) = match pressed {
+            Some(key) if !down => key,
+            _ => self.place(sym)?,
+        };
+        if down {
+            if let Some(s) = shift {
+                self.key_code(s, true)?;
             }
-            None => {
-                let spare = self.bind(sym)?;
-                self.key_code(spare, down)?;
-                self.pressed_spare();
+            self.key_code(kc, true)?;
+            self.down.lock().unwrap().insert(sym, (kc, shift));
+        } else {
+            self.key_code(kc, false)?;
+            if let Some(s) = shift {
+                self.key_code(s, false)?;
+            }
+        }
+        {
+            let mut kb = self.keyboard.lock().unwrap();
+            if kb.spare == Some(kc) {
+                kb.pressed = Some(Instant::now());
             }
         }
         self.sync()
@@ -960,5 +968,42 @@ impl Platform for X11 {
 impl Drop for X11 {
     fn drop(&mut self) {
         self.s.unbind();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A keyboard of keys with their keysyms in each group, `group` in use.
+    fn keyboard(keys: &[(u8, [[Keysym; 2]; 2])], group: u8) -> Keyboard {
+        let mut kb = Keyboard {
+            keys: keys
+                .iter()
+                .map(|(kc, syms)| {
+                    let syms = syms.to_vec();
+                    (*kc, KeyGroups { syms, info: 2 })
+                })
+                .collect(),
+            at: HashMap::new(),
+            spare: None,
+            bound: None,
+            pressed: None,
+        };
+        kb.use_group(group);
+        kb
+    }
+
+    #[test]
+    fn the_stop_key_is_the_same_key_whatever_layout_is_in_use() {
+        const S: Keysym = 0x73;
+        for group in [0, 1] {
+            // "us,dvorak": both have it, on other keys.
+            let both = [(39, [[S, 0x53], [0x6f, 0x4f]]), (47, [[0x3b, 0x3a], [S, 0x53]])];
+            assert_eq!(keyboard(&both, group).key_of(S), Some(39));
+            // "ru,us": the first has none.
+            let second = [(39, [[0x6d9, 0x6f9], [S, 0x53]])];
+            assert_eq!(keyboard(&second, group).key_of(S), Some(39));
+        }
     }
 }

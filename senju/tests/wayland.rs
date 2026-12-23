@@ -633,7 +633,11 @@ impl Presser {
             other => panic!("no presser on the desktop {other}"),
         };
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        let remote = RemoteDesktop::new().await.expect("the RemoteDesktop portal");
+        // Not ashpd's own connection, which goes with the runtime of the first test that uses it.
+        let bus = ashpd::zbus::Connection::session().await.expect("the session bus");
+        let remote = RemoteDesktop::with_connection(bus)
+            .await
+            .expect("the RemoteDesktop portal");
         let session = remote.create_session(Default::default()).await.expect("a session");
         let token = (which == "gnome").then_some(PRESSER_TOKEN);
         remote
@@ -1137,6 +1141,7 @@ impl Drop for SaysLocked {
 struct Started {
     conn: Senju,
     token: PathBuf,
+    log: PathBuf,
     // Dropped in this order: the program, then its files and its server.
     _senju: Running,
     _dir: tempfile::TempDir,
@@ -1159,7 +1164,8 @@ async fn started(display: &str, which: &str) -> Started {
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     give_consent(which, &token);
-    let senju = senju(bin, display, &config, &dir.path().join("senju.jsonl"), &state);
+    let log = dir.path().join("senju.jsonl");
+    let senju = senju(bin, display, &config, &log, &state);
     let mut conn = hub.next().await;
     status_within(&mut conn, "the session", ready).await;
     // From here, only the restore token brings the session back.
@@ -1167,6 +1173,7 @@ async fn started(display: &str, which: &str) -> Started {
     Started {
         conn,
         token,
+        log,
         _senju: senju,
         _dir: dir,
         _hub: hub,
@@ -1333,4 +1340,89 @@ async fn when_the_sharing_ends_without_a_lock_it_stops() {
             .contains("画面の共有を止めました"),
         "{r}"
     );
+}
+
+/// Ends the program that has `name` on the session bus, as a crash does, and has the bus start it again, unless
+/// gasho-senju's own calls do.
+fn start_again(name: &str) {
+    let bus = |method: &str, args: &[&str]| {
+        call(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            &format!("org.freedesktop.DBus.{method}"),
+            args,
+        )
+    };
+    let owner = || bus("GetNameOwner", &[name]);
+    let before = owner().unwrap();
+    // (uint32 <pid>,)
+    let said = bus("GetConnectionUnixProcessID", &[name]).unwrap();
+    let pid = said.rsplit(|c: char| !c.is_ascii_digit()).find(|s| !s.is_empty());
+    let killed = Command::new("kill").args(["-KILL", pid.unwrap()]).status().unwrap();
+    assert!(killed.success());
+    let end = Instant::now() + Duration::from_secs(20);
+    while !owner().is_ok_and(|now| now != before) {
+        assert!(Instant::now() < end, "{name} is not started again");
+        let _ = bus("StartServiceByName", &[name, "0"]);
+        sleep(Duration::from_millis(100));
+    }
+}
+
+/// How many times the desktop gave gasho-senju the stop key, by its record.
+fn stop_keys_given(log: &Path) -> usize {
+    let notes = notes(log);
+    notes.iter().filter(|n| n.starts_with("the stop key is")).count()
+}
+
+/// With `name` on the session bus started again, gasho-senju sees and uses the screen again without the person, and
+/// the stop key stops it.
+async fn it_goes_on_when_started_again(display: &str, which: &str, name: &str) {
+    let window = TestWindow::open(display);
+    let mut up = started(display, which).await;
+    shot_within(&mut up.conn, "the screen before", (1440, 900), red_square).await;
+    assert_eq!(stop_keys_given(&up.log), 1);
+
+    start_again(name);
+    let end = Instant::now() + Duration::from_secs(30);
+    while stop_keys_given(&up.log) < 2 {
+        assert!(
+            Instant::now() < end,
+            "the stop key is not asked for again: {:?}",
+            notes(&up.log)
+        );
+        sleep(Duration::from_millis(100));
+    }
+
+    // Commands are refused until the session is there again.
+    shot_within(&mut up.conn, "the screen after", (1440, 900), red_square).await;
+    // GNOME's headless desktop makes a session's pointer as its first input comes, and that input goes to none.
+    let r = up
+        .conn
+        .request("wake-pointer", json!({ "type": "click", "x": 100, "y": 100 }))
+        .await;
+    assert!(r.get("refused").is_none(), "{r}");
+    sleep(Duration::from_millis(500));
+    let r = click(&mut up.conn, &window, (250, 200)).await;
+    assert_eq!(picture(&r).pixel(210, 160), GREEN);
+    assert_eq!(stop_keys_given(&up.log), 2, "asked for once more: {:?}", notes(&up.log));
+
+    let presser = Presser::open(which).await;
+    // The presser's first key makes its keyboard on GNOME's headless desktop: a Shift.
+    presser.press(&STOP_KEYS[2..3]).await;
+    sleep(Duration::from_millis(700));
+    presser.press(&STOP_KEYS).await;
+    status_within(&mut up.conn, "the stop key's stop", |s| s["stopped"] == true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn when_the_part_behind_the_portal_is_started_again_the_stop_key_still_stops_it() {
+    let Some((display, which)) = desktop() else { return };
+    let part = format!("org.freedesktop.impl.portal.desktop.{which}");
+    it_goes_on_when_started_again(&display, &which, &part).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn when_the_portal_itself_is_started_again_input_goes_on_and_the_stop_key_still_stops_it() {
+    let Some((display, which)) = desktop() else { return };
+    it_goes_on_when_started_again(&display, &which, "org.freedesktop.portal.Desktop").await;
 }

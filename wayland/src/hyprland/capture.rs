@@ -293,4 +293,35 @@ mod tests {
         let bgr = decode_to_rgb(&[10, 20, 30, 255], bgr_spec, false).unwrap();
         assert_eq!(bgr.pixel(0, 0), [10, 20, 30]);
     }
+
+    /// Rows of pixels, each of the grey its letter is.
+    fn rows(rows: &[&str]) -> Frame {
+        let rgb = rows.iter().flat_map(|r| r.bytes()).flat_map(|c| [c; 3]).collect();
+        Frame::new(rows[0].len() as u32, rows.len() as u32, rgb)
+    }
+
+    #[test]
+    fn a_picture_of_a_turned_screen_is_made_upright_as_grim_does() {
+        // What Hyprland up to 0.56 hands over: the output's own 3x2 pixels, of a screen that is 2x3.
+        let as_the_output_is = rows(&["abc", "def"]);
+        for (transform, upright_) in [
+            (Transform::_90, ["da", "eb", "fc"]),
+            (Transform::_270, ["cf", "be", "ad"]),
+            (Transform::Flipped90, ["ad", "be", "cf"]),
+            (Transform::Flipped270, ["fc", "eb", "da"]),
+        ] {
+            assert_eq!(
+                upright(as_the_output_is.clone(), transform, (3, 2)).rgb,
+                rows(&upright_).rgb,
+                "{transform:?}"
+            );
+            // From 0.57 on, it is upright already.
+            let already = rows(&upright_);
+            assert_eq!(upright(already.clone(), transform, (3, 2)), already, "{transform:?}");
+        }
+        // A screen that is not on its side is handed over as it is shown.
+        for transform in [Transform::Normal, Transform::_180, Transform::Flipped] {
+            assert_eq!(upright(as_the_output_is.clone(), transform, (3, 2)), as_the_output_is);
+        }
+    }
 }

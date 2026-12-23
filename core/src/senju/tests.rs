@@ -642,6 +642,10 @@ fn text_that_no_longer_fits_in_what_the_wait_left_is_not_typed() {
     assert_eq!(kind(&r), Some(ScreenRefusalKind::Failed), "{r:?}");
     let reason = r.refused.unwrap().reason;
     assert!(reason.contains("128 字ほど"), "{reason}");
+    // Waited so long that no character fits: it is not done, as one past the budget.
+    let r = run_after(&s, late.clone(), Duration::from_secs(23));
+    let reason = r.refused.unwrap().reason;
+    assert!(reason.contains("行っていません"), "{reason}");
     assert_eq!(inputs(&d), vec![]);
     assert_eq!(run(&s, late).refused, None);
     assert_eq!(inputs(&d), vec![Input::Type(text)]);

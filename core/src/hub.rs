@@ -78,8 +78,8 @@ pub struct Connect {
     pub backoff: Backoff,
 }
 
-/// A command, with the connection it came on.
-type Request = (u64, String, ScreenSession, ScreenCommand);
+/// A command, with the connection it came on and when it came.
+type Request = (u64, String, ScreenSession, ScreenCommand, std::time::Instant);
 
 fn text(m: &SenjuToHub) -> String {
     serde_json::to_string(m).expect("a message is JSON")
@@ -117,7 +117,7 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
                     continue;
                 }
             };
-            let Some((conn, id, session, command)) = request else {
+            let Some((conn, id, session, command, came)) = request else {
                 return;
             };
             if now.load(Ordering::SeqCst) != conn {
@@ -126,7 +126,7 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
             }
             let s = worker.clone();
             let done = tokio::task::spawn_blocking(move || {
-                let result = s.run(&id, &session, &command);
+                let result = s.run(&id, &session, &command, came.elapsed());
                 SenjuToHub::ScreenResult { request_id: id, result }
             })
             .await;
@@ -224,7 +224,8 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
                                         }
                                         Incoming::Message(HubToSenju::ScreenRequest { request_id, session, command }) => {
                                             if ready {
-                                                let _ = requests.send((conn, request_id, session, command));
+                                                let came = std::time::Instant::now();
+                                                let _ = requests.send((conn, request_id, session, command, came));
                                             }
                                         }
                                         Incoming::Message(HubToSenju::Unrecognized) => {}

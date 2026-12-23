@@ -6,6 +6,8 @@
 //! desktop, the buttons as the person set them (left-handed too), the wheel, keys as virtual keys, and text as
 //! KEYEVENTF_UNICODE (VK_PACKET), whatever the keyboard's layout or the IME. [`Input`] checks first the window it goes
 //! to, through a [`Desk`]: the session's desktop, or a test's.
+use std::collections::HashMap;
+use std::sync::Mutex;
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -159,10 +161,13 @@ fn button_input(b: Button, down: bool) -> INPUT {
 }
 
 /// Input to the windows. Where it would go to a window gasho-senju may not operate (Windows drops input to a window of
-/// a higher integrity level without an error: UIPI), it is not sent and waits for the person: a button's press by
-/// the window under the pointer, a key's press and text by the window in front.
+/// a higher integrity level without an error: UIPI), it is not sent and waits for the person: a button's press and
+/// the wheel by the window under the pointer, a key's press and text by the window in front.
 pub(crate) struct Input<D = Desktop> {
     desk: D,
+    /// The keys down, as they went down: they come up so, whatever window is in front by then (ctrl+w changes it) and
+    /// whatever its layout is.
+    held: Mutex<HashMap<Key, Pressed>>,
 }
 
 impl Default for Input {
@@ -173,7 +178,10 @@ impl Default for Input {
 
 impl<D: Desk> Input<D> {
     pub fn on(desk: D) -> Input<D> {
-        Input { desk }
+        Input {
+            desk,
+            held: Mutex::default(),
+        }
     }
 
     pub fn button(&self, b: Button, down: bool) -> Result<()> {
@@ -184,6 +192,9 @@ impl<D: Desk> Input<D> {
     }
 
     pub fn wheel(&self, dx: i32, dy: i32) -> Result<()> {
+        if let Some(why) = self.desk.window_at_cursor() {
+            return Err(Failure::NeedsHuman(why));
+        }
         // The wheel turned forward (up) is positive on Windows; down is positive in commands. Right is positive on both.
         for (n, flags, sign) in [(dy, MOUSEEVENTF_WHEEL, -1), (dx, MOUSEEVENTF_HWHEEL, 1)] {
             for _ in 0..n.unsigned_abs() {
@@ -196,11 +207,27 @@ impl<D: Desk> Input<D> {
 
     /// Presses or lets go a key: a character's with Shift when the layout needs it for it ("+" on a US keyboard).
     pub fn key(&self, k: &Key, down: bool) -> Result<()> {
-        if down && let Some(why) = self.desk.foreground() {
+        if !down {
+            let held = self.held.lock().unwrap_or_else(|e| e.into_inner()).remove(k);
+            let pressed = match held {
+                Some(p) => p,
+                // Not pressed by gasho-senju: let go as the layout has it now.
+                None => self.pressed(k)?,
+            };
+            return self.desk.send(&pressed.inputs(false));
+        }
+        if let Some(why) = self.desk.foreground() {
             return Err(Failure::NeedsHuman(why));
         }
+        let pressed = self.pressed(k)?;
+        self.desk.send(&pressed.inputs(true))?;
+        self.held.lock().unwrap_or_else(|e| e.into_inner()).insert(*k, pressed);
+        Ok(())
+    }
+
+    fn pressed(&self, k: &Key) -> Result<Pressed> {
         let (vk, extended, shift) = virtual_key(k, |c| self.desk.char_key(c))?;
-        self.desk.send(&Pressed::new(vk, extended, shift).inputs(down))
+        Ok(Pressed::new(vk, extended, shift))
     }
 
     pub fn type_text(&self, text: &str, interval: Duration, stopped: &dyn Fn() -> bool) -> Result<()> {
@@ -371,9 +398,6 @@ fn unicode(unit: u16, down: bool) -> INPUT {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_1, VK_OEM_PLUS, VK_W};
 
     use super::*;

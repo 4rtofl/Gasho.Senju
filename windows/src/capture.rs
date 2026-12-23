@@ -8,7 +8,8 @@
 //!
 //! The duplication is lost when the desktop switches (the lock screen, the secure desktop of UAC, a full-screen app
 //! changing the mode): it is made again, and cannot be while the secure desktop is the input desktop (E_ACCESSDENIED),
-//! which is waiting for the person.
+//! which is waiting for the person. The device is lost when the graphics driver is updated or reset, and stays lost:
+//! after any other failure, the next capture makes the devices and the outputs again.
 use std::collections::HashMap;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -348,7 +349,11 @@ impl<O: Shoot> Capture<O> {
         };
         match o.shoot(d.width, d.height) {
             Ok(f) => Ok(f),
-            Err(Missed::Duplication(f) | Missed::Device(f)) => Err(f),
+            Err(Missed::Duplication(f)) => Err(f),
+            Err(Missed::Device(f)) => {
+                self.outputs.clear();
+                Err(f)
+            }
         }
     }
 }

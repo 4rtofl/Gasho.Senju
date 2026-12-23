@@ -9,17 +9,19 @@
 //! - Reading the previous selection requires reaching EOF within a bounded total deadline; partial reads, I/O errors,
 //!   or selections exceeding `KEEP_AT_MOST` abort `put()` before replacing the clipboard.
 //! - Before restoring, pending Wayland events are processed; if our temporary source already lost ownership
-//!   (`Cancelled`), restore is skipped so the user's new copy is never overwritten.
+//!   (`Cancelled`), restore is skipped so the user's new copy is never overwritten, unless the new owner has the very
+//!   text that was put there (wl-clip-persist sets what others copied again, itself).
+//! - The thread ends with its connection to the compositor; the next `put()` starts another.
 //! - Primary selection offers are destroyed immediately, and `Finished` disables the device.
 use std::collections::HashMap;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use wayland_client::backend::{ObjectId, WaylandError};
+use wayland_client::backend::ObjectId;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_client::protocol::wl_seat::WlSeat;
@@ -37,13 +39,17 @@ use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_source_v1::{self, ZwlrDataControlSourceV1},
 };
 
+use crate::clipboard::{Connect, ENDED, PASTE_GRACE, PASTE_WAIT, pump, would_block};
+
 // Advertise only UTF-8 text MIME types (never Latin-1 `STRING`).
 const TEXT_TYPES: [&str; 3] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"];
 const KEEP_AT_MOST: usize = 32 * 1024 * 1024;
 const SAVE_TIMEOUT: Duration = Duration::from_secs(2);
 const READ_TIMEOUT: Duration = Duration::from_millis(500);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
-const PASTE_GRACE: Duration = Duration::from_millis(150);
+/// How long clipboard histories (`wl-paste --watch`) and wl-clip-persist have to read the text before it is pasted:
+/// they read what is new on the clipboard at once. On GNOME and KDE, gasho-senju's window takes as long to go.
+const OTHERS_READ: Duration = Duration::from_millis(100);
 const MAX_ACTIVE_WRITERS: usize = 8;
 
 static ACTIVE_WRITERS: AtomicUsize = AtomicUsize::new(0);
@@ -62,6 +68,12 @@ enum Job {
 }
 
 pub struct Clipboard {
+    connect: Connect,
+    thread: Mutex<Thread>,
+}
+
+/// The thread that serves the clipboard, for as long as its connection to the display lasts.
+struct Thread {
     jobs: mpsc::Sender<Job>,
     wake: OwnedFd,
 }
@@ -75,7 +87,41 @@ impl Clipboard {
 
     /// The clipboard of the display that `connect` connects to.
     pub fn on(connect: impl Fn() -> Result<Connection, String> + Send + Sync + 'static) -> Result<Clipboard, String> {
-        let conn = connect()?;
+        let thread = Thread::start(connect()?)?;
+        Ok(Clipboard {
+            connect: Box::new(connect),
+            thread: Mutex::new(thread),
+        })
+    }
+
+    pub fn put(&self, text: &str) -> Result<(), String> {
+        let mut thread = self.thread.lock().unwrap_or_else(|e| e.into_inner());
+        let put = |thread: &Thread| {
+            let expires = Instant::now() + Duration::from_secs(9);
+            thread.ask(|reply| Job::Put {
+                text: text.to_string(),
+                expires,
+                reply,
+            })
+        };
+        if let Some(answer) = put(&thread) {
+            return answer;
+        }
+        // Its connection to the compositor ended: this one is to the compositor of now.
+        *thread = Thread::start((self.connect)()?)?;
+        put(&thread).unwrap_or_else(|| Err(ENDED.into()))
+    }
+
+    pub fn put_back(&self) -> Result<(), String> {
+        let thread = self.thread.lock().unwrap_or_else(|e| e.into_inner());
+        thread
+            .ask(|reply| Job::PutBack { reply })
+            .unwrap_or_else(|| Err(ENDED.into()))
+    }
+}
+
+impl Thread {
+    fn start(conn: Connection) -> Result<Thread, String> {
         let (wake_rx, wake) = rustix::pipe::pipe().map_err(|e| e.to_string())?;
         let (jobs, rx) = mpsc::channel();
         let mut client = Client::new(conn)?;
@@ -83,30 +129,19 @@ impl Clipboard {
             .name("hyprland-clipboard".into())
             .spawn(move || client.serve(rx, wake_rx))
             .map_err(|e| e.to_string())?;
-        Ok(Clipboard { jobs, wake })
+        Ok(Thread { jobs, wake })
     }
 
-    fn ask(&self, job: impl FnOnce(mpsc::Sender<Result<(), String>>) -> Job) -> Result<(), String> {
+    /// The thread's answer (None: it ended before it answered).
+    fn ask(&self, job: impl FnOnce(mpsc::Sender<Result<(), String>>) -> Job) -> Option<Result<(), String>> {
         let (tx, rx) = mpsc::channel();
-        self.jobs
-            .send(job(tx))
-            .map_err(|_| "the clipboard's thread ended".to_string())?;
+        self.jobs.send(job(tx)).ok()?;
         let _ = rustix::io::write(&self.wake, &[1]);
-        rx.recv_timeout(Duration::from_secs(10))
-            .map_err(|_| "the clipboard did not answer".to_string())?
-    }
-
-    pub fn put(&self, text: &str) -> Result<(), String> {
-        let expires = Instant::now() + Duration::from_secs(9);
-        self.ask(|reply| Job::Put {
-            text: text.to_string(),
-            expires,
-            reply,
-        })
-    }
-
-    pub fn put_back(&self) -> Result<(), String> {
-        self.ask(|reply| Job::PutBack { reply })
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(answer) => Some(answer),
+            Err(mpsc::RecvTimeoutError::Timeout) => Some(Err("the clipboard did not answer".into())),
+            Err(mpsc::RecvTimeoutError::Disconnected) => None,
+        }
     }
 }
 
@@ -196,6 +231,8 @@ struct State {
     sources: HashMap<ObjectId, Content>,
     owner: Option<ObjectId>,
     pasting: Option<ObjectId>,
+    /// How many times the text was read since it could be pasted.
+    pasted: usize,
     finished: bool,
 }
 
@@ -226,6 +263,9 @@ impl State {
         else {
             return;
         };
+        if self.pasting.as_ref() == Some(&source_id) {
+            self.pasted += 1;
+        }
         if ACTIVE_WRITERS.load(Ordering::Relaxed) >= MAX_ACTIVE_WRITERS {
             return;
         }
@@ -285,6 +325,8 @@ struct Client {
     device: Option<Device>,
     state: State,
     saved: Option<Content>,
+    /// The text that was put on the clipboard last.
+    text: String,
 }
 
 impl Client {
@@ -314,6 +356,7 @@ impl Client {
             device: Some(device),
             state,
             saved: None,
+            text: String::new(),
         })
     }
 
@@ -336,13 +379,23 @@ impl Client {
                 .get(1)
                 .is_some_and(|p| p.revents().intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR));
             drop(pfds);
+            // The compositor comes first: a job that waits when the connection has ended is left to the next thread.
+            if conn_ready {
+                if let Some(g) = guard
+                    && let Err(e) = g.read()
+                    && !would_block(&e)
+                {
+                    return;
+                }
+            } else {
+                drop(guard);
+            }
             if wake_revents.intersects(PollFlags::HUP | PollFlags::ERR) {
                 return;
             }
             if wake_revents.contains(PollFlags::IN) {
                 let mut buf = [0u8; 64];
                 let _ = rustix::io::read(&wake, &mut buf);
-                drop(guard);
                 loop {
                     match rx.try_recv() {
                         Ok(Job::Put { text, expires, reply }) => {
@@ -356,13 +409,6 @@ impl Client {
                         Err(mpsc::TryRecvError::Disconnected) => return,
                     }
                 }
-            } else if conn_ready
-                && let Some(g) = guard
-                && let Err(e) = g.read()
-                // Nothing to read just then: the connection goes on (as in wayland/src/clipboard.rs).
-                && !matches!(&e, WaylandError::Io(io) if io.kind() == ErrorKind::WouldBlock)
-            {
-                return;
             }
         }
     }
@@ -487,41 +533,40 @@ impl Client {
             .map(|t| ((*t).to_string(), text.as_bytes().to_vec()))
             .collect();
         let id = self.set_source(content)?;
+        self.text = text.to_string();
         self.state.pasting = Some(id);
+        pump(&mut self.queue, &mut self.state, OTHERS_READ, |_| false)?;
+        // Who reads it from here on is the app it is pasted in.
+        self.state.pasted = 0;
         Ok(())
     }
 
+    /// Whether another client has the text on the clipboard now, the same as it was put there. When what it has cannot
+    /// be read, or changes meanwhile, it is taken for something else.
+    fn text_is_still_there(&mut self) -> bool {
+        let Some(offer) = self.state.selection.clone() else {
+            return false;
+        };
+        let mimes = self.state.offers.get(&offer.id()).cloned().unwrap_or_default();
+        let Some(mime) = TEXT_TYPES.into_iter().find(|t| mimes.iter().any(|m| m == t)) else {
+            return false;
+        };
+        let there = self.read_offer(&offer, mime, self.text.len(), Instant::now() + READ_TIMEOUT);
+        there.is_ok_and(|bytes| bytes == self.text.as_bytes())
+            && self.queue.roundtrip(&mut self.state).is_ok()
+            && self.state.selection.as_ref().map(Offer::id) == Some(offer.id())
+    }
+
     fn put_back(&mut self) -> Result<(), String> {
-        // Keep the temporary text available long enough for the target app to process Ctrl+V even if a clipboard
-        // history daemon also reads it first.
-        let deadline = Instant::now() + PASTE_GRACE;
-        while Instant::now() < deadline {
-            let _ = self.queue.dispatch_pending(&mut self.state);
-            let _ = self.conn.flush();
-            let Some(guard) = self.queue.prepare_read() else {
-                continue;
-            };
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            let ts = Timespec {
-                tv_sec: remaining.as_secs() as i64,
-                tv_nsec: remaining.subsec_nanos() as i64,
-            };
-            let conn_fd = guard.connection_fd();
-            let mut pfd = [PollFd::new(&conn_fd, PollFlags::IN)];
-            if let Ok(n) = poll(&mut pfd, Some(&ts))
-                && n > 0
-            {
-                let _ = guard.read();
-            }
-        }
+        // Where another client has set the text again, the app it is pasted in reads it from there, and nothing says so
+        // here: it has the whole of the time.
+        pump(&mut self.queue, &mut self.state, PASTE_WAIT, |s| s.pasted > 0)?;
+        pump(&mut self.queue, &mut self.state, PASTE_GRACE, |_| false)?;
         self.queue.roundtrip(&mut self.state).map_err(|e| e.to_string())?;
         let pasting = self.state.pasting.take();
         let saved = self.saved.take().unwrap_or_default();
         // If our temporary source already lost ownership (e.g. the user copied something else), do not overwrite it.
-        if pasting.is_some() && self.state.owner != pasting {
+        if pasting.is_some() && self.state.owner != pasting && !self.text_is_still_there() {
             return Ok(());
         }
         if self.state.finished {

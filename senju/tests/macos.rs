@@ -4,7 +4,8 @@
 
 //! gasho-senju as a Mac runs it (Gasho Senju.app, opened by LaunchServices), with a fake Gasho server: it registers,
 //! connects, and a test window (senju/tests/macos/TestWindow.swift, an app of its own) is captured, clicked and typed
-//! into (Japanese too); the person's touch and the stop key stop it, and its mark is in the menu bar.
+//! into (Japanese too); the person's touch and the stop key stop it, and its mark is in the menu bar. Opened as from
+//! the Finder, it tells in a window why it ended by itself.
 //!
 //! It sends input to the Mac's screen, so it runs only with the apps macos/ci/prepare-test.sh makes
 //! (GASHO_SENJU_MACOS_APP and GASHO_SENJU_MACOS_WINDOW), allowed to record the screen and send input (macos/ci/
@@ -42,13 +43,52 @@ fn apps() -> Option<(PathBuf, PathBuf)> {
     }
 }
 
+/// The tests take turns at the Mac's screen.
+static SCREEN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Ends a program an `open` started, found by an argument only it has.
 struct Opened(String);
+
+impl Opened {
+    fn pid(&self) -> Option<i32> {
+        let out = Command::new("pgrep").args(["-f", "--", &self.0]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .and_then(|l| l.trim().parse().ok())
+    }
+
+    /// Whether it ends by itself: a window it showed would keep it until the person closes it.
+    fn ends(&self) -> bool {
+        let end = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < end {
+            if self.pid().is_none() {
+                return true;
+            }
+            sleep(Duration::from_millis(100));
+        }
+        false
+    }
+}
 
 impl Drop for Opened {
     fn drop(&mut self) {
         let _ = Command::new("pkill").args(["-f", "--", &self.0]).status();
     }
+}
+
+/// Gasho Senju.app, opened by LaunchServices. Without `stderr`, its standard error goes nowhere, as from the Finder.
+fn open_senju(app: &Path, config: &Path, log: &Path, stderr: Option<&Path>) -> Opened {
+    let mut c = Command::new("open");
+    c.arg("-n")
+        .arg("--env")
+        .arg(format!("GASHO_SENJU_CONFIG={}", config.display()));
+    if let Some(f) = stderr {
+        c.arg("--stderr").arg(f);
+    }
+    let status = c.arg(app).args(["--args", "run", "--log"]).arg(log).status().unwrap();
+    assert!(status.success(), "Gasho Senju.app opens");
+    Opened(format!("--log {}", log.display()))
 }
 
 /// The test window: what it writes, and where it is told what to do.
@@ -158,6 +198,20 @@ impl TestWindow {
         let word = command.split(' ').next().unwrap().to_string();
         self.until(command, |l| l["done"] == word.as_str() || l.get(&word).is_some())
     }
+
+    /// The texts of the window the program `pid` shows.
+    fn alert(&mut self, pid: i32) -> Vec<String> {
+        let end = Instant::now() + Duration::from_secs(15);
+        loop {
+            let r = self.person(&format!("alert {pid}"));
+            let texts: Vec<String> = serde_json::from_value(r["alert"].clone()).unwrap();
+            if !texts.is_empty() {
+                return texts;
+            }
+            assert!(Instant::now() < end, "timed out waiting for the window of {pid}");
+            sleep(Duration::from_millis(200));
+        }
+    }
 }
 
 fn picture(r: &Value) -> Frame {
@@ -188,6 +242,7 @@ fn keep(name: &str, f: &Frame) {
 #[tokio::test(flavor = "multi_thread")]
 async fn on_a_mac_it_captures_clicks_and_types_japanese_and_the_person_stops_it() {
     let Some((app, window_app)) = apps() else { return };
+    let _screen = SCREEN.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("senju.json");
     let log = dir.path().join("senju.jsonl");
@@ -221,21 +276,7 @@ async fn on_a_mac_it_captures_clicks_and_types_japanese_and_the_person_stops_it(
     );
 
     let mut window = TestWindow::open(&window_app, dir.path());
-    let status = Command::new("open")
-        .arg("-n")
-        .arg("--env")
-        .arg(format!("GASHO_SENJU_CONFIG={}", config.display()))
-        .arg("--stderr")
-        .arg(&stderr)
-        .arg(&app)
-        .arg("--args")
-        .arg("run")
-        .arg("--log")
-        .arg(&log)
-        .status()
-        .unwrap();
-    assert!(status.success(), "Gasho Senju.app opens");
-    let _senju = Opened(format!("--log {}", log.display()));
+    let _senju = open_senju(&app, &config, &log, Some(&stderr));
     let mut conn = tokio::time::timeout(Duration::from_secs(30), hub.next())
         .await
         .unwrap_or_else(|_| {
@@ -422,4 +463,68 @@ async fn on_a_mac_it_captures_clicks_and_types_japanese_and_the_person_stops_it(
         "{ids:?}"
     );
     assert!(lines.iter().all(|l| l["result"]["image"].get("data").is_none()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn on_a_mac_opened_from_the_finder_it_tells_in_a_window_why_it_ended_by_itself() {
+    let Some((app, window_app)) = apps() else { return };
+    let _screen = SCREEN.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("senju.json");
+    let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
+    let out = Command::new(app.join("Contents/MacOS/gasho-senju"))
+        .args(["register", "--server", &hub.url, "--code", CODE, "--name", "mac"])
+        .env("GASHO_SENJU_CONFIG", &config)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let mut window = TestWindow::open(&window_app, dir.path());
+
+    // Its registration is revoked: the window says why, and what to do next.
+    let revoked = open_senju(&app, &config, &dir.path().join("revoked.jsonl"), None);
+    let mut turned_away = hub.next().await;
+    turned_away.close(4001, "revoked").await;
+    let pid = revoked.pid().expect("it stays until the window is closed");
+    let texts = window.alert(pid);
+    for want in [
+        "gasho-senju を終わりました",
+        "Gasho サーバーが、この登録を知りません。登録し直してください。",
+    ] {
+        assert!(texts.iter().any(|t| t == want), "{want}: {texts:?}");
+    }
+
+    // The window as the person sees it, captured by another gasho-senju, whose standard error goes to a file.
+    let stderr = dir.path().join("replaced.stderr");
+    let replaced = open_senju(&app, &config, &dir.path().join("replaced.jsonl"), Some(&stderr));
+    let mut conn = hub.next().await;
+    let r = conn.request("window", json!({ "type": "screenshot" })).await;
+    assert!(r.get("refused").is_none(), "{r}");
+    keep("6-ended", &picture(&r));
+
+    // It ends once the person closes the window.
+    window.person(&format!("close {pid}"));
+    assert!(revoked.ends(), "it ends with its window");
+
+    // The other is replaced: its standard error says so, and it ends without a window.
+    conn.close(4002, "replaced").await;
+    assert!(replaced.ends(), "it ends without a window");
+    let said = std::fs::read_to_string(&stderr).unwrap();
+    assert!(
+        said.contains("another gasho-senju with this registration connected (replaced): run only one of them"),
+        "{said}"
+    );
+
+    // Ended by the person, it shows no window: as its mark's menu does (terminate:), and by Ctrl+C.
+    let quit = open_senju(&app, &config, &dir.path().join("quit.jsonl"), None);
+    let _conn = hub.next().await;
+    let pid = quit.pid().expect("it runs");
+    window.person(&format!("quit {pid}"));
+    assert!(quit.ends(), "it ends without a window");
+
+    let interrupted = open_senju(&app, &config, &dir.path().join("interrupted.jsonl"), None);
+    let _conn = hub.next().await;
+    let pid = interrupted.pid().expect("it runs");
+    let status = Command::new("kill").args(["-INT", &pid.to_string()]).status().unwrap();
+    assert!(status.success());
+    assert!(interrupted.ends(), "it ends without a window");
 }

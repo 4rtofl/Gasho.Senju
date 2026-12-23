@@ -7,7 +7,8 @@
 // typed (Unicode: Japanese too). It writes what it is given to --out, a JSON object a line, and does what the test
 // writes to --commands (a FIFO), a line each: "move X Y" moves the mouse as the person, "stopkey" presses
 // Control+Option+Shift+S as the person (each key goes down, then up), "arrow" presses the right arrow as the person,
-// "marks" lists the windows of the menu bar's items.
+// "marks" lists the windows of the menu bar's items, "alert PID" lists the texts of the windows of the program PID,
+// "close PID" presses the button of its window, and "quit PID" has it quit, as its menu does.
 //
 // Built by macos/ci/prepare-test.sh into an app of its own (org.4rtofl.gasho-senju.testwindow), which may send input
 // (the test's preparation allows it, in CI only).
@@ -83,6 +84,21 @@ func key(_ code: CGKeyCode, down: Bool, _ flags: CGEventFlags, modifier: Bool = 
   usleep(30_000)
 }
 
+func attribute(_ e: AXUIElement, _ name: String) -> CFTypeRef? {
+  var value: CFTypeRef?
+  return AXUIElementCopyAttributeValue(e, name as CFString, &value) == .success ? value : nil
+}
+
+/// The elements of `role` in the windows of the program `pid`, by accessibility.
+func elements(_ pid: String, _ role: String) -> [AXUIElement] {
+  func inside(_ e: AXUIElement) -> [AXUIElement] {
+    if attribute(e, kAXRoleAttribute) as? String == role { return [e] }
+    return (attribute(e, kAXChildrenAttribute) as? [AXUIElement] ?? []).flatMap(inside)
+  }
+  let app = AXUIElementCreateApplication(pid_t(pid) ?? 0)
+  return (attribute(app, kAXWindowsAttribute) as? [AXUIElement] ?? []).flatMap(inside)
+}
+
 func command(_ line: String) {
   let parts = line.split(separator: " ").map(String.init)
   switch parts.first {
@@ -120,6 +136,16 @@ func command(_ line: String) {
     let owners = list.filter { ($0[kCGWindowLayer as String] as? Int) == 25 }
       .compactMap { $0[kCGWindowOwnerName as String] as? String }
     say(["marks": owners])
+  case "alert" where parts.count == 2:
+    say(["alert": elements(parts[1], kAXStaticTextRole).compactMap { attribute($0, kAXValueAttribute) as? String }])
+  case "close" where parts.count == 2:
+    for button in elements(parts[1], kAXButtonRole) {
+      AXUIElementPerformAction(button, kAXPressAction as CFString)
+    }
+    say(["done": "close"])
+  case "quit" where parts.count == 2:
+    NSRunningApplication(processIdentifier: pid_t(parts[1]) ?? 0)?.terminate()
+    say(["done": "quit"])
   default:
     say(["unknown": line])
   }

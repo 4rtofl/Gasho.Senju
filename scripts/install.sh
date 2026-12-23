@@ -84,11 +84,13 @@ sha256() {
   fi
 }
 
-# Stops the gasho-senju running (the one being replaced), and waits for it to end.
+# Stops the gasho-senju running (the one being replaced), and waits for it to end. Only this user's: another user's
+# cannot be stopped from here, and pgrep would find it for as long as it runs.
 stop_running() {
-  pkill -x gasho-senju 2>/dev/null || true
+  uid=$(id -u)
+  pkill -U "$uid" -x gasho-senju 2>/dev/null || true
   i=0
-  while pgrep -x gasho-senju >/dev/null 2>&1; do
+  while pgrep -U "$uid" -x gasho-senju >/dev/null 2>&1; do
     i=$((i + 1))
     [ "$i" -le 10 ] || fail "gasho-senju is still running after 10 seconds: end it, and run install.sh again"
     sleep 1

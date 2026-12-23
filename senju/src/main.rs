@@ -326,19 +326,66 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         credentials.server
     );
     #[cfg(target_os = "macos")]
-    gasho_senju_macos::app::run(move || serve(senju, credentials, file));
+    gasho_senju_macos::app::run(move || {
+        serve(senju, credentials, file).map_err(|e| {
+            if let Some((title, text)) = e.window(stderr_is_nowhere()) {
+                gasho_senju_macos::app::alert(title, text);
+            }
+            e.error
+        })
+    });
     #[cfg(not(target_os = "macos"))]
-    serve(senju, credentials, file).map(|_| ExitCode::SUCCESS)
+    serve(senju, credentials, file)
+        .map(|_| ExitCode::SUCCESS)
+        .map_err(|e| e.error)
+}
+
+/// Why gasho-senju ended by itself after it started.
+#[cfg(not(windows))]
+struct Ended {
+    /// For the standard error.
+    error: String,
+    /// For the person, in a window: why, and what to do next.
+    text: String,
+}
+
+#[cfg(not(windows))]
+impl From<End> for Ended {
+    fn from(end: End) -> Ended {
+        match end {
+            End::Rejected(why) => Ended {
+                error: format!("the Gasho server does not know this registration ({why}): register gasho-senju again"),
+                text: "Gasho サーバーが、この登録を知りません。登録し直してください。".into(),
+            },
+            End::Replaced(why) => Ended {
+                error: format!("another gasho-senju with this registration connected ({why}): run only one of them"),
+                text: "同じ登録の gasho-senju が、ほかの所でつながりました。どちらか 1 つだけを動かしてください。"
+                    .into(),
+            },
+        }
+    }
+}
+
+#[cfg(not(windows))]
+impl Ended {
+    /// The title and the text of the window that tells it, when nobody sees the standard error.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn window(&self, stderr_is_nowhere: bool) -> Option<(&str, &str)> {
+        stderr_is_nowhere.then_some(("gasho-senju を終わりました", self.text.as_str()))
+    }
 }
 
 /// Stays connected to the Gasho server until stopped (Ctrl+C).
 #[cfg(not(windows))]
-fn serve(senju: Arc<Senju>, credentials: Credentials, file: std::path::PathBuf) -> Result<(), String> {
+fn serve(senju: Arc<Senju>, credentials: Credentials, file: std::path::PathBuf) -> Result<(), Ended> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| Ended {
+            error: e.to_string(),
+            text: e.to_string(),
+        })?;
     rt.block_on(async move {
         let connect = Connect {
             credentials,
@@ -346,14 +393,7 @@ fn serve(senju: Arc<Senju>, credentials: Credentials, file: std::path::PathBuf) 
             backoff: Backoff::default(),
         };
         tokio::select! {
-            end = hub::run(senju, connect) => match end {
-                End::Rejected(why) => Err(format!(
-                    "the Gasho server does not know this registration ({why}): register gasho-senju again"
-                )),
-                End::Replaced(why) => Err(format!(
-                    "another gasho-senju with this registration connected ({why}): run only one of them"
-                )),
-            },
+            end = hub::run(senju, connect) => Err(end.into()),
             _ = tokio::signal::ctrl_c() => Ok(()),
         }
     })
@@ -418,7 +458,7 @@ fn main() -> ExitCode {
         // Opened from the Finder, nothing shows the standard error.
         #[cfg(target_os = "macos")]
         if command == "run" && stderr_is_nowhere() {
-            gasho_senju_macos::app::alert(&e);
+            gasho_senju_macos::app::alert("gasho-senju を起動できません", &e);
         }
         ExitCode::FAILURE
     })
@@ -460,5 +500,27 @@ mod tests {
         );
         assert!(desktop(None, false, env(&[])).is_err());
         assert!(desktop(Some("mir"), false, env(&wayland)).is_err());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_window_tells_why_it_ended_and_what_to_do_next_unless_the_standard_error_is_seen() {
+        for (end, error, text) in [
+            (
+                End::Rejected("revoked".into()),
+                "the Gasho server does not know this registration (revoked): register gasho-senju again",
+                "Gasho サーバーが、この登録を知りません。登録し直してください。",
+            ),
+            (
+                End::Replaced("replaced".into()),
+                "another gasho-senju with this registration connected (replaced): run only one of them",
+                "同じ登録の gasho-senju が、ほかの所でつながりました。どちらか 1 つだけを動かしてください。",
+            ),
+        ] {
+            let e = Ended::from(end);
+            assert_eq!(e.error, error);
+            assert_eq!(e.window(true), Some(("gasho-senju を終わりました", text)));
+            assert_eq!(e.window(false), None);
+        }
     }
 }

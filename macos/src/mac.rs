@@ -532,7 +532,8 @@ impl Shared {
     }
 
     fn key_code(&self, code: KeyCode, down: bool) -> Result<()> {
-        let e = self.keyboard(code, down, self.held(), false)?;
+        let flags = CGEventFlags(keycode::flags_of(code, self.held().0));
+        let e = self.keyboard(code, down, flags, false)?;
         self.post(&e);
         Ok(())
     }

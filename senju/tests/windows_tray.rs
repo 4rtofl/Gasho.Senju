@@ -45,8 +45,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardLayout, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE, KLF_NOTELLSHELL, LoadKeyboardLayoutW, MOD_ALT, MOD_CONTROL, MOUSEEVENTF_ABSOLUTE,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEINPUT, RegisterHotKey, SendInput,
-    UnloadKeyboardLayout, UnregisterHotKey, VIRTUAL_KEY, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_RETURN,
-    VK_TAB,
+    UnloadKeyboardLayout, UnregisterHotKey, VIRTUAL_KEY, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_OEM_4,
+    VK_RETURN, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, FindWindowExW, FindWindowW, GetClientRect, GetDlgItem, GetForegroundWindow,
@@ -812,8 +812,12 @@ async fn a_stop_key_it_cannot_change_stays_and_the_window_to_register_waits_for_
     let config = dir.path().join("senju.json");
     let settings_file = dir.path().join("senju-settings.json");
     write_registration(&config, &hub.url);
-    // Only the stop key stops it here.
-    std::fs::write(&settings_file, r#"{"touchStop":false}"#).unwrap();
+    // Only the stop key stops it here. The Russian layout has no "[": the key it has now is not found again there.
+    std::fs::write(
+        &settings_file,
+        r#"{"touchStop":false,"stopKey":"ctrl+alt+bracketleft"}"#,
+    )
+    .unwrap();
     let mut senju = Running(
         Command::new(BIN)
             .env("GASHO_SENJU_CONFIG", &config)
@@ -861,7 +865,7 @@ async fn a_stop_key_it_cannot_change_stays_and_the_window_to_register_waits_for_
             .then_some(())
     });
     let _ = unsafe { UnregisterHotKey(None, 1) };
-    let stop_key = [VK_LCONTROL, VK_LMENU, VK_LSHIFT, VIRTUAL_KEY(u16::from(b'S'))];
+    let stop_key = [VK_LCONTROL, VK_LMENU, VK_OEM_4];
     person_presses(&stop_key);
     conn.status_until(|s| s["stopped"] == true).await;
     // (Within a second of the stop, the key does not start it again.)

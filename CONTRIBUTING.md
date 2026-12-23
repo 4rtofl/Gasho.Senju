@@ -138,6 +138,8 @@ CI の `test (linux-wayland-kde)` は、`ubuntu-22.04` のランナーで流し�
 
 `GASHO_SENJU_SHOT_DIR` にフォルダーを渡すと、試験で撮った画面を PNG で残します。CI では、artifact `wayland-gnome-shots`・`wayland-kde-shots` に置きます。試験が落ちると、`desktop.sh` が画面の記録（コンポジターとポータルの出力）の末尾を出します。
 
+日本語を貼るときに、コピーしてあった中身を消さないことは、`wayland/tests/clipboard.rs` でも確かめます。試験の中に仮のコンポジター（`wayland/tests/fake_compositor/`）を立て、GNOME・KDE 用と Hyprland 用のクリップボードの両方を、中身を渡さないアプリや、貼っているあいだにコピーするアプリを相手に動かします。画面は要らず、CI の `test (linux-x64)` で流れます。
+
 ### Windows の試験
 
 `senju/tests/windows.rs` は、Windows の画面で gasho-senju を実際に動かし、最前面の試験の窓を撮り、押し、edit の欄に日本語（と、BMP の外の字）を打ちます。止めるスイッチ（人がマウスに触れたとき・止めるキー）で命令が断られることも確かめます。X11 の試験と同じく、Gasho サーバーは仮のもの（`testhub/`）です。

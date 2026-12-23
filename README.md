@@ -181,6 +181,7 @@ ASCII の字（と改行・タブ）は、キーとして送ります。日本�
 
 - クリップボードには、Wayland の wl_data_device で置きます。Wayland では、フォーカスのある窓しかクリップボードを変えられないので、置くときと戻すときに一瞬だけ、1×1 の透明な窓を出してフォーカスを取ります（`wl-copy` と同じ形）。そのあと、フォーカスは前の窓に戻ります
 - ポータルの Clipboard（RemoteDesktop の上のクリップボード）は使いません。KDE Plasma 6.3 には、まだ無いからです
+- 元の中身を 1 つも読めないとき（中身を渡すのが遅いアプリからコピーしたとき、32 MiB より大きいとき）と、読んでいるあいだに人が新しくコピーしたときは、クリップボードを置き換えずに、命令を断ります。貼っているあいだにほかのアプリがクリップボードに置いたものは、元の中身で上書きしません
 - `Ctrl+V` で貼れない所（`Ctrl+Shift+V` で貼る端末など）には、日本語を打てません
 
 ## 使い方（Linux・Hyprland）
@@ -196,7 +197,7 @@ gasho-senju run
 - `HYPRLAND_INSTANCE_SIGNATURE` または `XDG_CURRENT_DESKTOP` に `Hyprland` が含まれていて、`RemoteDesktop` ポータルが無い環境では、自動でこのバックエンドを使います。`--desktop hyprland` で明示指定もできます（従来のポータル実装を強制するときは `--desktop wayland`）
 - 登録（`~/.config/gasho/senju.json`）と記録（`~/.local/state/gasho/senju.jsonl`）の置き場は X11・Wayland と同じです
 - 仮想キーボードには US QWERTY の最小 XKB keymap を渡し、`libxkbcommon` などの追加ライブラリは要りません
-- ASCII の字（と改行・タブ）はキーとして送り、日本語などそれ以外の字を含む文は `ext_data_control_manager_v1`（無ければ `zwlr_data_control_manager_v1`）でクリップボードに置いて `Ctrl+V` で貼り、貼ったあとに元の中身（すべての型、最大 32 MiB）へ戻します。窓を出さず、フォーカスも奪いません。`Ctrl+V` で貼れない端末などには日本語を打てません
+- ASCII の字（と改行・タブ）はキーとして送り、日本語などそれ以外の字を含む文は `ext_data_control_manager_v1`（無ければ `zwlr_data_control_manager_v1`）でクリップボードに置いて `Ctrl+V` で貼り、貼ったあとに元の中身（すべての型、最大 32 MiB）へ戻します。窓を出さず、フォーカスも奪いません。元の中身を読みきれないときと、読んでいるあいだに人が新しくコピーしたときは、置き換えずに命令を断り、貼っているあいだにほかのアプリがクリップボードに置いたものは上書きしません。`Ctrl+V` で貼れない端末などには日本語を打てません
 
 ### Hyprland の安全設計と制約
 
@@ -403,7 +404,7 @@ node scripts/release.ts plan      # 次に公開する版を見る（gh が要�
 
 - `core/`：どの OS でも同じところ。Gasho サーバーとのつなぎ（登録・WebSocket・つなぎ直し）、命令、止めるスイッチ、「人の操作が要る」の状態、座標の換算、画像、記録
 - `x11/`：X11 の部品。RandR で画面を、GetImage で撮り、XTest で送り、XInput2 で人の入力を見分ける
-- `wayland/`：Wayland の部品。xdg-desktop-portal の RemoteDesktop と ScreenCast（D-Bus。ashpd）で同意を得て入力を送り、PipeWire で撮り、日本語は wl_data_device のクリップボードから貼る。画面の構成が変わったことは、映像の終わりと wl_output・xdg_output で知る。止めるキーは GlobalShortcuts のポータルに頼む。`wayland/src/hyprland/` に Hyprland 向けのネイティブ Wayland プロトコル実装（screencopy・virtual pointer・virtual keyboard・data-control）を置く。`wayland/tests/` に試験の画面（コンテナーの中の GNOME と KDE）
+- `wayland/`：Wayland の部品。xdg-desktop-portal の RemoteDesktop と ScreenCast（D-Bus。ashpd）で同意を得て入力を送り、PipeWire で撮り、日本語は wl_data_device のクリップボードから貼る。画面の構成が変わったことは、映像の終わりと wl_output・xdg_output で知る。止めるキーは GlobalShortcuts のポータルに頼む。`wayland/src/hyprland/` に Hyprland 向けのネイティブ Wayland プロトコル実装（screencopy・virtual pointer・virtual keyboard・data-control）を置く。`wayland/tests/` に、試験の画面（コンテナーの中の GNOME と KDE）と、仮のコンポジターを相手にするクリップボードの試験
 - `windows/`：Windows の部品。DXGI Desktop Duplication で撮り、SendInput で送り、低レベルのフックで人の入力を見分ける。止めるキーはホットキー、印は通知領域のアイコンで、そのメニューで設定を変える（`app.rs`・`settings.rs`・`stop_key.rs`）。登録のウィンドウ（`register.rs`・`theme.rs`）は、egpui と gpui で描く。この 2 つは Windows のものにだけ入り（`scripts/dependencies.test.ts` が確かめる）、exe のマニフェスト（Per-Monitor DPI v2・asInvoker・Common Controls 6）も gpui が埋め込む
 - `macos/`：macOS の部品。ScreenCaptureKit で撮り、CGEventPost で送り、event tap で人の入力と止めるキーを見分ける。印はメニューバー。`macos/scripts/` に .app の組み立て・署名・公証、`macos/ci/` に CI の試験の準備
 - `senju/`：実行ファイル `gasho-senju`

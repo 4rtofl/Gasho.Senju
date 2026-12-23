@@ -403,6 +403,8 @@ mod tests {
     use super::*;
 
     type Layout = [(char, (VIRTUAL_KEY, bool))];
+    /// The keys sent: each one's virtual key, and whether it went down.
+    type Sent = [(VIRTUAL_KEY, bool)];
 
     /// A desktop of the test's: it keeps what is sent, and has the window under the pointer and the layout it is told.
     #[derive(Default)]
@@ -490,7 +492,7 @@ mod tests {
             (VK_OEM_PLUS, false),
             (VK_LSHIFT, false),
         ];
-        let cases: [(char, &Layout, &[(VIRTUAL_KEY, bool)]); 3] = [
+        let cases: [(char, &Layout, &Sent); 3] = [
             // A Russian keyboard's has no "w".
             ('w', &[], &[(VK_W, true), (VK_W, false)]),
             // A German keyboard's has "+" on the same key without Shift; a Czech keyboard's, on "1" without Shift.

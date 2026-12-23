@@ -17,7 +17,8 @@
 # ~/.config/gasho/senju.json), which keeps its registration.
 #
 # It downloads the release of this machine into a temporary folder, checks its SHA-256, unpacks it and registers with
-# its gasho-senju: only then does it stop the gasho-senju running and put the new one in its place.
+# its gasho-senju: only then does it stop the gasho-senju running and put the new one in its place. When the new one
+# cannot be put there, the one before goes on running.
 #
 #   macOS  Gasho Senju.app in /Applications, opened by LaunchServices (open -a): started from here instead, macOS would
 #          give the screen recording's and the accessibility's permissions to this shell. A LaunchAgent
@@ -97,21 +98,43 @@ stop_running() {
   done
 }
 
+# macOS: opens the app of before again, stopped to be replaced, when it could not be.
+reopen() {
+  if open -a "$APPLICATIONS/$APP" </dev/null; then
+    say "opened the $APP of before again"
+  else
+    say "could not open the $APP of before again: open it yourself"
+  fi
+}
+
 # macOS: the app in $APPLICATIONS, opened now and at each login by LaunchServices.
 install_mac() {
   stop_running
-  if [ -e "$APPLICATIONS/$APP" ]; then
-    mv "$APPLICATIONS/$APP" "$tmp/before.app" || fail "could not move $APPLICATIONS/$APP away to replace it"
+  if [ -e "$APPLICATIONS/$APP" ] && ! mv "$APPLICATIONS/$APP" "$tmp/before.app"; then
+    reopen
+    fail "could not move $APPLICATIONS/$APP away to replace it"
   fi
   if ! mv "$tmp/release/$APP" "$APPLICATIONS/$APP"; then
-    [ ! -e "$tmp/before.app" ] || mv "$tmp/before.app" "$APPLICATIONS/$APP"
+    # A part of the new one may be there: the one before would be moved into it.
+    rm -rf "${APPLICATIONS:?}/$APP"
+    if [ -e "$tmp/before.app" ]; then
+      mv "$tmp/before.app" "$APPLICATIONS/$APP"
+      reopen
+    fi
     fail "could not put $APP in $APPLICATIONS"
   fi
   say "put gasho-senju $VERSION in $APPLICATIONS/$APP"
 
+  # Before its start at each login is written: if that fails, it runs all the same.
+  if open -a "$APPLICATIONS/$APP" </dev/null; then
+    say "opened $APP"
+  else
+    say "could not open $APP now (is anyone logged in to this Mac's desktop?): it opens the next time you log in"
+  fi
+  say "The first time it opens, macOS asks to allow its screen recording and accessibility. Allow both in System Settings > Privacy & Security, then end gasho-senju from its mark in the menu bar and open it again (open -a \"Gasho Senju\")."
+
   agents="$HOME/Library/LaunchAgents"
-  mkdir -p "$agents"
-  cat >"$agents/$AGENT.plist" <<EOF
+  mkdir -p "$agents" && cat >"$agents/$AGENT.plist" <<EOF || fail "could not write $agents/$AGENT.plist, so gasho-senju does not start at the next login"
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -132,40 +155,19 @@ install_mac() {
 </plist>
 EOF
   say "it opens at each login ($agents/$AGENT.plist)"
-
-  if open -a "$APPLICATIONS/$APP" </dev/null; then
-    say "opened $APP"
-  else
-    say "could not open $APP now (is anyone logged in to this Mac's desktop?): it opens the next time you log in"
-  fi
-  say "The first time it opens, macOS asks to allow its screen recording and accessibility. Allow both in System Settings > Privacy & Security, then end gasho-senju from its mark in the menu bar and open it again (open -a \"Gasho Senju\")."
 }
 
 # Linux: the program in ~/.local/bin, started now in this desktop session and by the desktop at each login.
 install_linux() {
   bin="$HOME/.local/bin"
-  mkdir -p "$bin"
+  # Written beside the one running, which is stopped only then: what is left to do is to rename it.
+  new="$bin/gasho-senju.new"
+  { mkdir -p "$bin" && cp "$program" "$new" && chmod 755 "$new"; } || fail "could not write $new, so the gasho-senju here was left as it was"
   stop_running
-  cp "$program" "$bin/gasho-senju.new"
-  chmod 755 "$bin/gasho-senju.new"
-  mv -f "$bin/gasho-senju.new" "$bin/gasho-senju"
+  mv -f "$new" "$bin/gasho-senju"
   say "put gasho-senju $VERSION in $bin/gasho-senju"
 
-  autostart="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
-  mkdir -p "$autostart"
-  cat >"$autostart/$APP_ID.desktop" <<EOF
-[Desktop Entry]
-Type=Application
-Name=Gasho Senju
-Comment=Shows this desktop's screens to Gasho's sessions and sends them their input
-Exec="$bin/gasho-senju" run
-Icon=preferences-desktop-remote-desktop
-Terminal=false
-NoDisplay=true
-X-GNOME-Autostart-enabled=true
-EOF
-  say "the desktop starts it at each login ($autostart/$APP_ID.desktop)"
-
+  # Before its start at each login is written: if that fails, it runs all the same.
   if [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${DISPLAY:-}" ]; then
     # In a session of its own, so that it stays when this shell ends.
     if command -v setsid >/dev/null 2>&1; then
@@ -177,6 +179,20 @@ EOF
   else
     say "no desktop session here (neither DISPLAY nor WAYLAND_DISPLAY is set): gasho-senju starts the next time you log in to the desktop"
   fi
+
+  autostart="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
+  mkdir -p "$autostart" && cat >"$autostart/$APP_ID.desktop" <<EOF || fail "could not write $autostart/$APP_ID.desktop, so gasho-senju does not start at the next login"
+[Desktop Entry]
+Type=Application
+Name=Gasho Senju
+Comment=Shows this desktop's screens to Gasho's sessions and sends them their input
+Exec="$bin/gasho-senju" run
+Icon=preferences-desktop-remote-desktop
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+EOF
+  say "the desktop starts it at each login ($autostart/$APP_ID.desktop)"
 }
 
 main() {
@@ -238,7 +254,9 @@ main() {
 
   url="${RELEASES%/}/$VERSION/$file"
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/gasho-senju.XXXXXX")
-  trap 'rm -rf "$tmp"' EXIT
+  # What install_linux writes beside the program goes too, unless it was put in its place.
+  new=""
+  trap 'rm -rf "$tmp" ${new:+"$new"}' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
 

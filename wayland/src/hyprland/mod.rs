@@ -86,14 +86,27 @@ impl Default for Options {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 struct OutputInfo {
     name: Option<String>,
     logical_pos: Option<(i32, i32)>,
     logical_size: Option<(i32, i32)>,
     physical_size: Option<(i32, i32)>,
     scale: i32,
-    rotated: bool,
+    transform: Transform,
+}
+
+impl Default for OutputInfo {
+    fn default() -> OutputInfo {
+        OutputInfo {
+            name: None,
+            logical_pos: None,
+            logical_size: None,
+            physical_size: None,
+            scale: 1,
+            transform: Transform::Normal,
+        }
+    }
 }
 
 struct BoundOutput {
@@ -129,10 +142,7 @@ impl WaylandState {
             BoundOutput {
                 wl,
                 xdg,
-                info: OutputInfo {
-                    scale: 1,
-                    ..OutputInfo::default()
-                },
+                info: OutputInfo::default(),
             },
         );
         self.outputs_dirty = true;
@@ -144,7 +154,8 @@ impl WaylandState {
     }
 }
 
-fn is_rotated(transform: Transform) -> bool {
+/// Whether the screen stands on its side: what it shows is as wide as the output's own pixels are high.
+pub(crate) fn is_rotated(transform: Transform) -> bool {
     matches!(
         transform,
         Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270
@@ -157,7 +168,7 @@ fn displays_from_outputs(outputs: &[(u32, &OutputInfo)]) -> Vec<(Display, u32)> 
         .filter_map(|(global_id, info)| {
             let phys = info
                 .physical_size
-                .map(|(w, h)| if info.rotated { (h, w) } else { (w, h) })
+                .map(|(w, h)| if is_rotated(info.transform) { (h, w) } else { (w, h) })
                 .filter(|(w, h)| *w > 0 && *h > 0);
             // Skip outputs that have not yet reported their dimensions.
             let (lw, lh) = info.logical_size.filter(|(w, h)| *w > 0 && *h > 0).or_else(|| {
@@ -290,7 +301,7 @@ impl Dispatch<WlOutput, u32> for WaylandState {
                 transform: WEnum::Value(t),
                 ..
             } => {
-                output.info.rotated = is_rotated(t);
+                output.info.transform = t;
                 state.outputs_dirty = true;
             }
             _ => {}
@@ -597,6 +608,10 @@ impl Platform for Hyprland {
             let res = match displays.iter().find(|(d, _)| d.id == display.id) {
                 Some((_, global_id)) => match session.state.outputs.get(global_id) {
                     Some(bound) => capture::capture_output(&session.conn, &session.screencopy, &session.shm, &bound.wl)
+                        .map(|frame| match bound.info.physical_size {
+                            Some(size) => capture::upright(frame, bound.info.transform, size),
+                            None => frame,
+                        })
                         .map_err(Failure::Failed),
                     None => Err(Failure::Failed(format!("画面 {} はもうありません。", display.id))),
                 },
@@ -721,7 +736,7 @@ mod tests {
             logical_size: Some((1920, 1080)),
             physical_size: Some((3840, 2160)),
             scale: 2,
-            rotated: false,
+            transform: Transform::Normal,
         };
         let b = OutputInfo {
             name: Some("HDMI-A-1".into()),
@@ -729,7 +744,7 @@ mod tests {
             logical_size: Some((1280, 1024)),
             physical_size: Some((1024, 1280)),
             scale: 1,
-            rotated: true,
+            transform: Transform::_90,
         };
         let ds = displays_from_outputs(&[(2, &a), (1, &b)]);
         assert_eq!(ds.len(), 2);

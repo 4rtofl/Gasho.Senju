@@ -13,7 +13,7 @@ use gasho_senju_core::image::Frame;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{MemfdFlags, ftruncate, memfd_create};
 use wayland_client::protocol::wl_buffer::WlBuffer;
-use wayland_client::protocol::wl_output::WlOutput;
+use wayland_client::protocol::wl_output::{Transform, WlOutput};
 use wayland_client::protocol::wl_shm::{Format as ShmFormat, WlShm};
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
@@ -21,6 +21,8 @@ use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_frame_v1::{
     self, Flags as FrameFlags, ZwlrScreencopyFrameV1,
 };
 use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1;
+
+use crate::hyprland::is_rotated;
 
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -80,6 +82,31 @@ fn decode_to_rgb(data: &[u8], spec: ShmSpec, y_invert: bool) -> Result<Frame, St
         }
     }
     Ok(Frame::new(spec.width, spec.height, rgb))
+}
+
+/// The picture as the person sees the screen. Hyprland up to 0.56 hands over a screen that stands on its side as its
+/// output's own pixels, `own` of them, and from 0.57 on upright: only how wide and high the picture is tells which.
+/// The former is turned as `grim` does it. A square one is left as it is.
+pub fn upright(frame: Frame, transform: Transform, own: (i32, i32)) -> Frame {
+    let (w, h) = (frame.width, frame.height);
+    let as_the_output_is = w.cmp(&h) == own.0.cmp(&own.1) && w != h;
+    if !is_rotated(transform) || !as_the_output_is {
+        return frame;
+    }
+    let mut rgb = Vec::with_capacity(frame.rgb.len());
+    for y in 0..w {
+        for x in 0..h {
+            // The pixel that comes to (x, y).
+            let (from_x, from_y) = match transform {
+                Transform::_90 => (y, h - 1 - x),
+                Transform::_270 => (w - 1 - y, x),
+                Transform::Flipped90 => (y, x),
+                _ => (w - 1 - y, h - 1 - x),
+            };
+            rgb.extend_from_slice(&frame.pixel(from_x, from_y));
+        }
+    }
+    Frame::new(h, w, rgb)
 }
 
 #[derive(Default)]

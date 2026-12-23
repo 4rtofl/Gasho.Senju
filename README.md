@@ -205,6 +205,7 @@ gasho-senju run
 - Hyprland には `RemoteDesktop` ポータルの同意ダイアログが無いため、gasho-senju を起動するとそのまま操作を受け付けられる状態になります。使うかどうかは、Gasho 側の端末・セッションの許可と、このプロセスの起動・停止で制御します
 - 画面がロックされているあいだ（systemd-logind の `LockedHint`、または `org.freedesktop.ScreenSaver` / `org.gnome.ScreenSaver` の `GetActive` が真のとき）は、「人の操作が要る」として全命令を断り、ロック解除や認証の操作を越えません
 - 止めるキー（既定 `Ctrl+Alt+Shift+S`、`--stop-key` で変更可）は、`xdg-desktop-portal-hyprland` の `GlobalShortcuts` ポータル（`local.gasho.senju:stop`）に頼みます。Hyprland 側で `bind = CTRL ALT SHIFT, S, global, local.gasho.senju:stop` のように割り当てると、押下で全命令を断り、再押下で再開します（`xdg-desktop-portal-hyprland` がキー表記を空で返すため、`--stop-key` の組み合わせを命令から押せないよう保持します）。`GlobalShortcuts` が無い・拒否されたときは記録に残し（`no stop key (...)`）、Ctrl+C か Gasho 側で止めます。`xdg-desktop-portal-hyprland` が起動し直すと、頼み直します
+- 90 度・270 度に回した画面（反転を含む）は、人が見る向きの絵で返します。Hyprland 0.56 までは回す前の絵を渡すので、絵の縦横が画面と逆のときだけ回します
 - wlroots 系プロトコルでは他のクライアントの物理入力を監視できないため、人がマウスやキーボードに触れたときの自動停止はありません。共有中の印も出しません
 - 他の wlroots 系コンポジタは動作保証の対象外です
 

@@ -192,7 +192,7 @@ struct Inner {
     portals: Portals,
     events: Events,
     options: Options,
-    /// KDE's portal takes a wheel's turn as a distance, not as notches.
+    /// KDE's portal takes a wheel's turn as a distance, not as notches, and KDE says itself whether it is locked.
     kde: bool,
     /// The last input not yet seen in a screenshot: the next screenshot waits a while for a frame newer than it.
     input_at: Mutex<Option<Instant>>,
@@ -678,7 +678,7 @@ impl Inner {
     /// Whether the desktop says that it is locked, now or within `wait`.
     async fn locked_within(&self, wait: Duration) -> bool {
         let locked = async {
-            while !portal::locked(self.portals.bus()).await {
+            while !portal::locked(self.portals.bus(), self.kde).await {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         };
@@ -690,7 +690,7 @@ impl Inner {
         eprintln!("gasho-senju: the desktop is locked: the session opens again once it is unlocked");
         self.set_phase(Phase::Locked);
         (self.events)(Event::NeedsHuman(Some(LOCKED.into())));
-        while portal::locked(self.portals.bus()).await {
+        while portal::locked(self.portals.bus(), self.kde).await {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         self.set_phase(Phase::Reopening);
@@ -928,7 +928,7 @@ impl Platform for Wayland {
         if let Some(why) = phase.waits_for() {
             return Some(why);
         }
-        let locked = self.s.rt.block_on(portal::locked(self.s.portals.bus()));
+        let locked = self.s.rt.block_on(portal::locked(self.s.portals.bus(), self.s.kde));
         locked.then(|| LOCKED.to_string())
     }
 

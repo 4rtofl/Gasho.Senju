@@ -259,11 +259,12 @@ pub fn save_token(path: &Path, token: &str) -> std::io::Result<()> {
 }
 
 /// Whether the screen is locked (org.freedesktop.ScreenSaver, which KDE has, or GNOME's org.gnome.ScreenSaver).
-pub async fn locked(conn: &Connection) -> bool {
-    for (name, path) in [
-        ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver"),
-        ("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver"),
-    ] {
+/// `kde`: GNOME's is not asked. Where gnome-shell is installed too, the bus starts GNOME's for the call, and it does not
+/// always come up without gnome-shell running: the call is then not answered for 2 minutes, and no command is either.
+pub async fn locked(conn: &Connection, kde: bool) -> bool {
+    let gnome = ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver");
+    let freedesktop = ("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver");
+    for (name, path) in (!kde).then_some(gnome).into_iter().chain([freedesktop]) {
         let reply = conn.call_method(Some(name), path, Some(name), "GetActive", &()).await;
         if let Ok(m) = reply
             && let Ok(active) = m.body().deserialize::<bool>()

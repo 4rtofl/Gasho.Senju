@@ -484,3 +484,13 @@ async fn the_person_who_said_no_is_not_asked_again() {
     settled().await;
     assert_eq!(desktop.asked(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn on_kde_a_screen_saver_of_gnome_that_never_answers_is_not_waited_for() {
+    let bus = Bus::start();
+    let gnome = bus.connect().await;
+    gnome.request_name("org.gnome.ScreenSaver").await.unwrap();
+    let conn = bus.connect().await;
+    let locked = gasho_senju_wayland::portal::locked(&conn, true);
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), locked).await, Ok(false));
+}

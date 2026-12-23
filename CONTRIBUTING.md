@@ -143,7 +143,7 @@ CI の `test (linux-wayland-kde)` は、`ubuntu-22.04` のランナーで流し�
 
 次の 2 つも、画面は要らず、CI の `test (linux-x64)` で流れます。
 
-- `wayland/tests/stop_key.rs`：ポータルが起動し直したときに止めるキーを頼み直すこと、起動し直しが無ければ 1 度しか頼まないこと、1 回押すと 1 回だけ届くこと、人が断ったら頼み直さないこと。試験ごとに `dbus-daemon`（Debian・Ubuntu の `dbus` パッケージ）で自分の D-Bus を立て、仮のポータルを相手に動かします。Hyprland の止めるキーも同じコードです
+- `wayland/tests/stop_key.rs`：ポータルが起動し直したときに止めるキーを頼み直すこと、起動し直しが無ければ 1 度しか頼まないこと、1 回押すと 1 回だけ届くこと、人が断ったら頼み直さないこと。KDE では、答えない GNOME の `org.gnome.ScreenSaver` を待たないこと。試験ごとに `dbus-daemon`（Debian・Ubuntu の `dbus` パッケージ）で自分の D-Bus を立て、仮のポータルを相手に動かします。Hyprland の止めるキーも同じコードです
 - `wayland/tests/outputs.rs`：コンポジターが起動し直したあとも、画面の構成の変化を知ること。試験の中の仮のコンポジターを相手に動かします
 
 ### Windows の試験

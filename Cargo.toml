@@ -50,7 +50,7 @@ windows = { version = "0.101", features = [
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
-x11rb = { version = "0.13", features = ["randr", "screensaver", "shape", "xinput", "xtest"] }
+x11rb = { version = "0.13", features = ["randr", "screensaver", "shape", "xinput", "xkb", "xtest"] }
 
 # One program, put on desktops by hand for now: small over fast.
 [profile.release]

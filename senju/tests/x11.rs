@@ -4,7 +4,8 @@
 
 //! gasho-senju on an X display of its own (Xvfb), with a fake Gasho server: it registers, connects, and a test window
 //! is captured, clicked and typed into (Japanese too); it waits for the person while the screen is locked, their touch
-//! and the stop key stop it, and a command it cannot read is answered by its requestId.
+//! and the stop key stop it (held down, the key is one press), it types what it is asked in a second layout, and a
+//! command it cannot read is answered by its requestId.
 //!
 //! It sends input to the display, so it runs only on the one GASHO_SENJU_TEST_DISPLAY names (":99"), never on
 //! DISPLAY. Without it, it is skipped; with GASHO_SENJU_REQUIRE_X11=1 (CI), it fails instead.
@@ -22,6 +23,7 @@ use serde_json::{Value, json};
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::screensaver::{self, ConnectionExt as _};
+use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{self, ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask, Rectangle};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
@@ -49,6 +51,8 @@ fn display() -> Option<String> {
 struct Seen {
     clicks: Vec<(i16, i16, u8)>,
     text: String,
+    /// Each key pressed: its keysym, and whether Ctrl was down.
+    keys: Vec<(u32, bool)>,
     green: bool,
 }
 
@@ -58,12 +62,23 @@ struct TestWindow {
     size: (u16, u16),
 }
 
-fn keysym_at(map: &(u8, u8, Vec<u32>), keycode: u8, shift: bool) -> u32 {
+/// The keysym of a key in the first or the second group (layout), with Shift or not. The core mapping has the second
+/// group in its 3rd and 4th columns; a key with nothing there gives the first group's, as XKB wraps the group of a key
+/// that has one.
+fn keysym_at(map: &(u8, u8, Vec<u32>), keycode: u8, group: u16, shift: bool) -> u32 {
     let (min, per, syms) = map;
-    let base = usize::from(keycode - min) * usize::from(*per);
-    let level0 = syms.get(base).copied().unwrap_or(0);
-    let level1 = syms.get(base + 1).copied().unwrap_or(0);
-    if shift && level1 != 0 { level1 } else { level0 }
+    let per = usize::from(*per);
+    let base = usize::from(keycode - min) * per;
+    let at = |column: usize| {
+        if column < per {
+            syms.get(base + column).copied().unwrap_or(0)
+        } else {
+            0
+        }
+    };
+    let first = if group == 1 && (at(2) != 0 || at(3) != 0) { 2 } else { 0 };
+    let (level1, level2) = (at(first), at(first + 1));
+    if shift && level2 != 0 { level2 } else { level1 }
 }
 
 fn keyboard(conn: &RustConnection) -> (u8, u8, Vec<u32>) {
@@ -79,6 +94,21 @@ fn keyboard(conn: &RustConnection) -> (u8, u8, Vec<u32>) {
 impl TestWindow {
     fn open(display: &str) -> TestWindow {
         let (conn, screen) = x11rb::connect(Some(display)).expect("the test display opens");
+        // As apps do, with XKB: the key events tell the group in use, and the keyboard's changes are told (to a
+        // client of XKB, the core MappingNotify comes only for the parts it asks about, and not for a new keyboard).
+        conn.xkb_use_extension(1, 0).unwrap().reply().unwrap();
+        let parts = xkb::MapPart::KEY_TYPES | xkb::MapPart::KEY_SYMS;
+        conn.xkb_select_events(
+            xkb::ID::USE_CORE_KBD.into(),
+            0u16.into(),
+            xkb::EventType::NEW_KEYBOARD_NOTIFY | xkb::EventType::MAP_NOTIFY,
+            parts,
+            parts,
+            &xkb::SelectEventsAux::new(),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
         let sc = conn.setup().roots[screen].clone();
         let size = (sc.width_in_pixels, sc.height_in_pixels);
         let win = conn.generate_id().unwrap();
@@ -158,14 +188,22 @@ impl TestWindow {
                             draw(&conn, GREEN);
                         }
                     }
-                    Event::MappingNotify(_) => map = keyboard(&conn),
+                    Event::MappingNotify(_) | Event::XkbMapNotify(_) | Event::XkbNewKeyboardNotify(_) => {
+                        map = keyboard(&conn)
+                    }
                     Event::KeyPress(k) => {
-                        let shift = u16::from(k.state) & u16::from(xproto::KeyButMask::SHIFT) != 0;
-                        let sym = keysym_at(&map, k.detail, shift);
+                        let state = u16::from(k.state);
+                        let shift = state & u16::from(xproto::KeyButMask::SHIFT) != 0;
+                        let ctrl = state & u16::from(xproto::KeyButMask::CONTROL) != 0;
+                        // XKB puts the group in bits 13 and 14 of the state.
+                        let sym = keysym_at(&map, k.detail, (state >> 13) & 3, shift);
                         let mut s = record.lock().unwrap();
+                        s.keys.push((sym, ctrl));
                         if sym == 0xff08 {
                             s.text.pop();
-                        } else if let Some(c) = gasho_senju_x11::keysym::to_char(sym) {
+                        } else if let Some(c) = gasho_senju_x11::keysym::to_char(sym)
+                            && !ctrl
+                        {
                             s.text.push(c);
                         }
                     }
@@ -181,6 +219,13 @@ impl TestWindow {
 
     fn text(&self) -> String {
         self.seen.lock().unwrap().text.clone()
+    }
+
+    /// Forgets the text and the keys typed so far.
+    fn clear(&self) {
+        let mut s = self.seen.lock().unwrap();
+        s.text.clear();
+        s.keys.clear();
     }
 
     fn until(&self, what: &str, f: impl Fn(&Seen) -> bool) {
@@ -235,6 +280,7 @@ impl Person {
     fn new(display: &str) -> Person {
         let (conn, screen) = x11rb::connect(Some(display)).unwrap();
         let root = conn.setup().roots[screen].root;
+        conn.xkb_use_extension(1, 0).unwrap().reply().unwrap();
         Person { conn, root }
     }
 
@@ -263,6 +309,11 @@ impl Person {
 
     /// Presses keys together, as a person does.
     fn presses(&self, syms: &[u32]) {
+        self.holds(syms, Duration::ZERO);
+    }
+
+    /// Presses keys together and keeps them down for `held` (the X server repeats the last one meanwhile).
+    fn holds(&self, syms: &[u32], held: Duration) {
         let codes: Vec<u8> = syms.iter().map(|s| self.keycode(*s)).collect();
         for c in &codes {
             self.conn
@@ -271,6 +322,7 @@ impl Person {
             self.conn.sync().unwrap();
             sleep(Duration::from_millis(30));
         }
+        sleep(held);
         for c in codes.iter().rev() {
             self.conn
                 .xtest_fake_input(xproto::KEY_RELEASE_EVENT, *c, 0, self.root, 0, 0, 0)
@@ -278,6 +330,46 @@ impl Person {
             self.conn.sync().unwrap();
         }
     }
+
+    /// Switches the keyboard to a group (0: the first layout), as the desktop's switch of layouts does.
+    fn uses_layout(&self, group: u8) {
+        self.conn
+            .xkb_latch_lock_state(
+                xkb::ID::USE_CORE_KBD.into(),
+                0u16.into(),
+                0u16.into(),
+                true,
+                group.into(),
+                0u16.into(),
+                false,
+                0,
+            )
+            .unwrap();
+        self.conn.sync().unwrap();
+    }
+}
+
+/// The keyboard's layouts, set with setxkbmap (of x11-xkb-utils, which comes with Xvfb), and only "us" again after.
+struct Layouts(String);
+
+impl Layouts {
+    fn set(display: &str, layouts: &str) -> Layouts {
+        let out = setxkbmap(display, layouts).expect("setxkbmap runs (x11-xkb-utils)");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        Layouts(display.to_string())
+    }
+}
+
+impl Drop for Layouts {
+    fn drop(&mut self) {
+        let _ = setxkbmap(&self.0, "us");
+    }
+}
+
+fn setxkbmap(display: &str, layouts: &str) -> std::io::Result<std::process::Output> {
+    Command::new("setxkbmap")
+        .args(["-display", display, "-layout", layouts])
+        .output()
 }
 
 trait RoundTrip {
@@ -299,6 +391,25 @@ impl Drop for Running {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+/// Has it type `text`, and waits until the test window has that and nothing else.
+async fn types(conn: &mut gasho_senju_testhub::Senju, window: &TestWindow, id: &str, text: &str) {
+    window.clear();
+    let r = conn
+        .request(id, json!({ "type": "type_text", "text": text, "screenshot": false }))
+        .await;
+    assert!(r.get("refused").is_none(), "{r}");
+    window.until(id, |s| s.text == text);
+}
+
+/// The statuses gasho-senju sent after the first `seen` messages the test has not read.
+fn statuses_since(conn: &gasho_senju_testhub::Senju, seen: usize) -> Vec<Value> {
+    conn.received()[seen..]
+        .iter()
+        .filter(|m| m["type"] == "status")
+        .cloned()
+        .collect()
 }
 
 fn picture(r: &Value) -> Frame {
@@ -467,6 +578,60 @@ async fn on_xvfb_it_captures_clicks_and_types_japanese_and_the_person_stops_it()
         .request("typed-stopped", json!({ "type": "type_text", "text": "x" }))
         .await;
     assert_eq!(r["refused"]["kind"], "stopped", "{r}");
+
+    // The person holds the stop key down for 2 seconds: the X server repeats its press, but it is one press. It stops
+    // and stays stopped; let go and pressed again, it starts again (4rtofl/Gasho.Epic#1576).
+    sleep(Duration::from_millis(1200));
+    person.presses(&STOP_KEY);
+    conn.status_until(|s| s["stopped"] == false).await;
+    let seen = conn.received().len();
+    person.holds(&STOP_KEY, Duration::from_secs(2));
+    let r = conn.request("held", json!({ "type": "screenshot" })).await;
+    assert_eq!(r["refused"]["kind"], "stopped", "{r}");
+    let statuses = statuses_since(&conn, seen);
+    assert!(statuses.iter().all(|s| s["stopped"] == true), "{statuses:?}");
+    person.presses(&STOP_KEY);
+    conn.status_until(|s| s["stopped"] == false).await;
+
+    // Stopped, the person holds it down for a second to start it again: it starts, and stays started.
+    person.presses(&STOP_KEY);
+    conn.status_until(|s| s["stopped"] == true).await;
+    sleep(Duration::from_millis(1200));
+    let seen = conn.received().len();
+    person.holds(&STOP_KEY, Duration::from_secs(1));
+    let r = conn.request("held-again", json!({ "type": "screenshot" })).await;
+    assert!(r.get("refused").is_none(), "{r}");
+    let statuses = statuses_since(&conn, seen);
+    assert!(statuses.iter().all(|s| s["stopped"] == false), "{statuses:?}");
+
+    // Two layouts, the second in use: what it types comes as it was asked, the characters the second layout lacks
+    // (the letters, some marks and Japanese) on the spare key. The switch is made while it runs.
+    let layouts = Layouts::set(&display, "us,ru");
+    // The keyboard's changes come to gasho-senju as events: let it read them.
+    sleep(Duration::from_millis(500));
+    types(&mut conn, &window, "first-layout", "Hello, 1+1=2!").await;
+    person.uses_layout(1);
+    sleep(Duration::from_millis(500));
+    types(
+        &mut conn,
+        &window,
+        "second-layout",
+        "Hello, World! 1+1=2; a@b.c? こんにちは、世界。",
+    )
+    .await;
+    let r = conn
+        .request(
+            "ctrl-a",
+            json!({ "type": "key", "keys": "ctrl+a", "screenshot": false }),
+        )
+        .await;
+    assert!(r.get("refused").is_none(), "{r}");
+    window.until("ctrl+a in the second layout", |s| s.keys.last() == Some(&(0x61, true)));
+    // And back to the first.
+    person.uses_layout(0);
+    sleep(Duration::from_millis(500));
+    types(&mut conn, &window, "first-layout-again", "Back, 2*2=4.").await;
+    drop(layouts);
 
     // The record has the commands and their answers, not the images.
     let text = std::fs::read_to_string(&log).unwrap();

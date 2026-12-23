@@ -461,4 +461,26 @@ mod tests {
         assert!(desktop(None, false, env(&[])).is_err());
         assert!(desktop(Some("mir"), false, env(&wayland)).is_err());
     }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_window_tells_why_it_ended_and_what_to_do_next_unless_the_standard_error_is_seen() {
+        for (end, error, text) in [
+            (
+                End::Rejected("revoked".into()),
+                "the Gasho server does not know this registration (revoked): register gasho-senju again",
+                "Gasho サーバーが、この登録を知りません。登録し直してください。",
+            ),
+            (
+                End::Replaced("replaced".into()),
+                "another gasho-senju with this registration connected (replaced): run only one of them",
+                "同じ登録の gasho-senju が、ほかの所でつながりました。どちらか 1 つだけを動かしてください。",
+            ),
+        ] {
+            let e = Ended::from(end);
+            assert_eq!(e.error, error);
+            assert_eq!(e.window(true), Some(("gasho-senju を終わりました", text)));
+            assert_eq!(e.window(false), None);
+        }
+    }
 }

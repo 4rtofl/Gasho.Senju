@@ -6,7 +6,8 @@
 //
 // install.sh runs here against a release made up in a temporary folder (GASHO_SENJU_RELEASES=file://…), in a HOME of
 // its own, whose gasho-senju only writes down how it was run. uname is faked through PATH for the machine, and so are
-// open, pkill, pgrep and ditto, so that nothing of this machine is opened or stopped: macOS's part runs on Linux too.
+// open, pkill, pgrep, sleep and ditto, so that nothing of this machine is opened or stopped: macOS's part runs on Linux
+// too.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -53,8 +54,22 @@ interface Made {
   apps: string;
   releases: string;
   script: string;
-  /** What gasho-senju, open and pkill were run with, a line each. */
+  /** What gasho-senju, open, pkill and sleep were run with, a line each. */
   log: string;
+}
+
+/** The user install.sh runs as, as pkill and pgrep are told it. */
+const UID = String(process.getuid!());
+
+/** The gasho-senju running on the machine: how many times pgrep still finds this user's, and whether another user's runs. */
+interface Running {
+  mine?: number;
+  others?: boolean;
+}
+
+function setRunning(m: Made, r: Running): void {
+  fs.writeFileSync(`${m.log}.mine`, `${r.mine ?? 0}\n`);
+  if (r.others) fs.writeFileSync(`${m.log}.others`, "");
 }
 
 /** What each program made up here does first: it writes down that it was given the code (GASHO_SENJU_CODE), if so. */
@@ -69,8 +84,19 @@ function fakeTools(dir: string, machine: string, log: string): string {
   tool("uname", `case "$1" in -s) echo ${os_} ;; -m) echo ${arch} ;; *) echo ${os_} ;; esac`);
   tool("open", `echo "open $*" >> "${log}"`);
   tool("pkill", `echo "pkill $*" >> "${log}"`);
-  // Nothing is running.
-  tool("pgrep", "exit 1");
+  tool("sleep", `echo "sleep $*" >> "${log}"`);
+  // Nothing is running, unless setRunning says so. Without -U it finds every user's; pkill ends none of another user's.
+  tool(
+    "pgrep",
+    `case " $* " in
+  *" -U ${UID} "*) ;;
+  *" -U "*) echo "pgrep $*: not the user who runs install.sh" >&2; exit 2 ;;
+  *) [ ! -e "${log}.others" ] || exit 0 ;;
+esac
+n=$(cat "${log}.mine" 2>/dev/null || echo 0)
+[ "$n" -gt 0 ] || exit 1
+echo $((n - 1)) > "${log}.mine"`,
+  );
   // macOS's ditto, as install.sh runs it (ditto -x -k <zip> <folder>), done with unzip.
   tool("ditto", `[ "$1 $2" = "-x -k" ] || { echo "ditto $*: not as install.sh runs it" >&2; exit 2; }\nunzip -q "$3" -d "$4"`);
   return bin;
@@ -179,7 +205,7 @@ test("on Linux, install.sh checks the release, registers it, puts it in ~/.local
   assert.deepEqual(lines, [
     "gasho-senju version",
     "gasho-senju register --server http://gasho:7740 --name my desk",
-    "pkill -x gasho-senju",
+    `pkill -U ${UID} -x gasho-senju`,
     "gasho-senju run",
   ]);
   assert.deepEqual(givenCode(m), ["gasho-senju register ABCD-1234"]);
@@ -204,7 +230,7 @@ test("on macOS, install.sh puts Gasho Senju.app in /Applications, registers it, 
   assert.match(r.stdout, /downloading gasho-senju 1\.0\.0 for darwin-arm64 from file:\/\/.*\/1\.0\.0\/gasho-senju-darwin-arm64\.zip/);
   const app = path.join(m.apps, APP);
   assert.ok(fs.statSync(path.join(app, "Contents/MacOS/gasho-senju")).mode & 0o100);
-  assert.deepEqual(ran(m), ["gasho-senju register --server http://gasho:7740", "pkill -x gasho-senju", `open -a ${app}`]);
+  assert.deepEqual(ran(m), ["gasho-senju register --server http://gasho:7740", `pkill -U ${UID} -x gasho-senju`, `open -a ${app}`]);
   assert.deepEqual(givenCode(m), ["gasho-senju register ABCD-1234"]);
   const agent = fs.readFileSync(path.join(m.home, "Library/LaunchAgents/org.4rtofl.gasho-senju.login.plist"), "utf8");
   assert.match(agent, /<key>Label<\/key>\s*<string>org\.4rtofl\.gasho-senju\.login<\/string>/);
@@ -224,6 +250,40 @@ test("on macOS, an app there is replaced by the new one", () => {
   assert.ok(!fs.existsSync(path.join(old, "old-file")));
   assert.ok(fs.existsSync(path.join(old, "MacOS/gasho-senju")));
   assert.deepEqual(fs.readdirSync(m.apps), [APP]);
+});
+
+test("another user's gasho-senju is neither stopped nor waited for", () => {
+  for (const machine of ["linux-x64", "darwin-arm64"] as const) {
+    const m = makeRelease(machine);
+    setRunning(m, { others: true });
+    const r = runScript(m, machine, REGISTER);
+    assert.equal(r.status, 0, `${machine}: ${r.stderr}`);
+    const lines = ran(m);
+    assert.ok(lines.includes(`pkill -U ${UID} -x gasho-senju`), lines.join("\n"));
+    assert.ok(!lines.some((l) => l.startsWith("sleep")), lines.join("\n"));
+    assert.ok(fs.existsSync(machine === "linux-x64" ? path.join(m.home, ".local/bin/gasho-senju") : path.join(m.apps, APP)), machine);
+  }
+});
+
+test("the gasho-senju of the user who runs install.sh is waited for, 10 seconds at most, before it is replaced", () => {
+  for (const machine of ["linux-x64", "darwin-arm64"] as const) {
+    const program = (m: Made) => (machine === "linux-x64" ? path.join(m.home, ".local/bin/gasho-senju") : path.join(m.apps, APP));
+    const waits = (m: Made) => ran(m).filter((l) => l === "sleep 1").length;
+    const ends = makeRelease(machine);
+    setRunning(ends, { mine: 3, others: true });
+    const r = runScript(ends, machine, REGISTER);
+    assert.equal(r.status, 0, `${machine}: ${r.stderr}`);
+    assert.equal(waits(ends), 3, machine);
+    assert.ok(fs.existsSync(program(ends)), machine);
+
+    const stays = makeRelease(machine);
+    setRunning(stays, { mine: 1000 });
+    const late = runScript(stays, machine, REGISTER);
+    assert.equal(late.status, 1, machine);
+    assert.match(late.stderr, /gasho-senju is still running after 10 seconds/, machine);
+    assert.equal(waits(stays), 10, machine);
+    assert.ok(!fs.existsSync(program(stays)), machine);
+  }
 });
 
 test("GASHO_SENJU_CODE registers without --code: the code is in no argument, and only gasho-senju register is given it", async () => {

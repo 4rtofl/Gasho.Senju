@@ -277,6 +277,37 @@ async fn a_command_that_waited_for_the_one_before_past_the_budget_is_not_done() 
     assert!(r.get("refused").is_none(), "{r}");
 }
 
+#[test]
+fn a_command_that_waited_past_the_budget_while_the_machine_slept_is_not_done() {
+    let s = senju();
+    // `Instant` stood still while the machine slept: only the date tells how long ago the command came.
+    let refusal = |date: SystemTime| {
+        let came = Came {
+            at: std::time::Instant::now(),
+            date,
+        };
+        let session = ScreenSession {
+            machine: "m1".into(),
+            session_id: "s1".into(),
+            name: None,
+        };
+        let command = json!({ "type": "move", "x": 1, "y": 1, "screenshot": false });
+        let command = serde_json::from_value(command).unwrap();
+        let (_, m, _) = do_request(&s, (1, "r1".into(), session, command, came));
+        let SenjuToHub::ScreenResult { result, .. } = m else {
+            panic!("{m:?}")
+        };
+        result.refused
+    };
+    let now = SystemTime::now();
+    let refused = refusal(now - quick().budget).expect("it is not done");
+    assert_eq!(refused.kind, ScreenRefusalKind::Failed);
+    assert!(refused.reason.contains("行っていません"), "{}", refused.reason);
+    assert_eq!(refusal(now - quick().budget / 2), None);
+    // The date was set back after it came.
+    assert_eq!(refusal(now + Duration::from_secs(3600)), None);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn it_connects_again_when_the_connection_drops() {
     let mut hub = TestHub::start(vec![Answer::Welcome], None).await;

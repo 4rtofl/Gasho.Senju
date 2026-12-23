@@ -54,7 +54,7 @@ macOS と Linux では、下の「[install.sh で入れる](#installsh-で入れ
 curl -fsSL https://gasho.4rtofl.org/senju/install.sh | sh -s -- --server http://<Gasho サーバー>:7740 --code <コード>
 ```
 
-install.sh は、最新のリリースのその機械のアーカイブを取り、`manifest.json` と同じ SHA-256 かを確かめて開き、`gasho-senju register` で登録します。登録が通ってから、動いている gasho-senju を止め、新しいものに置き換えます。登録が断られたときは、何も変えずに終わります。
+install.sh は、最新のリリースのその機械のアーカイブを取り、`manifest.json` と同じ SHA-256 かを確かめて開き、`gasho-senju register` で登録します。登録が通ってから、install.sh を流した利用者が動かしている gasho-senju を止め、新しいものに置き換えます。同じ機械のほかの利用者の gasho-senju は、止めずに動かしておきます。登録が断られたときは、何も変えずに終わります。
 
 | | macOS（Apple シリコン） | Linux（x86_64） |
 |---|---|---|
@@ -298,6 +298,7 @@ macOS 14 以降で動きます（画面は ScreenCaptureKit で撮る）。`Gash
 - 登録は `~/.config/gasho/senju.json`（`GASHO_SENJU_CONFIG`）に、記録は `~/.local/state/gasho/senju.jsonl`（`GASHO_SENJU_LOG`）に残します
 - 人がマウスかキーボードに触れると、止まります。止めるキー（`⌃⌥⇧S`、つまり Control+Option+Shift+S。`--stop-key` で変えられる）でも止まり、止まっているときに人が押すと、また動きます。止めるキーは、どのアプリにも届きません。止まっているあいだ、命令はすべて断ります
 - メニューバーに、gasho-senju の印を出します。🟢 は命令を待っている、🔵 は命令をこなしている、🔴 は止まっている、🟠 は人の操作を待っている、⚪ は Gasho サーバーにつながっていない、です。印を押すと、今の状態と止めるキーが出て、「gasho-senju を終わる」で終われます（`--no-mark` で出さない）。Dock には出ません
+- Gasho の画面で登録を取り消したときと、同じ登録の gasho-senju がほかの所でつながったときは、終わります。Finder やログイン時に開いたときは、終わる理由と次にすることを窓に出し、窓を閉じると終わります。`open --stderr <ファイル>` で開いたときは、窓を出さず、そのファイルに理由を書きます
 - 入力は CGEventPost で送ります。字は Unicode のまま送る（CGEventKeyboardSetUnicodeString）ので、日本語もそのまま打てます。日本語の入力ソース（かな入力など）が選ばれていると、字が入力ソースを通って変わることがあるので、「ABC」などの英字の入力ソースにしておきます
 - 座標は、画面の「ポイント」（Retina では画素の半分）で送り、スクリーンショットは画面の画素で撮ってから小さくします。拡大率は `SenjuScreen.scale` で知らせます
 

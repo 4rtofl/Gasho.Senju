@@ -7,13 +7,14 @@
 //! root window, a small mark of gasho-senju's state in a corner, and the screen saver as a reason to wait for the
 //! person.
 //!
-//! Characters the keyboard has are typed as their keys. One it does not have (Japanese, for one) is put on a spare key
-//! for a moment, as xdotool does: at 15-40 ms apart, apps read some of them under the next one (characters dropped and
-//! doubled), so these go at least 80 ms apart.
+//! Characters the keyboard has in the layout in use (XKB's group) are typed as their keys. One it does not have there
+//! (Japanese, or a Latin letter while a Russian layout is in use) is put on a spare key for a moment, as xdotool does:
+//! at 15-40 ms apart, apps read some of them under the next one (characters dropped and doubled), so these go at least
+//! 80 ms apart.
 pub mod keysym;
 mod pixels;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::sleep;
@@ -29,6 +30,7 @@ use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::screensaver::{self, ConnectionExt as _};
 use x11rb::protocol::shape::{self, ConnectionExt as _};
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
+use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     self, ConnectionExt as _, CreateWindowAux, EventMask, GrabMode, ModMask, StackMode, Window, WindowClass,
 };
@@ -76,9 +78,47 @@ fn x(e: impl std::fmt::Display) -> Failure {
     Failure::Failed(format!("X11: {e}"))
 }
 
-/// The keyboard's mapping: where each keysym is (its key and level), and a key with none for characters it lacks.
+/// A key's keysyms in each of its groups: the one with no modifier, and the one Shift gives (none when Shift gives the
+/// same level); and XKB's group info for it, which says what group it takes when the one in use is beyond its own.
+struct KeyGroups {
+    syms: Vec<[Keysym; 2]>,
+    info: u8,
+}
+
+impl KeyGroups {
+    /// Its keysyms in the keyboard's group `group`, brought into the key's own groups as XKB does.
+    fn group(&self, group: u8) -> Option<&[Keysym; 2]> {
+        let n = self.syms.len() as u8;
+        if n == 0 {
+            return None;
+        }
+        let g = if group < n {
+            group
+        } else if self.info & u8::from(xkb::GroupsWrap::CLAMP_INTO_RANGE) != 0 {
+            n - 1
+        } else if self.info & u8::from(xkb::GroupsWrap::REDIRECT_INTO_RANGE) != 0 {
+            Some((self.info >> 4) & 3).filter(|to| *to < n).unwrap_or(0)
+        } else {
+            group % n
+        };
+        self.syms.get(usize::from(g))
+    }
+}
+
+/// The level a key type gives with `mods` down.
+fn level(t: &xkb::KeyType, mods: ModMask) -> usize {
+    let mods = mods & t.mods_mask;
+    t.map
+        .iter()
+        .find(|e| e.active && e.mods_mask == mods)
+        .map_or(0, |e| usize::from(e.level))
+}
+
+/// The keyboard's mapping, from XKB: where each keysym is in the group (layout) in use, its key and whether Shift is
+/// needed for it; and a key with none for characters it lacks.
 struct Keyboard {
-    at: HashMap<Keysym, (u8, u8)>,
+    keys: BTreeMap<u8, KeyGroups>,
+    at: HashMap<Keysym, (u8, bool)>,
     spare: Option<u8>,
     /// What the spare key is put on now.
     bound: Option<Keysym>,
@@ -92,6 +132,8 @@ struct Shared {
     root_size: (u16, u16),
     format: PixelFormat,
     keyboard: Mutex<Keyboard>,
+    /// The keys `press` has down, by keysym: each key, and the Shift pressed for it.
+    down: Mutex<HashMap<Keysym, (u8, Option<u8>)>>,
     /// Until when (ms since `epoch`) raw events of XTest are gasho-senju's own.
     own_until: AtomicU64,
     epoch: Instant,
@@ -110,36 +152,112 @@ pub struct X11 {
     s: Arc<Shared>,
 }
 
+impl Keyboard {
+    /// Where each keysym is in the group `group`.
+    fn table(&self, group: u8) -> HashMap<Keysym, (u8, bool)> {
+        let mut at = HashMap::new();
+        // Without Shift first: a keysym the group has without it is typed so.
+        for shift in [false, true] {
+            for (kc, k) in &self.keys {
+                if Some(*kc) == self.spare {
+                    continue;
+                }
+                if let Some(syms) = k.group(group) {
+                    let sym = syms[usize::from(shift)];
+                    if sym != keysym::NO_SYMBOL {
+                        at.entry(sym).or_insert((*kc, shift));
+                    }
+                }
+            }
+        }
+        at
+    }
+
+    /// Takes the group `group` (XKB's state) as the one in use.
+    fn use_group(&mut self, group: u8) {
+        self.at = self.table(group);
+    }
+
+    /// The key of a keysym in the first group that has it: the stop key is grabbed by its key, the same one whatever
+    /// group is in use, now or later.
+    fn key_of(&self, sym: Keysym) -> Option<u8> {
+        (0..4).find_map(|group| self.table(group).get(&sym).map(|(kc, _)| *kc))
+    }
+}
+
 fn load_keyboard(conn: &RustConnection, spare: Option<Option<u8>>) -> std::result::Result<Keyboard, String> {
-    let setup = conn.setup();
-    let (min, max) = (setup.min_keycode, setup.max_keycode);
+    let kbd = xkb::ID::USE_CORE_KBD.into();
     let m = conn
-        .get_keyboard_mapping(min, max - min + 1)
+        .send_trait_request_with_reply(xkb::GetMapRequest {
+            device_spec: kbd,
+            full: xkb::MapPart::KEY_TYPES | xkb::MapPart::KEY_SYMS,
+            ..Default::default()
+        })
         .map_err(|e| e.to_string())?
         .reply()
         .map_err(|e| e.to_string())?;
-    let per = usize::from(m.keysyms_per_keycode);
-    let syms_of = |kc: u8| &m.keysyms[usize::from(kc - min) * per..usize::from(kc - min + 1) * per];
-    // The highest key with no keysym, chosen once: later mappings have gasho-senju's own on it.
-    let spare = spare.unwrap_or_else(|| (min..=max).rev().find(|kc| syms_of(*kc).iter().all(|s| *s == 0)));
-    let mut at = HashMap::new();
-    for level in 0..per.min(2) {
-        for kc in min..=max {
-            if Some(kc) == spare {
-                continue;
-            }
-            let sym = syms_of(kc)[level];
-            if sym != keysym::NO_SYMBOL {
-                at.entry(sym).or_insert((kc, level as u8));
-            }
-        }
+    let group = conn
+        .xkb_get_state(kbd)
+        .map_err(|e| e.to_string())?
+        .reply()
+        .map_err(|e| e.to_string())?
+        .group;
+    let types = m.map.types_rtrn.unwrap_or_default();
+    let mut keys = BTreeMap::new();
+    for (kc, k) in (m.first_key_sym..=u8::MAX).zip(m.map.syms_rtrn.unwrap_or_default()) {
+        let width = usize::from(k.width);
+        let syms = (0..usize::from(k.group_info & 0x0f).min(4))
+            .map(|g| {
+                let sym = |l: usize| {
+                    if l < width {
+                        k.syms.get(g * width + l).copied().unwrap_or(keysym::NO_SYMBOL)
+                    } else {
+                        keysym::NO_SYMBOL
+                    }
+                };
+                let (plain, shifted) = types
+                    .get(usize::from(k.kt_index[g]))
+                    .map_or((0, 1), |t| (level(t, ModMask::from(0u16)), level(t, ModMask::SHIFT)));
+                [
+                    sym(plain),
+                    if shifted == plain {
+                        keysym::NO_SYMBOL
+                    } else {
+                        sym(shifted)
+                    },
+                ]
+            })
+            .collect();
+        keys.insert(
+            kc,
+            KeyGroups {
+                syms,
+                info: k.group_info,
+            },
+        );
     }
-    Ok(Keyboard {
-        at,
+    // The highest key with no keysym, chosen once: later mappings have gasho-senju's own on it.
+    let spare = spare.unwrap_or_else(|| {
+        keys.iter()
+            .rev()
+            .find(|(_, k)| k.syms.iter().flatten().all(|s| *s == keysym::NO_SYMBOL))
+            .map(|(kc, _)| *kc)
+    });
+    // What the spare key has now: gasho-senju's own, or nothing once a new keyboard (setxkbmap) took it off.
+    let bound = spare
+        .and_then(|kc| keys.get(&kc))
+        .and_then(|k| k.group(0))
+        .map(|s| s[0])
+        .filter(|s| *s != keysym::NO_SYMBOL);
+    let mut kb = Keyboard {
+        keys,
+        at: HashMap::new(),
         spare,
-        bound: None,
+        bound,
         pressed: None,
-    })
+    };
+    kb.use_group(group.into());
+    Ok(kb)
 }
 
 fn xtest_devices(conn: &RustConnection) -> HashSet<u16> {
@@ -193,6 +311,21 @@ impl X11 {
                 .map_err(|e| e.to_string())?
                 .is_some(),
         )?;
+        need(
+            "XKEYBOARD",
+            conn.extension_information(xkb::X11_EXTENSION_NAME)
+                .map_err(|e| e.to_string())?
+                .is_some(),
+        )?;
+        if !conn
+            .xkb_use_extension(1, 0)
+            .map_err(|e| e.to_string())?
+            .reply()
+            .map_err(|e| e.to_string())?
+            .supported
+        {
+            return Err("the X server's XKEYBOARD is older than 1.0".into());
+        }
         let xi = conn
             .xinput_xi_query_version(2, 2)
             .map_err(|e| e.to_string())?
@@ -212,6 +345,30 @@ impl X11 {
             .flatten()
             .is_some();
 
+        let kbd = xkb::ID::USE_CORE_KBD.into();
+        // Held down, the stop key repeats its press: asked so, the X server sends no release between the repeats.
+        let repeats = xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT;
+        let _ = conn
+            .xkb_per_client_flags(kbd, repeats, repeats, 0u16.into(), 0u16.into(), 0u16.into())
+            .map(|c| c.reply());
+        // The keyboard's changes: its mapping (gasho-senju's spare key too), a new one (setxkbmap), and the group in
+        // use. Once XKB is used, the core MappingNotify comes only for the parts selected here.
+        let parts = xkb::MapPart::KEY_TYPES | xkb::MapPart::KEY_SYMS;
+        let group = xkb::StatePart::GROUP_STATE;
+        conn.xkb_select_events(
+            kbd,
+            0u16.into(),
+            xkb::EventType::NEW_KEYBOARD_NOTIFY | xkb::EventType::MAP_NOTIFY,
+            parts,
+            parts,
+            &xkb::SelectEventsAux::new().state_notify(xkb::SelectEventsAuxStateNotify {
+                affect_state: group,
+                state_details: group,
+            }),
+        )
+        .map_err(|e| e.to_string())?
+        .check()
+        .map_err(|e| format!("cannot follow the keyboard's changes: {e}"))?;
         let keyboard = load_keyboard(&conn, None)?;
         let xtest = xtest_devices(&conn);
         if xtest.is_empty() {
@@ -258,7 +415,7 @@ impl X11 {
             }
         }
         let stop_keycode = if let Some(sym) = main_key
-            && let Some((kc, _)) = keyboard.at.get(&sym)
+            && let Some(kc) = keyboard.key_of(sym)
         {
             let mut grabbed = true;
             for extra in [
@@ -272,7 +429,7 @@ impl X11 {
                         false,
                         root,
                         mods | ModMask::from(extra),
-                        *kc,
+                        kc,
                         GrabMode::ASYNC,
                         GrabMode::ASYNC,
                     )
@@ -283,7 +440,7 @@ impl X11 {
             if !grabbed {
                 return Err("another program holds the stop key: choose another one (--stop-key)".into());
             }
-            Some(*kc)
+            Some(kc)
         } else {
             return Err("the keyboard has no key for the stop key: choose another one (--stop-key)".into());
         };
@@ -302,6 +459,7 @@ impl X11 {
             root_size,
             format,
             keyboard: Mutex::new(keyboard),
+            down: Mutex::new(HashMap::new()),
             own_until: AtomicU64::new(0),
             epoch: Instant::now(),
             xtest: Mutex::new(xtest),
@@ -407,6 +565,9 @@ impl Shared {
     }
 
     fn read_events(&self) {
+        // Whether the stop key is down, and when it was let go.
+        let mut held = false;
+        let mut released_at = None;
         loop {
             let e = match self.conn.wait_for_event() {
                 Ok(e) => e,
@@ -424,12 +585,23 @@ impl Shared {
                 XEvent::XinputRawButtonPress(r) => self.raw(r.sourceid),
                 XEvent::XinputHierarchy(_) => *self.xtest.lock().unwrap() = xtest_devices(&self.conn),
                 XEvent::KeyPress(k) if Some(k.detail) == self.stop_keycode => {
-                    (self.events)(Event::StopKey { person: !self.is_own() })
+                    // Held down, the X server repeats the press: one press, however long. A repeat comes without a
+                    // release before it (detectable autorepeat), or right after one of the same time from a server
+                    // that does not do that.
+                    let repeat = held || released_at == Some(k.time);
+                    held = true;
+                    if !repeat {
+                        (self.events)(Event::StopKey { person: !self.is_own() })
+                    }
                 }
-                XEvent::MappingNotify(m) if m.request == xproto::Mapping::KEYBOARD => {
+                XEvent::KeyRelease(k) if Some(k.detail) == self.stop_keycode => {
+                    held = false;
+                    released_at = Some(k.time);
+                }
+                XEvent::XkbStateNotify(e) => self.keyboard.lock().unwrap().use_group(e.group.into()),
+                XEvent::XkbMapNotify(_) | XEvent::XkbNewKeyboardNotify(_) => {
                     let mut kb = self.keyboard.lock().unwrap();
                     if let Ok(mut fresh) = load_keyboard(&self.conn, Some(kb.spare)) {
-                        fresh.bound = kb.bound;
                         fresh.pressed = kb.pressed;
                         *kb = fresh;
                     }
@@ -484,14 +656,9 @@ impl Shared {
         )
     }
 
-    /// Where a keysym is: its key, and whether Shift is needed for it.
+    /// Where a keysym is in the group in use: its key, and whether Shift is needed for it.
     fn find(&self, sym: Keysym) -> Option<(u8, bool)> {
-        self.keyboard
-            .lock()
-            .unwrap()
-            .at
-            .get(&sym)
-            .map(|(kc, level)| (*kc, *level == 1))
+        self.keyboard.lock().unwrap().at.get(&sym).copied()
     }
 
     /// Puts the spare key on `sym` (waiting until the last press on it has had time to be read).
@@ -543,35 +710,39 @@ impl Shared {
         self.keyboard.lock().unwrap().bound = None;
     }
 
-    fn pressed_spare(&self) {
-        self.keyboard.lock().unwrap().pressed = Some(Instant::now());
+    /// The key to press for a keysym, and the Shift to press for it: the spare key when the group in use lacks it.
+    fn place(&self, sym: Keysym) -> Result<(u8, Option<u8>)> {
+        Ok(match self.find(sym) {
+            Some((kc, true)) => (kc, self.find(keysym::SHIFT_L).map(|(k, _)| k)),
+            Some((kc, false)) => (kc, None),
+            None => (self.bind(sym)?, None),
+        })
     }
 
     /// Presses or lets go a keysym, with Shift when it needs it, or on the spare key when the keyboard lacks it.
     fn press(&self, sym: Keysym, down: bool) -> Result<()> {
-        match self.find(sym) {
-            Some((kc, shift)) => {
-                let shift_kc = if shift {
-                    self.find(keysym::SHIFT_L).map(|(k, _)| k)
-                } else {
-                    None
-                };
-                if down {
-                    if let Some(s) = shift_kc {
-                        self.key_code(s, true)?;
-                    }
-                    self.key_code(kc, true)?;
-                } else {
-                    self.key_code(kc, false)?;
-                    if let Some(s) = shift_kc {
-                        self.key_code(s, false)?;
-                    }
-                }
+        // Let go, it is the key that was pressed, even when the group in use has changed since.
+        let pressed = self.down.lock().unwrap().remove(&sym);
+        let (kc, shift) = match pressed {
+            Some(key) if !down => key,
+            _ => self.place(sym)?,
+        };
+        if down {
+            if let Some(s) = shift {
+                self.key_code(s, true)?;
             }
-            None => {
-                let spare = self.bind(sym)?;
-                self.key_code(spare, down)?;
-                self.pressed_spare();
+            self.key_code(kc, true)?;
+            self.down.lock().unwrap().insert(sym, (kc, shift));
+        } else {
+            self.key_code(kc, false)?;
+            if let Some(s) = shift {
+                self.key_code(s, false)?;
+            }
+        }
+        {
+            let mut kb = self.keyboard.lock().unwrap();
+            if kb.spare == Some(kc) {
+                kb.pressed = Some(Instant::now());
             }
         }
         self.sync()
@@ -797,5 +968,42 @@ impl Platform for X11 {
 impl Drop for X11 {
     fn drop(&mut self) {
         self.s.unbind();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A keyboard of keys with their keysyms in each group, `group` in use.
+    fn keyboard(keys: &[(u8, [[Keysym; 2]; 2])], group: u8) -> Keyboard {
+        let mut kb = Keyboard {
+            keys: keys
+                .iter()
+                .map(|(kc, syms)| {
+                    let syms = syms.to_vec();
+                    (*kc, KeyGroups { syms, info: 2 })
+                })
+                .collect(),
+            at: HashMap::new(),
+            spare: None,
+            bound: None,
+            pressed: None,
+        };
+        kb.use_group(group);
+        kb
+    }
+
+    #[test]
+    fn the_stop_key_is_the_same_key_whatever_layout_is_in_use() {
+        const S: Keysym = 0x73;
+        for group in [0, 1] {
+            // "us,dvorak": both have it, on other keys.
+            let both = [(39, [[S, 0x53], [0x6f, 0x4f]]), (47, [[0x3b, 0x3a], [S, 0x53]])];
+            assert_eq!(keyboard(&both, group).key_of(S), Some(39));
+            // "ru,us": the first has none.
+            let second = [(39, [[0x6d9, 0x6f9], [S, 0x53]])];
+            assert_eq!(keyboard(&second, group).key_of(S), Some(39));
+        }
     }
 }

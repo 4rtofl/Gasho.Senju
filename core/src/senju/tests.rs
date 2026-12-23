@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use base64::Engine;
@@ -34,6 +35,12 @@ struct Desk {
     moving: std::sync::atomic::AtomicU8,
     /// Once input has been sent, captures fail with this.
     blind: Mutex<Option<String>>,
+    /// The screens, when they are not `displays()`.
+    screens: Mutex<Option<Vec<Display>>>,
+    /// The person touches the mouse during the next capture.
+    touch_at_capture: Mutex<bool>,
+    /// The person touches the mouse once the wheel has been turned this many notches.
+    touch_at_notch: Mutex<Option<u32>>,
 }
 
 struct Fake(Arc<Desk>);
@@ -68,9 +75,13 @@ impl Platform for Fake {
         SenjuPlatform::X11
     }
     fn displays(&self) -> crate::platform::Result<Vec<Display>> {
-        Ok(displays())
+        Ok(self.0.screens.lock().unwrap().clone().unwrap_or_else(displays))
     }
     fn capture(&self, d: &Display) -> crate::platform::Result<Frame> {
+        let touched = std::mem::take(&mut *self.0.touch_at_capture.lock().unwrap());
+        if touched {
+            emit(&self.0, Event::Touched);
+        }
         if let Some(why) = self.0.blind.lock().unwrap().clone()
             && !self.0.inputs.lock().unwrap().is_empty()
         {
@@ -98,6 +109,11 @@ impl Platform for Fake {
     }
     fn wheel(&self, dx: i32, dy: i32) -> crate::platform::Result<()> {
         self.0.inputs.lock().unwrap().push(Input::Wheel(dx, dy));
+        let turned: u32 = turns(&self.0).iter().map(|(x, y)| x.abs().max(y.abs()) as u32).sum();
+        let touch_at = *self.0.touch_at_notch.lock().unwrap();
+        if touch_at.is_some_and(|n| turned >= n) {
+            emit(&self.0, Event::Touched);
+        }
         Ok(())
     }
     fn key(&self, k: &Key, down: bool) -> crate::platform::Result<()> {
@@ -187,8 +203,23 @@ fn run(s: &Senju, command: Value) -> ScreenResult {
 
 /// Runs `command` as one that waited `waited` for the commands before it.
 fn run_after(s: &Senju, command: Value, waited: Duration) -> ScreenResult {
+    run_of(s, &session(), command, waited)
+}
+
+/// Runs `command` as one of the session `id` of the same machine.
+fn run_as(s: &Senju, id: &str, command: Value) -> ScreenResult {
+    let session = ScreenSession {
+        session_id: id.into(),
+        ..session()
+    };
+    run_of(s, &session, command, Duration::ZERO)
+}
+
+fn run_of(s: &Senju, session: &ScreenSession, command: Value, waited: Duration) -> ScreenResult {
     let c: ScreenCommand = serde_json::from_value(command).unwrap();
-    s.run_waited("r", &session(), &c, waited)
+    let answer = s.run_waited("r", session, &c, waited);
+    s.saw(answer.view);
+    answer.result
 }
 
 fn picture(r: &ScreenResult) -> Frame {
@@ -204,8 +235,46 @@ fn kind(r: &ScreenResult) -> Option<ScreenRefusalKind> {
     r.refused.as_ref().map(|x| x.kind)
 }
 
+/// What was sent since last asked. The wheel's turns that followed each other are added up: `turns` has each.
 fn inputs(d: &Desk) -> Vec<Input> {
-    std::mem::take(&mut *d.inputs.lock().unwrap())
+    let sent = std::mem::take(&mut *d.inputs.lock().unwrap());
+    let mut all: Vec<Input> = Vec::new();
+    for i in sent {
+        if let Input::Wheel(dx, dy) = i
+            && let Some(Input::Wheel(x, y)) = all.last_mut()
+        {
+            *x += dx;
+            *y += dy;
+        } else {
+            all.push(i);
+        }
+    }
+    all
+}
+
+/// Each turn of the wheel as it was sent, since `inputs` was last asked.
+fn turns(d: &Desk) -> Vec<(i32, i32)> {
+    let sent = d.inputs.lock().unwrap();
+    sent.iter()
+        .filter_map(|i| match i {
+            Input::Wheel(dx, dy) => Some((*dx, *dy)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The screen `id` becomes all of one colour.
+fn paint(d: &Desk, id: &str, rgb: [u8; 3]) {
+    let mut frames = d.frames.lock().unwrap();
+    let f = frames.get_mut(id).unwrap();
+    *f = Frame::filled(f.width, f.height, rgb);
+}
+
+/// Asserts that a click at (140, 140), where the screen is `rgb` now, was not made and was answered with the screen.
+fn assert_not_clicked(d: &Desk, r: &ScreenResult, rgb: [u8; 3]) {
+    assert_eq!(kind(r), Some(ScreenRefusalKind::Failed), "{r:?}");
+    assert_eq!(picture(r).pixel(140, 140), rgb);
+    assert_eq!(inputs(d), vec![]);
 }
 
 fn emit(d: &Desk, e: Event) {
@@ -523,6 +592,163 @@ fn after_a_stop_a_click_where_the_screen_did_not_change_goes_without_a_new_scree
             Input::Button(Button::Left, false)
         ]
     );
+}
+
+const WHITE: [u8; 3] = [255, 255, 255];
+const RED: [u8; 3] = [220, 0, 0];
+
+#[test]
+fn what_changed_is_not_clicked_after_a_zoom_elsewhere() {
+    let (s, d, _dir) = start();
+    run(&s, json!({ "type": "screenshot" }));
+    paint(&d, "0", WHITE);
+    let r = run(
+        &s,
+        json!({ "type": "zoom", "x": 1000, "y": 600, "width": 200, "height": 100 }),
+    );
+    assert_eq!(r.refused, None, "{r:?}");
+    let click = json!({ "type": "click", "x": 140, "y": 140 });
+    assert_not_clicked(&d, &run(&s, click.clone()), WHITE);
+    // Having seen it, the click goes.
+    assert_eq!(run(&s, click).refused, None);
+}
+
+#[test]
+fn what_a_zoom_showed_is_clicked_though_it_changed_since_the_screenshot() {
+    // "1" is sent smaller than it is: the part is where the zoom's coordinates say, in the screenshot's pixels.
+    for screen in ["0", "1"] {
+        let (s, d, _dir) = start();
+        run(&s, json!({ "type": "screenshot", "screen": screen }));
+        paint(&d, screen, [0, 120, 0]);
+        run(
+            &s,
+            json!({ "type": "zoom", "screen": screen, "x": 700, "y": 400, "width": 100, "height": 100 }),
+        );
+        let click = |x: i32, y: i32| json!({ "type": "click", "screen": screen, "x": x, "y": y, "screenshot": false });
+        let r = run(&s, click(750, 450));
+        assert_eq!(r.refused, None, "{r:?}");
+        assert_eq!(inputs(&d).len(), 3);
+        // Beside it nothing was shown.
+        assert_not_clicked(&d, &run(&s, click(140, 140)), [0, 120, 0]);
+    }
+}
+
+#[test]
+fn what_changed_is_not_clicked_after_another_session_saw_it() {
+    let (s, d, _dir) = start();
+    let click = json!({ "type": "click", "x": 140, "y": 140, "screenshot": false });
+    run_as(&s, "s1", json!({ "type": "screenshot" }));
+    paint(&d, "0", WHITE);
+    run_as(&s, "s2", json!({ "type": "screenshot" }));
+    assert_not_clicked(&d, &run_as(&s, "s1", click.clone()), WHITE);
+    // The one that saw it clicks.
+    assert_eq!(run_as(&s, "s2", click).refused, None);
+}
+
+#[test]
+fn what_changed_is_not_clicked_when_a_stop_kept_its_image_from_being_sent() {
+    let (s, d, _dir) = start();
+    run(&s, json!({ "type": "screenshot" }));
+    paint(&d, "0", WHITE);
+    *d.touch_at_capture.lock().unwrap() = true;
+    let r = run(&s, json!({ "type": "screenshot" }));
+    assert_eq!(kind(&r), Some(ScreenRefusalKind::Stopped), "{r:?}");
+    assert_eq!(r.image, None);
+    s.resume();
+    let r = run(&s, json!({ "type": "click", "x": 140, "y": 140 }));
+    assert_not_clicked(&d, &r, WHITE);
+}
+
+#[test]
+fn what_changed_while_the_screen_was_away_is_not_clicked() {
+    let (s, d, _dir) = start();
+    let show = |screens: Vec<Display>| {
+        *d.screens.lock().unwrap() = Some(screens);
+        emit(&d, Event::ScreensChanged);
+    };
+    let click = json!({ "type": "click", "x": 140, "y": 140 });
+    run(&s, json!({ "type": "screenshot" }));
+    show(displays()[1..].to_vec());
+    paint(&d, "0", WHITE);
+    show(displays());
+    assert_not_clicked(&d, &run(&s, click.clone()), WHITE);
+
+    // Back in another size, it is another screen, whatever is on it.
+    show(displays()[1..].to_vec());
+    let mut smaller = displays();
+    (smaller[0].width, smaller[0].height) = (1280, 800);
+    d.frames
+        .lock()
+        .unwrap()
+        .insert("0".into(), Frame::filled(1280, 800, WHITE));
+    show(smaller);
+    // A zoom shows a part of it: the rest is not seen yet.
+    let r = run(
+        &s,
+        json!({ "type": "zoom", "x": 1000, "y": 600, "width": 200, "height": 100 }),
+    );
+    assert_eq!(r.refused, None, "{r:?}");
+    assert_not_clicked(&d, &run(&s, click.clone()), WHITE);
+    assert_eq!(run(&s, click).refused, None);
+}
+
+#[test]
+fn a_session_whose_screenshot_is_kept_no_more_is_shown_the_screen_before_it_clicks() {
+    let (s, d, _dir) = start();
+    let click = json!({ "type": "click", "x": 140, "y": 140, "screenshot": false });
+    run_as(&s, "s1", json!({ "type": "screenshot" }));
+    // 16 are kept.
+    for i in 0..16 {
+        run_as(&s, &format!("other{i}"), json!({ "type": "screenshot" }));
+    }
+    // Whether the screen changed since cannot be told; a zoom elsewhere does not tell either.
+    run_as(
+        &s,
+        "s1",
+        json!({ "type": "zoom", "x": 1000, "y": 600, "width": 200, "height": 100 }),
+    );
+    assert_not_clicked(&d, &run_as(&s, "s1", click.clone()), RED);
+    for id in ["s1", "other15"] {
+        let r = run_as(&s, id, click.clone());
+        assert_eq!(r.refused, None, "{id}: {r:?}");
+    }
+}
+
+#[test]
+fn a_scroll_goes_no_further_than_the_notch_where_the_person_touched() {
+    let (s, d, _dir) = start();
+    *d.touch_at_notch.lock().unwrap() = Some(3);
+    let r = run(
+        &s,
+        json!({ "type": "scroll", "x": 3, "y": 4, "dx": 0, "dy": 50, "modifiers": "ctrl" }),
+    );
+    assert_eq!(kind(&r), Some(ScreenRefusalKind::Stopped), "{r:?}");
+    let ctrl = Key::Modifier(Modifier::Ctrl);
+    assert_eq!(
+        inputs(&d),
+        vec![
+            Input::Move(3, 4),
+            Input::Key(ctrl, true),
+            Input::Wheel(0, 3),
+            Input::Key(ctrl, false),
+        ]
+    );
+}
+
+#[test]
+fn a_scroll_turns_the_wheel_notch_by_notch_as_far_as_it_was_told() {
+    let (s, d, _dir) = start();
+    for (dx, dy) in [(0_i32, 5_i32), (0, -5), (4, 0), (-2, 5)] {
+        let r = run(
+            &s,
+            json!({ "type": "scroll", "x": 3, "y": 4, "dx": dx, "dy": dy, "screenshot": false }),
+        );
+        assert_eq!(r.refused, None, "{r:?}");
+        let turns = turns(&d);
+        assert_eq!(turns.len() as i32, dx.abs().max(dy.abs()), "{turns:?}");
+        assert!(turns.iter().all(|(x, y)| x.abs() <= 1 && y.abs() <= 1), "{turns:?}");
+        assert_eq!(inputs(&d), vec![Input::Move(3, 4), Input::Wheel(dx, dy)]);
+    }
 }
 
 #[test]

@@ -30,6 +30,7 @@ use crate::senju::{Options, Senju};
 struct Small {
     _events: Mutex<Option<Events>>,
     waits: Arc<Waits>,
+    screen: Arc<Mutex<Frame>>,
 }
 
 /// What the desktop waits for the person for, and how many times it was asked.
@@ -68,7 +69,7 @@ impl Platform for Small {
         }])
     }
     fn capture(&self, _: &Display) -> R<Frame> {
-        Ok(Frame::filled(64, 48, [1, 2, 3]))
+        Ok(self.screen.lock().unwrap().clone())
     }
     fn move_to(&self, _: i32, _: i32) -> R<()> {
         Ok(())
@@ -116,11 +117,21 @@ fn quick() -> Options {
 }
 
 fn senju_made(waits: Arc<Waits>, record: Record, options: Options) -> Arc<Senju> {
+    senju_showing(screen([1, 2, 3]), waits, record, options)
+}
+
+/// The small screen, all of one colour.
+fn screen(rgb: [u8; 3]) -> Arc<Mutex<Frame>> {
+    Arc::new(Mutex::new(Frame::filled(64, 48, rgb)))
+}
+
+fn senju_showing(screen: Arc<Mutex<Frame>>, waits: Arc<Waits>, record: Record, options: Options) -> Arc<Senju> {
     Senju::start(
         |events| {
             Ok(Small {
                 _events: Mutex::new(Some(events)),
                 waits,
+                screen,
             })
         },
         options,
@@ -264,6 +275,37 @@ async fn a_command_that_waited_for_the_one_before_past_the_budget_is_not_done() 
         .request("next", json!({ "type": "move", "x": 1, "y": 1, "screenshot": false }))
         .await;
     assert!(r.get("refused").is_none(), "{r}");
+}
+
+#[test]
+fn a_command_that_waited_past_the_budget_while_the_machine_slept_is_not_done() {
+    let s = senju();
+    // `Instant` stood still while the machine slept: only the date tells how long ago the command came.
+    let refusal = |date: SystemTime| {
+        let came = Came {
+            at: std::time::Instant::now(),
+            date,
+        };
+        let session = ScreenSession {
+            machine: "m1".into(),
+            session_id: "s1".into(),
+            name: None,
+        };
+        let command = json!({ "type": "move", "x": 1, "y": 1, "screenshot": false });
+        let command = serde_json::from_value(command).unwrap();
+        let (_, m, _) = do_request(&s, (1, "r1".into(), session, command, came));
+        let SenjuToHub::ScreenResult { result, .. } = m else {
+            panic!("{m:?}")
+        };
+        result.refused
+    };
+    let now = SystemTime::now();
+    let refused = refusal(now - quick().budget).expect("it is not done");
+    assert_eq!(refused.kind, ScreenRefusalKind::Failed);
+    assert!(refused.reason.contains("行っていません"), "{}", refused.reason);
+    assert_eq!(refusal(now - quick().budget / 2), None);
+    // The date was set back after it came.
+    assert_eq!(refusal(now + Duration::from_secs(3600)), None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -778,4 +820,43 @@ async fn a_command_of_a_connection_that_dropped_is_not_done_on_the_next() {
         .cloned()
         .collect();
     assert_eq!(old, Vec::<serde_json::Value>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_changed_is_not_clicked_when_the_connection_dropped_before_its_image_was_sent() {
+    let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
+    let (screen, waits) = (screen([1, 2, 3]), Arc::<Waits>::default());
+    // An operation takes half a second to settle: the connection drops meanwhile.
+    let options = Options {
+        settle_first: Duration::from_millis(500),
+        ..quick()
+    };
+    let s = senju_showing(screen.clone(), waits.clone(), Record::none(), options);
+    let _run = connect(&s, &hub.url, None);
+    let mut first = hub.next().await;
+    first.status().await;
+    let r = first.request("r1", json!({ "type": "screenshot" })).await;
+    assert_eq!(r["image"]["width"], 64);
+    let asked = waits.asked();
+    first
+        .send(json!({
+            "type": "screen.request",
+            "requestId": "r2",
+            "session": { "machine": "m1", "sessionId": "s1" },
+            "command": { "type": "move", "x": 1, "y": 1 },
+        }))
+        .await;
+    until("the command", || (waits.asked() > asked).then_some(())).await;
+    *screen.lock().unwrap() = Frame::filled(64, 48, [200, 200, 200]);
+    first.close(1001, "going away").await;
+
+    let mut second = hub.next().await;
+    second.status().await;
+    let click = json!({ "type": "click", "x": 30, "y": 20, "screenshot": false });
+    let r = second.request("r3", click.clone()).await;
+    assert_eq!(r["refused"]["kind"], "failed", "{r}");
+    assert_eq!(r["image"]["width"], 64, "{r}");
+    // That image was sent: the click goes.
+    let r = second.request("r4", click).await;
+    assert!(r.get("refused").is_none(), "{r}");
 }

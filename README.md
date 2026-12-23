@@ -54,7 +54,7 @@ macOS と Linux では、下の「[install.sh で入れる](#installsh-で入れ
 curl -fsSL https://gasho.4rtofl.org/senju/install.sh | sh -s -- --server http://<Gasho サーバー>:7740 --code <コード>
 ```
 
-install.sh は、最新のリリースのその機械のアーカイブを取り、`manifest.json` と同じ SHA-256 かを確かめて開き、`gasho-senju register` で登録します。登録が通ってから、install.sh を流した利用者が動かしている gasho-senju を止め、新しいものに置き換えます。同じ機械のほかの利用者の gasho-senju は、止めずに動かしておきます。登録が断られたときは、何も変えずに終わります。
+install.sh は、最新のリリースのその機械のアーカイブを取り、`manifest.json` と同じ SHA-256 かを確かめて開き、`gasho-senju register` で登録します。登録が通ってから、install.sh を流した利用者が動かしている gasho-senju を止め、新しいものに置き換えます。同じ機械のほかの利用者の gasho-senju は、止めずに動かしておきます。登録が断られたときは、何も変えずに終わります。空きが無いなどで新しいものを置けなかったときは、理由を出して終わり、前の gasho-senju が動き続けます（macOS では、前のアプリを開き直します）。
 
 | | macOS（Apple シリコン） | Linux（x86_64） |
 |---|---|---|

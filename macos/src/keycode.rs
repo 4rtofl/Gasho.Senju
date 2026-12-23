@@ -50,6 +50,24 @@ pub fn modifier_went_down(code: KeyCode, flags: u64) -> bool {
     flags & flag != 0
 }
 
+/// fn's flag and the keypad's, by IOLLEvent.h too.
+const FN: u64 = 0x80_0000;
+const KEYPAD: u64 = 0x20_0000;
+
+/// The flags an event of the key `code` is sent with, the modifiers `held`: macOS gives some keys flags of their own,
+/// and its shortcuts (Control and an arrow for the spaces and Mission Control) look at them too. They are told by the
+/// key, not taken from the event macOS makes: that one may also have the flags of the keys the person holds.
+pub fn flags_of(code: KeyCode, held: u64) -> u64 {
+    let own = match code {
+        // The arrows.
+        0x7b..=0x7e => FN | KEYPAD,
+        // F1 to F19 (F20 has none), Help, Home, End, Page Up, Page Down and the forward Delete.
+        0x40 | 0x4f | 0x50 | 0x60..=0x65 | 0x67 | 0x69..=0x6b | 0x6d | 0x6f | 0x71..=0x7a => FN,
+        _ => 0,
+    };
+    own | held
+}
+
 /// The key of a modifier (the left one).
 pub fn of_modifier(m: Modifier) -> KeyCode {
     match m {
@@ -267,6 +285,26 @@ mod tests {
         // Caps Lock is pressed to turn it off, too.
         assert!(modifier_went_down(CAPS_LOCK, 0x1_0100));
         assert!(modifier_went_down(CAPS_LOCK, 0x100));
+    }
+
+    #[test]
+    fn a_key_has_flags_of_its_own_beside_the_modifiers_held() {
+        const CTRL: u64 = 0x4_0000;
+        let code = |key: &str| of_key(&parse_combo(key).unwrap()[0]).unwrap().0;
+        for key in ["Left", "Right", "Up", "Down"] {
+            assert_eq!(flags_of(code(key), 0), 0xa0_0000, "{key}");
+            assert_eq!(flags_of(code(key), CTRL), 0xa4_0000, "{key}");
+        }
+        for key in [
+            "F1", "F5", "F12", "Home", "End", "PageUp", "PageDown", "Delete", "Insert",
+        ] {
+            assert_eq!(flags_of(code(key), 0), 0x80_0000, "{key}");
+            assert_eq!(flags_of(code(key), CTRL), 0x84_0000, "{key}");
+        }
+        for key in ["a", "1", "Return", "Tab", "Space", "Escape", "BackSpace"] {
+            assert_eq!(flags_of(code(key), 0), 0, "{key}");
+            assert_eq!(flags_of(code(key), CTRL), CTRL, "{key}");
+        }
     }
 
     #[test]

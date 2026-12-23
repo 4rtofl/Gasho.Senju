@@ -28,7 +28,7 @@ main のルールセットは、PR に次のチェックを求めます。すべ
 - `clippy (windows-x64)`
 - `test (windows-x64)`（Windows のランナーの画面で、Windows の試験も流す。下の「Windows の試験」）
 - `darwin-arm64`（macOS の lint と試験を 1 つの job で流す。macOS のランナーは少なく、組織のリポジトリで取り合うので、空きを 1 回だけ待つ。試験の step（`cargo test (on the screen)`。macOS のランナーの画面で、macOS の試験も流す。下の「macOS の試験」）のあとに、試験が落ちても `cargo clippy` と `the scripts' syntax` を流し、どれが落ちたかは step に出る。[4rtofl/Gasho.Epic#1165](https://github.com/4rtofl/Gasho.Epic/issues/1165)。Draft の PR では流れない。下の「手元で確かめる」）
-- `scripts`（`ci.yml`。リリースのスクリプト `scripts/*.ts` と `scripts/install.sh` の試験。`node --test scripts/*.test.ts`）
+- `scripts`（`ci.yml`。リリースのスクリプト `scripts/*.ts` と `scripts/install.sh` の試験と、egpui と gpui が Windows のものにだけ入ることの確かめ（`cargo tree`。組まない）。`node --test scripts/*.test.ts`）
 - `install-worker`（`ci.yml`。`gasho.4rtofl.org/senju/` を返す Worker `infra/install` の試験。`(cd infra/install && npm test)`）
 - `build (linux-x64)`（`build.yml`。すべての PR で、linux-x64 をリリースと同じ形で組む。下の「バイナリを受け取る」）
 - `run (linux-x64, <image>)`（`build.yml`。組んだものを、Ubuntu 22.04・24.04、Debian 12・13、Fedora、Arch Linux のコンテナーで、PipeWire のライブラリだけを入れて起動する）
@@ -44,7 +44,7 @@ PR を出す前に、手元で流すのは次の軽い確かめだけです（[G
 ```sh
 cargo fmt --all --check
 pipx run reuse==6.3.0 lint
-node --test scripts/*.test.ts      # リリースのスクリプトか install.sh を変えたとき（Node.js 24）
+node --test scripts/*.test.ts      # リリースのスクリプトか install.sh か Rust の依存を変えたとき（Node.js 24 と cargo）
 (cd infra/install && npm test)     # infra/install の Worker を変えたとき（Node.js 24）
 ```
 
@@ -101,6 +101,11 @@ Xvfb を入れられない機械では、Xvfb の入ったコンテナー（`ubu
 
 `senju/tests/wayland.rs` は、Wayland の画面で gasho-senju を実際に動かし、デスクトップの同意を待つこと（同意の前は `needsHuman` で命令を断る）、全画面の試験の窓を撮り、押し、ASCII の字を打ち、日本語を貼って元のクリップボードに戻すこと、止めるキーをデスクトップに頼めて（記録に `the stop key is ...`）、命令からは押せず、外から押すと止まり、もう一度押すとまた動くこと、restore token で次の起動から聞かれずに戻ることを確かめます。止めるキーは、gasho-senju のセッションではなく、試験が自分で開く RemoteDesktop のセッション（キーボードだけ）から、人のキーボードのように押します。Gasho サーバーは仮のもの（`testhub/`）です。
 
+動いているあいだにデスクトップが変わったときのことも確かめます。
+
+- 画面の構成が変わると（GNOME は向き、KDE は拡大率）、変わったあとの大きさの、今の絵が返り、変わったあとの座標で押すと届くこと。restore token が使えないと、人を待つこと
+- GNOME がロックでセッションを閉じると、人を待ち、解けると、また命令が通ること。ロックされていないのにセッションが閉じると、止まること（この 2 つは GNOME だけ）
+
 この試験は画面に入力を送るので、`GASHO_SENJU_TEST_WAYLAND` で名前を挙げた Wayland の画面でだけ動き、`WAYLAND_DISPLAY` の画面では動きません。名前が無いときは飛ばします。CI は `GASHO_SENJU_REQUIRE_WAYLAND=1` を付けるので、飛ばさずに落ちます。
 
 CI の `test (linux-wayland-gnome)`・`test (linux-wayland-kde)` が、下のコンテナーの画面でこの試験を流します。手元で流すのは、利用者が頼んだときと、GitHub Actions が使えないときだけです（上の「手元で確かめる」）。
@@ -112,6 +117,9 @@ GNOME の画面は、次のように立てます。どれも試験の画面の�
 - gnome-shell は、セッションを systemd-logind に問います。そのため、試験の画面に自分の system bus（サービスを起動しない設定）を立て、logind を python3-dbusmock の仮のもの（`--template logind`）にします
 - GNOME の GlobalShortcuts のポータルは、組み合わせを人に聞く窓を GNOME 設定（`org.gnome.Settings.GlobalShortcutsProvider`）に頼みます。試験の画面では、`wayland/tests/shortcuts-provider.py` が GNOME 設定のかわりに答え、頼まれた組み合わせを人が許した形で返します。セッションの bus は、GNOME 設定のかわりにこれを起動します（`$XDG_DATA_HOME/dbus-1/services` の .service）
 - gnome-shell は、立ち上がると overview を開きます。`desktop.sh` が、それが開いてから閉じ（`org.gnome.Shell` の `OverviewActive`）、試験の窓が画面に出るようにします。root で動くので出る知らせの帯は、試験の画面の設定（`GSETTINGS_BACKEND=keyfile`）で出さないようにします
+- `gnome-shell --headless` は、ロックの画面を持ちません。ロックのときに gnome-shell がする「画面の共有を禁じる」ことは、試験が `org.gnome.Shell.Eval` で頼みます（そのために `--unsafe-mode` を付けます）。ロックされているかの問い（`org.gnome.ScreenSaver`）には、`wayland/tests/screensaver.py` が答えます
+
+KDE の画面の拡大率は、試験が `kscreen-doctor` で変えます。どの試験も同じ 1 つの画面を使うので、`desktop.sh` は `RUST_TEST_THREADS=1` を付けて、1 つずつ流します。
 
 止めるキーの組み合わせを使わせてよいかの、実機での問い（GNOME は GNOME 設定の窓、KDE はシステム設定のショートカットの画面）は、この試験では確かめません。実機で確かめます（PR の「実機での確かめ方」）。KDE の画面には、システム設定が無いので、問いの画面は開きません。
 
@@ -134,7 +142,7 @@ CI の `test (linux-wayland-kde)` は、`ubuntu-22.04` のランナーで流し�
 
 `senju/tests/windows.rs` は、Windows の画面で gasho-senju を実際に動かし、最前面の試験の窓を撮り、押し、edit の欄に日本語（と、BMP の外の字）を打ちます。止めるスイッチ（人がマウスに触れたとき・止めるキー）で命令が断られることも確かめます。X11 の試験と同じく、Gasho サーバーは仮のもの（`testhub/`）です。
 
-`senju/tests/windows_tray.rs` は、ダブルクリックしたときの gasho-senju を確かめます。exe が GUI のサブシステムであること、`version`・`help`・`run` の出力がコンソールに出ること、引数なしで開くと登録の窓が出て、登録のあと常駐してつながること、Gasho サーバーが登録を知らないと答えると窓が出直すこと、通知領域のメニュー（仮の右クリックで開き、項目をマウスで押す）で止めるキー・印・人が触れたら止まる・ログ・ログオン時に起動するを変えると `senju-settings.json` と HKCU の Run に残ること、1 つの登録に 2 つ目が動かないこと、です。`windows.rs` が最前面の窓を残すので、別の試験の exe にしています。設定のファイル・Run の値・mutex の決め方は、`windows/` の単体の試験（`settings.rs`・`app.rs`・`stop_key.rs`）でも確かめます。
+`senju/tests/windows_tray.rs` は、ダブルクリックしたときの gasho-senju を確かめます。exe が GUI のサブシステムであること、`version`・`help`・`run` の出力がコンソールに出ること、引数なしで開くと登録のウィンドウ（別のプロセス）が出て、登録のあと常駐してつながること、Gasho サーバーが登録を知らないと答えるとウィンドウが出直すこと、ウィンドウをやめる・外から終わらせる・開けないときも常駐している側が動き続けること、exe のマニフェストが 1 つであること、通知領域のメニュー（仮の右クリックで開き、項目をマウスで押す）で止めるキー・印・人が触れたら止まる・ログ・ログオン時に起動するを変えると `senju-settings.json` と HKCU の Run に残ること、1 つの登録に 2 つ目が動かないこと、です。登録のウィンドウは gpui が描き、子の HWND が無いので、題とプロセスで見つけ、画面へのキーとマウスの入力で動かします。`windows.rs` が最前面の窓を残すので、別の試験の exe にしています。設定のファイル・Run の値・mutex の決め方は、`windows/` の単体の試験（`settings.rs`・`app.rs`・`stop_key.rs`）でも確かめます。
 
 これらの試験は、その機械の画面に入力を送るので、`GASHO_SENJU_TEST_WINDOWS=1` のときだけ動き、無いときは飛ばします。CI の `test (windows-x64)` は、GitHub の Windows のランナーの画面で流します。手元で流すのは、利用者が頼んだときと、GitHub Actions が使えないときだけです（上の「手元で確かめる」）。手元の Windows で流すときは、試験のあいだ（30 秒ほど）マウスとキーボードに触れないでください。触れると、gasho-senju が人の操作とみなして止まり、試験が落ちます。
 
@@ -196,7 +204,7 @@ gh pr checks <PR の番号> -R 4rtofl/Gasho.Senju
 gh run view <run の ID> -R 4rtofl/Gasho.Senju --log-failed
 ```
 
-`ael` の job は、v0.3.0 のリリースの `ael-x86_64-unknown-linux-gnu.tar.gz` を落とし、リリースの `SHA256SUMS` と合うときだけ使います。合わなければ落ちます。版は `ci.yml` の `AEL_VERSION` の 1 か所です。PR では `ael check --allow-spec-edit --incremental --base origin/<base> --strict` と `ael diff --base origin/<base> --fail-on-breaking HEAD` を、main の push では `ael check --strict` を流します。
+`ael` の job は、v0.3.0 のリリースの `ael-x86_64-unknown-linux-gnu.tar.gz` を落とし、リリースの `SHA256SUMS` と合うときだけ使います。合わなければ落ちます。版は `ci.yml` の `AEL_VERSION` の 1 か所です。PR では `ael check --allow-spec-edit --incremental --base HEAD^1 --strict` と `ael diff --base HEAD^1 --fail-on-breaking HEAD` を、main の push では `ael check --strict` を流します。PR で比べる相手の `HEAD^1` は、checkout したマージのコミットの 1 つめの親で、そのマージを作ったときの base です。CI を待つあいだに base が進んでも、比べる相手は変わりません（[4rtofl/Gasho.Epic#1456](https://github.com/4rtofl/Gasho.Epic/issues/1456)）。
 
 ### pin のファイルを受け取る
 

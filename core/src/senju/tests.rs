@@ -414,6 +414,26 @@ fn while_the_desktop_waits_for_the_person_commands_are_refused() {
 }
 
 #[test]
+fn what_a_command_was_refused_for_is_over_when_the_desktop_waits_no_more() {
+    let (s, d, _dir) = start();
+    let waits_for = || {
+        let SenjuToHub::Status { needs_human, .. } = s.status() else {
+            panic!()
+        };
+        needs_human
+    };
+    *d.needs_human.lock().unwrap() = Some("画面がロックされています。".into());
+    emit(&d, Event::NeedsHuman(Some("画面がロックされています。".into())));
+    let r = run(&s, json!({ "type": "screenshot" }));
+    assert_eq!(kind(&r), Some(ScreenRefusalKind::NeedsHuman));
+    assert!(waits_for().is_some());
+    // The Gasho server sends no command while the status says so: the status changes without one.
+    *d.needs_human.lock().unwrap() = None;
+    emit(&d, Event::NeedsHuman(None));
+    assert_eq!(waits_for(), None);
+}
+
+#[test]
 fn a_click_where_the_screen_changed_since_the_last_screenshot_is_not_made() {
     let (s, d, _dir) = start();
     run(&s, json!({ "type": "screenshot" }));

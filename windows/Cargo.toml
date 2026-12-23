@@ -11,8 +11,15 @@ license.workspace = true
 publish.workspace = true
 
 # Nothing on other systems: the crate is empty there.
+# egpui, gpui and gpui_platform draw the window to register (src/register.rs), at the versions Gasho.GPUI and
+# Gasho.Installer draw with: Windows' only (scripts/dependencies.test.ts). gpui links a manifest into the program
+# (Per-Monitor DPI v2, asInvoker, the common controls of version 6): gasho-senju has none of its own beside it.
 [target.'cfg(windows)'.dependencies]
+egpui = "0.3.5"
 gasho-senju-core = { path = "../core" }
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+raw-window-handle = "0.6"
 serde.workspace = true
 serde_json.workspace = true
 windows.workspace = true

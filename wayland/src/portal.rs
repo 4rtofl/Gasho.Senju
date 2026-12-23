@@ -7,6 +7,7 @@
 //! asks the person (its dialog): gasho-senju waits for the answer, and says so meanwhile (needsHuman).
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ashpd::desktop::global_shortcuts::{BindShortcutsOptions, GlobalShortcuts, ListShortcutsOptions, NewShortcut};
 use ashpd::desktop::remote_desktop::{
@@ -29,7 +30,7 @@ pub struct StreamInfo {
 /// The session, once the desktop started it.
 pub struct Live {
     pub remote: RemoteDesktop,
-    pub session: Session<RemoteDesktop>,
+    pub session: Arc<Session<RemoteDesktop>>,
     pub streams: Vec<StreamInfo>,
 }
 
@@ -74,15 +75,24 @@ pub async fn check() -> Result<(), String> {
     Ok(())
 }
 
-/// Starts the session: asks the desktop (which asks the person, unless `token` restores the consent), and opens
-/// PipeWire for its screens. The new restore token comes with it.
-pub async fn start(token: Option<&str>) -> Result<(Live, Option<String>, OwnedFd), NotStarted> {
+/// Makes a session, which asks nothing yet (`start` does): its end can be listened for from here on.
+pub async fn create() -> Result<(RemoteDesktop, Session<RemoteDesktop>), NotStarted> {
     let remote = RemoteDesktop::new().await.map_err(failed("RemoteDesktop"))?;
-    let cast = Screencast::new().await.map_err(failed("ScreenCast"))?;
     let session = remote
         .create_session(Default::default())
         .await
         .map_err(failed("CreateSession"))?;
+    Ok((remote, session))
+}
+
+/// Starts the session: asks the desktop (which asks the person, unless `token` restores the consent), and opens
+/// PipeWire for its screens. The new restore token comes with it.
+pub async fn start(
+    remote: RemoteDesktop,
+    session: Arc<Session<RemoteDesktop>>,
+    token: Option<&str>,
+) -> Result<(Live, Option<String>, OwnedFd), NotStarted> {
+    let cast = Screencast::new().await.map_err(failed("ScreenCast"))?;
     remote
         .select_devices(
             &session,

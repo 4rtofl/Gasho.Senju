@@ -32,7 +32,19 @@ macOS と Linux では、下の「[install.sh で入れる](#installsh-で入れ
 ### 使う前に：Gasho の側
 
 1. **Beta 機能 `senju` を On にします。** gasho-senju は Beta 機能「Senju で画面を見て操作する」（ID `senju`）で、Gasho サーバーは、チャネルが Beta で、この機能が On のときだけ、gasho-senju の接続を受けます。Gasho の設定の「Beta を有効にする」を On にし、サイドバーの「Beta 機能」で「Senju で画面を見て操作する」が On になっていることを確かめます（既定で On）。Off のときや Stable のときは、登録も接続も断られ、画面の道具も出ません
-2. **登録のコードを作ります。** Gasho の「端末」の画面の「＋」（「端末を登録」）で、コードを発行します
+2. **登録のコードを作ります。** Gasho の「端末」の画面の「＋」（「端末を登録」）で、コードを発行します。下の install.sh と `gasho-senju register` は、`--code <コード>` のほかに、環境変数 `GASHO_SENJU_CODE` でもコードを受けます（両方あるときは `--code` を使う）
+
+### Gasho サーバーの URL
+
+登録には、Gasho サーバーの URL を渡します。
+
+- `http://` の通信は暗号化されません。`http://` は、同じ機械（`localhost`・`127.0.0.1`・`[::1]`）、Tailscale の住所（`100.64.0.0/10`・`fd7a:115c:a1e0::/48`・`*.ts.net`）、信頼できる網の中だけで使います
+- 外へ持ち出す機械は、Gasho サーバーの Tailscale の住所か、HTTPS の中継の `https://` の URL で登録します
+- 同じ機械と Tailscale のほかの `http://` では、`gasho-senju register` と起動のたびに、注意を標準エラー出力に出します。起動のときの注意は、記録（`senju.jsonl`）にも `plain http` として残します。注意が出ても登録は通り、前からある登録もそのままつながります
+
+つながらないとき、gasho-senju は、登録した URL の `/.well-known/gasho-hub` に、Gasho サーバーの今の URL を聞きます。自動で登録を替えるのは、gasho-daemon と同じく、同じホストの中（ポートの変更）と、`http://` から `https://` への変更だけです。転送（リダイレクト）も、同じ決まりで追います。
+
+ほかのホスト、`https://` から `http://`、利用者名の入った URL には、自動では付いていきません。登録はそのままにして、登録し直しの案内を標準エラー出力と記録（`not followed`）に出します。Gasho サーバーを移したときは、新しい URL で登録し直します（`gasho-senju register`。Windows では、通知領域のメニューの「登録し直す...」でもできます）。
 
 ### install.sh で入れる（macOS・Linux）
 
@@ -51,7 +63,13 @@ install.sh は、最新のリリースのその機械のアーカイブを取り
 | ログインのたびに動かす | LaunchAgent `~/Library/LaunchAgents/org.4rtofl.gasho-senju.login.plist` が `open -a` で開く | XDG の autostart `~/.config/autostart/local.gasho.senju.desktop` をデスクトップが起動する |
 
 - `--name <名前>` で、Gasho の端末の一覧に出す名前を変えられます（省くと、macOS はコンピューターの名前、Linux はホスト名）
-- `--server`・`--code` を省くと、前に登録した gasho-senju（`~/.config/gasho/senju.json`、`GASHO_SENJU_CONFIG`）を、登録はそのままで新しい版に置き換えます。登録が無ければ、何もせずに終わります
+- コードを引数に書かずに渡すときは、`--code` のかわりに `GASHO_SENJU_CODE` を `sh` に付けます。install.sh は、コードを `gasho-senju register` だけに渡します
+
+  ```sh
+  curl -fsSL https://gasho.4rtofl.org/senju/install.sh | GASHO_SENJU_CODE=<コード> sh -s -- --server http://<Gasho サーバー>:7740
+  ```
+
+- `--server` とコードを省くと、前に登録した gasho-senju（`~/.config/gasho/senju.json`、`GASHO_SENJU_CONFIG`）を、登録はそのままで新しい版に置き換えます。登録が無ければ、何もせずに終わります
 - macOS では、初めて開いたときに、画面収録とアクセシビリティの許可を聞かれます。「[macOS の許可](#macos-の許可)」のとおりに許し、メニューバーの印 →「gasho-senju を終わる」で終わらせて、`open -a "Gasho Senju"` でもう一度開きます。`/Applications` に書ける人（Mac の管理者）が流します
 - Linux では、先に PipeWire のライブラリを入れておきます（下の「[Linux](#linux)」の表）。入っていないと、install.sh は何も変えずに終わります。Wayland では、初めての起動で、デスクトップが画面を見せて操作させてよいかを聞きます。Hyprland は XDG の autostart を読まないので、`~/.config/hypr/hyprland.conf` に `exec-once = ~/.local/bin/gasho-senju run` を足します
 - Windows には install.sh がありません。下の「[Windows](#windows)」のとおりに入れます
@@ -72,7 +90,7 @@ install.sh は、最新のリリースのその機械のアーカイブを取り
 
 1. `gasho-senju-windows-x64.zip` を展開し、`gasho-senju.exe` を、自分だけが書ける場所（例：`%LOCALAPPDATA%\Programs\gasho-senju\`）に置きます。Visual C++ の再頒布可能パッケージは要りません（C のランタイムを中に入れて組んでいる）
 2. `gasho-senju.exe` は、コードの署名をしていません（Gasho.GPUI と同じ）。そのため、初めて開くときに、Microsoft Defender SmartScreen が「Windows によって PC が保護されました」と出すことがあります。出たら「詳細情報」→「実行」で開きます。この注意は、ブラウザーが付けるダウンロードの印（Mark of the Web）があるときに出るので、PowerShell の `Unblock-File <gasho-senju.exe のパス>` で印を外しても出なくなります。どちらも、取ってきたファイルが本物か（上の `gh attestation verify` と `manifest.json` の SHA-256）を確かめてからにします
-3. `gasho-senju.exe` をダブルクリックします。登録の窓が出るので、Gasho サーバーの URL（`http://<Gasho サーバー>:7740`）と、Gasho の「端末」の画面で作った登録のコードを入れて「登録する」を押します。登録できると、通知領域（タスク バーの右下）に常駐して、Gasho サーバーにつながります。**管理者として開きません。** 管理者として（UAC で昇格して）開くと、gasho-senju は理由を窓で出して終わります
+3. `gasho-senju.exe` をダブルクリックします。登録のウィンドウが出るので、Gasho サーバーの URL（`http://<Gasho サーバー>:7740`）と、Gasho の「端末」の画面で作った登録のコードを入れて「登録する」を押します。登録できると、通知領域（タスク バーの右下）に常駐して、Gasho サーバーにつながります。**管理者として開きません。** 管理者として（UAC で昇格して）開くと、gasho-senju は理由を窓で出して終わります
 4. ログオンのたびに動かすには、通知領域の gasho-senju のアイコンのメニューで「ログオン時に起動する」をオンにします（下の「[使い方（Windows）](#使い方windows)」）
 
 ### Linux
@@ -148,7 +166,8 @@ gasho-senju run
 - 初めて起動すると、デスクトップが、gasho-senju に画面を見せて入力させてよいかを人に聞きます（GNOME は「リモートデスクトップ」の、KDE は「リモート コントロール」の問いの窓）。人が答えるまで、gasho-senju は「人の操作が要る」として命令を断り、人を呼びます（`needsHuman`）。gasho-senju は、この問いを越えません
 - 人が許すと、gasho-senju は restore token を残し、次の起動からは聞かれずに戻ります（ポータルの `persist_mode` 2：人が取り消すまで）。もう一度聞かせるときは、token のファイルを消して起動し直します
 - 人が断ると、命令を断ったままになります。許すときは、人が gasho-senju を起動し直して、問いに答えます
-- 画面がロックされているあいだも、「人の操作が要る」として命令を断ります
+- 画面がロックされているあいだも、「人の操作が要る」として命令を断ります。GNOME は、ロックすると共有のセッションを閉じます。gasho-senju は、人がロックを解くのを待ち、restore token で共有を開き直します。起動し直す必要はありません
+- 動いているあいだに画面の構成（解像度・拡大率・向き・並び・枚数）が変わると、gasho-senju は restore token で共有を開き直し、変わったあとの画面を撮って押します。開き直しているあいだは命令を断り、変わる前の絵は返しません。人が選んだ画面が無くなったときなど、デスクトップが同意を戻せないと、もう一度人に聞きます。そのときは、起動したときと同じように人を待ちます
 - 止めるキー（`Ctrl+Alt+Shift+S`。`--stop-key` で変えられる）は、デスクトップの GlobalShortcuts のポータルに頼みます（GNOME 48 以降と KDE Plasma 6）。押すと止まり、止まっているあいだ命令をすべて断り、もう一度押すとまた動きます。初めて頼むとき、デスクトップがその組み合わせを使わせてよいかを人に聞きます（GNOME は GNOME 設定の窓、KDE はシステム設定のショートカットの画面）。人は、ほかの組み合わせを選べます。そのときは、選ばれた組み合わせが止めるキーになり、gasho-senju はそれを記録に書きます（`the stop key is ...`）。次からは、デスクトップが覚えた組み合わせを使います
 - GlobalShortcuts のポータルが無いデスクトップ（GNOME 45〜47、古いポータル）や、人が組み合わせを断ったときは、止めるキーはありません。その理由を記録に書き、かわりに、次の「共有を止める」で止めます
 - GNOME 48.0 の xdg-desktop-portal-gnome は、組み合わせを結べたときにも「失敗」と答えることがあります（上流の 27511907 で直りました）。そのときは、結ばれた組み合わせをポータルに問い直して使います
@@ -195,10 +214,11 @@ Windows 10 1703 以降・Windows 11 で動きます。サービスにはせず�
 
 `gasho-senju.exe` をダブルクリックすると、コンソールの窓は出さずに、通知領域に常駐します。
 
-- 登録が無ければ、先に「gasho-senju を登録する」の窓を出します。欄は「Gasho サーバーの URL」「登録のコード」「名前」（既定はコンピューターの名前）です。登録できないときは、窓の中に理由を出し、窓は開いたままです。「やめる」で閉じると、gasho-senju は終わります
+- 登録が無ければ、先に「gasho-senju を登録する」のウィンドウを出します。欄は「Gasho サーバーの URL」「登録のコード」「名前」（既定はコンピューターの名前）です。Tab で欄とボタンを移り、Enter で登録し、Esc でやめます。登録できないときは、ウィンドウの中に理由を出し、入れた内容を残したまま、もう一度登録できます。「やめる」で閉じると、gasho-senju は終わります
+- 登録のウィンドウは、Gasho のほかの画面と同じ [EGPUI](https://github.com/4rtofl/EGPUI) で描き、同じ `gasho-senju.exe` の別のプロセスで動きます。このプロセスが落ちても、常駐している gasho-senju（止めるキー、Gasho サーバーとの接続）はそのまま動きます。画面を描けないなどでウィンドウを開けないときは、理由と、コマンド（下の `gasho-senju.exe register`）での登録方法を知らせます
 - 登録があれば、そのまま常駐して Gasho サーバーにつながります
 - gasho-senju は、1 つの登録につき、この機械で 1 つだけ動きます（リモート デスクトップなど、ほかのセッションも含めて）。もう動いているときに開くと、2 つ目は動かず、動いている方が「gasho-senju はもう動いています」と通知で知らせます。同じ登録で 2 つつなぐと、Gasho サーバーが片方を置き換えるからです
-- 常駐のあいだに、Gasho サーバーが「この登録を知らない」と答えたときは、通知で知らせて、登録の窓をもう一度出します。ほかの所で同じ登録の gasho-senju がつながって置き換えられたときは、通知で知らせて、つながらないまま待ちます。メニューの「つなぎ直す」で、またつなぎます
+- 常駐のあいだに、Gasho サーバーが「この登録を知らない」と答えたときは、通知で知らせて、登録のウィンドウをもう一度出します。ほかの所で同じ登録の gasho-senju がつながって置き換えられたときは、通知で知らせて、つながらないまま待ちます。メニューの「つなぎ直す」で、またつなぎます
 - Windows 11 では、新しいアイコンは「隠れているインジケーター」（`^`）に入ります。設定の「個人用設定」→「タスク バー」→「その他のシステム トレイ アイコン」で gasho-senju をオンにすると、いつも見えます
 
 ### 通知領域のアイコンとメニュー
@@ -215,7 +235,7 @@ Windows 10 1703 以降・Windows 11 で動きます。サービスにはせず�
 - 「ログを書く」：受けた命令と答えの記録（下の「ファイル」）を書くかどうかです
 - 「ログオン時に起動する」：オンにすると、`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` に `Gasho Senju` の名前で、この `gasho-senju.exe` のパスを書きます。管理者の権限は要りません。ログオンのあと、普通の権限で、ダブルクリックしたときと同じように常駐します。exe を別の場所に移したら、移した方でオンにし直します
 - 「つなぎ直す」：ほかの gasho-senju に置き換えられて、つながっていないときだけ出ます
-- 「登録し直す...」：登録の窓を出します。新しい登録のコードで登録できたら、新しい登録でつなぎ直します。できるまでは、今の登録のままです
+- 「登録し直す...」：登録のウィンドウを出します。新しい登録のコードで登録できたら、新しい登録でつなぎ直します。できるまでは、今の登録のままです
 - 「gasho-senju を終わる」
 
 メニューで変えた設定（止めるキー、印、人が触れたら止まる、ログ）は、登録と同じフォルダーの `senju-settings.json`（`%APPDATA%\gasho\senju-settings.json`。`GASHO_SENJU_SETTINGS` で変えられる）に残し、次の起動でも使います。「ログオン時に起動する」は、Run の値そのものが設定です。
@@ -383,8 +403,8 @@ node scripts/release.ts plan      # 次に公開する版を見る（gh が要�
 
 - `core/`：どの OS でも同じところ。Gasho サーバーとのつなぎ（登録・WebSocket・つなぎ直し）、命令、止めるスイッチ、「人の操作が要る」の状態、座標の換算、画像、記録
 - `x11/`：X11 の部品。RandR で画面を、GetImage で撮り、XTest で送り、XInput2 で人の入力を見分ける
-- `wayland/`：Wayland の部品。xdg-desktop-portal の RemoteDesktop と ScreenCast（D-Bus。ashpd）で同意を得て入力を送り、PipeWire で撮り、日本語は wl_data_device のクリップボードから貼る。止めるキーは GlobalShortcuts のポータルに頼む。`wayland/src/hyprland/` に Hyprland 向けのネイティブ Wayland プロトコル実装（screencopy・virtual pointer・virtual keyboard・data-control）を置く。`wayland/tests/` に試験の画面（コンテナーの中の GNOME と KDE）
-- `windows/`：Windows の部品。DXGI Desktop Duplication で撮り、SendInput で送り、低レベルのフックで人の入力を見分ける。止めるキーはホットキー、印は通知領域のアイコンで、そのメニューで設定を変える（`app.rs`・`settings.rs`・`register.rs`・`stop_key.rs`）
+- `wayland/`：Wayland の部品。xdg-desktop-portal の RemoteDesktop と ScreenCast（D-Bus。ashpd）で同意を得て入力を送り、PipeWire で撮り、日本語は wl_data_device のクリップボードから貼る。画面の構成が変わったことは、映像の終わりと wl_output・xdg_output で知る。止めるキーは GlobalShortcuts のポータルに頼む。`wayland/src/hyprland/` に Hyprland 向けのネイティブ Wayland プロトコル実装（screencopy・virtual pointer・virtual keyboard・data-control）を置く。`wayland/tests/` に試験の画面（コンテナーの中の GNOME と KDE）
+- `windows/`：Windows の部品。DXGI Desktop Duplication で撮り、SendInput で送り、低レベルのフックで人の入力を見分ける。止めるキーはホットキー、印は通知領域のアイコンで、そのメニューで設定を変える（`app.rs`・`settings.rs`・`stop_key.rs`）。登録のウィンドウ（`register.rs`・`theme.rs`）は、egpui と gpui で描く。この 2 つは Windows のものにだけ入り（`scripts/dependencies.test.ts` が確かめる）、exe のマニフェスト（Per-Monitor DPI v2・asInvoker・Common Controls 6）も gpui が埋め込む
 - `macos/`：macOS の部品。ScreenCaptureKit で撮り、CGEventPost で送り、event tap で人の入力と止めるキーを見分ける。印はメニューバー。`macos/scripts/` に .app の組み立て・署名・公証、`macos/ci/` に CI の試験の準備
 - `senju/`：実行ファイル `gasho-senju`
 - `testhub/`：試験のための仮の Gasho サーバー

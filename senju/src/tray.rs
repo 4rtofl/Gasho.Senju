@@ -50,6 +50,9 @@ struct Tray {
     ended: Mutex<Option<String>>,
     /// A window of the menu's is open (one at a time).
     window_open: AtomicBool,
+    /// The Gasho server turned the registration away, and the person has not had the window to register since: it opens
+    /// once the window that is open closes.
+    register_waits: AtomicBool,
     asks: mpsc::UnboundedSender<Ask>,
 }
 
@@ -85,26 +88,44 @@ impl Tray {
         std::thread::spawn(move || {
             f(&me);
             me.window_open.store(false, Ordering::SeqCst);
+            me.open_waiting_register();
         });
+    }
+
+    /// Opens the window to register for a registration that the Gasho server does not know: now, or once the window that
+    /// is open closes.
+    fn open_register_rejected(self: &Arc<Self>) {
+        self.register_waits.store(true, Ordering::SeqCst);
+        self.open_waiting_register();
+    }
+
+    fn open_waiting_register(self: &Arc<Self>) {
+        if self.register_waits.load(Ordering::SeqCst) {
+            self.open_register(true);
+        }
     }
 
     /// The window to register again, a process of its own: the registration it made is connected with. `rejected`: the
     /// Gasho server does not know the one there is.
     fn open_register(self: &Arc<Self>, rejected: bool) {
-        self.open(move |me| match app::open_register_window(rejected) {
-            Ended::Registered => match load_credentials(&me.registration) {
-                Ok(c) => {
-                    let _ = me.asks.send(Ask::Connect(c));
-                }
-                Err(e) => me.tell("新しい登録を読めませんでした", &e, true),
-            },
-            Ended::Closed => {}
-            Ended::Broken => me.tell(
-                "登録のウィンドウが途中で終わりました",
-                "今の登録のまま動いています。登録し直すときは、通知領域のアイコンのメニューの「登録し直す」をもう一度選んでください。",
-                true,
-            ),
-            Ended::NotOpened(why) => app::message_box(&app::register_by_command(&why, true), true),
+        self.open(move |me| {
+            let ended = app::open_register_window(rejected);
+            me.register_waits.store(false, Ordering::SeqCst);
+            match ended {
+                Ended::Registered => match load_credentials(&me.registration) {
+                    Ok(c) => {
+                        let _ = me.asks.send(Ask::Connect(c));
+                    }
+                    Err(e) => me.tell("新しい登録を読めませんでした", &e, true),
+                },
+                Ended::Closed => {}
+                Ended::Broken => me.tell(
+                    "登録のウィンドウが途中で終わりました",
+                    "今の登録のまま動いています。登録し直すときは、通知領域のアイコンのメニューの「登録し直す」をもう一度選んでください。",
+                    true,
+                ),
+                Ended::NotOpened(why) => app::message_box(&app::register_by_command(&why, true), true),
+            }
         });
     }
 
@@ -299,6 +320,7 @@ pub(crate) fn run(args: &[String], resident: bool, console: bool) -> Result<(), 
         registration: file.clone(),
         ended: Mutex::new(None),
         window_open: AtomicBool::new(false),
+        register_waits: AtomicBool::new(false),
         asks,
     });
     let o = WindowsOptions {
@@ -355,6 +377,8 @@ pub(crate) fn run(args: &[String], resident: bool, console: bool) -> Result<(), 
         let mut credentials = credentials;
         loop {
             *tray.ended.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            // Connecting again tells anew whether the Gasho server knows the registration.
+            tray.register_waits.store(false, Ordering::SeqCst);
             let connect = Connect {
                 credentials: credentials.clone(),
                 file: Some(file.clone()),
@@ -386,7 +410,7 @@ pub(crate) fn run(args: &[String], resident: bool, console: bool) -> Result<(), 
                         "登録し直してください。登録のウィンドウを開きます。",
                         true,
                     );
-                    tray.open_register(true);
+                    tray.open_register_rejected();
                     "Gasho サーバーが登録を知りません"
                 }
                 End::Replaced(why) => {

@@ -5,7 +5,7 @@
 //! The thread of the hidden window: the low-level hooks that tell the person's input from gasho-senju's, the stop key
 //! (a hot key, which the windows never get), the icon in the notification area, its menu and its notifications, the
 //! session's lock, the screens' changes, and a look every half second at whether gasho-senju waits for the person.
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU16, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use gasho_senju_core::keys::{Combo, Key};
@@ -42,6 +42,8 @@ use crate::{Pick, Shared, guard, input, ui};
 static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
 /// The stop key's key, as a virtual key: the keyboard hook tells whose press of it the hot key came after.
 static STOP_VK: AtomicU16 = AtomicU16::new(0);
+/// Which of `HOT_KEYS` the stop key has.
+static STOP_ID: AtomicI32 = AtomicI32::new(HOT_KEYS[0]);
 
 const WM_TOUCHED: u32 = WM_APP + 1;
 const WM_SHOW: u32 = WM_APP + 2;
@@ -50,7 +52,8 @@ const WM_ICON: u32 = WM_APP + 3;
 const WM_NOTE: u32 = WM_APP + 4;
 /// The stop key to change to: lParam points to a `ChangeKey` (sent, not posted: the sender waits).
 const WM_STOP_KEY: u32 = WM_APP + 5;
-const HOT_KEY: i32 = 1;
+/// The stop key's ids as a hot key: a new stop key takes the one that the old one does not have.
+const HOT_KEYS: [i32; 2] = [1, 2];
 const ICON_ID: u32 = 1;
 const LOOK: usize = 1;
 
@@ -121,13 +124,13 @@ fn modifiers(combo: &[Key]) -> HOT_KEY_MODIFIERS {
 /// A stop key's key (not its modifiers), as a virtual key.
 pub(crate) fn stop_vk(combo: &[Key]) -> Option<u16> {
     let main = combo.iter().find(|k| !matches!(k, Key::Modifier(_)))?;
-    input::hot_key(main).ok().map(|vk| vk.0)
+    input::hot_key(main, input::layout_in_front()).ok().map(|vk| vk.0)
 }
 
-/// Holds `combo` as the hot key of the window `w` (on its thread).
-fn hold(w: HWND, combo: &[Key]) -> Result<u16, String> {
+/// Holds `combo` as the hot key `id` of the window `w` (on its thread).
+fn hold(w: HWND, id: i32, combo: &[Key]) -> Result<u16, String> {
     let vk = stop_vk(combo).ok_or("the keyboard has no key for the stop key: choose another one (--stop-key)")?;
-    unsafe { RegisterHotKey(Some(w), HOT_KEY, modifiers(combo), u32::from(vk)) }
+    unsafe { RegisterHotKey(Some(w), id, modifiers(combo), u32::from(vk)) }
         .map_err(|_| "another program holds the stop key: choose another one (--stop-key)".to_string())?;
     Ok(vk)
 }
@@ -175,7 +178,7 @@ fn run(s: Arc<Shared>, ready: std::sync::mpsc::Sender<Result<(), String>>) {
     };
     s.hwnd.store(w.0 as isize, Ordering::SeqCst);
 
-    match hold(w, &s.stop_key()) {
+    match hold(w, STOP_ID.load(Ordering::SeqCst), &s.stop_key()) {
         Ok(vk) => STOP_VK.store(vk, Ordering::SeqCst),
         Err(e) => return fail(e),
     }
@@ -457,25 +460,21 @@ pub(crate) fn set_stop_key(s: &Shared, combo: Combo) -> Result<(), String> {
         .unwrap_or_else(|| Err("the window's thread did not answer".into()))
 }
 
-/// On the window's thread: lets the old stop key go and holds the new one, or holds the old one again.
-fn change_stop_key(w: HWND, s: &Shared, change: &mut ChangeKey) {
-    let old = s.stop_key();
-    let _ = unsafe { UnregisterHotKey(Some(w), HOT_KEY) };
-    let result = match hold(w, &change.combo) {
-        Ok(vk) => {
-            STOP_VK.store(vk, Ordering::SeqCst);
-            *s.stop_key.lock().unwrap_or_else(|e| e.into_inner()) = change.combo.clone();
-            refresh(s);
-            Ok(())
-        }
-        Err(e) => {
-            if let Ok(vk) = hold(w, &old) {
-                STOP_VK.store(vk, Ordering::SeqCst);
-            }
-            Err(e)
-        }
-    };
-    change.result = Some(result);
+/// On the window's thread: holds the new stop key, and only then lets the old one go, so that there is always one.
+fn change_stop_key(w: HWND, s: &Shared, combo: &[Key]) -> Result<(), String> {
+    let held = (modifiers(&s.stop_key()), STOP_VK.load(Ordering::SeqCst));
+    // Windows does not hold the same keys twice, not even for one window.
+    if stop_vk(combo).map(|vk| (modifiers(combo), vk)) != Some(held) {
+        let old = STOP_ID.load(Ordering::SeqCst);
+        let new = if old == HOT_KEYS[0] { HOT_KEYS[1] } else { HOT_KEYS[0] };
+        let vk = hold(w, new, combo)?;
+        STOP_VK.store(vk, Ordering::SeqCst);
+        STOP_ID.store(new, Ordering::SeqCst);
+        let _ = unsafe { UnregisterHotKey(Some(w), old) };
+    }
+    *s.stop_key.lock().unwrap_or_else(|e| e.into_inner()) = combo.to_vec();
+    refresh(s);
+    Ok(())
 }
 
 fn add(m: HMENU, flags: MENU_ITEM_FLAGS, id: usize, label: &str) {
@@ -593,7 +592,7 @@ unsafe extern "system" fn proc_(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             s.touch_posted.store(false, Ordering::SeqCst);
             (s.events)(Event::Touched);
         }
-        WM_HOTKEY if wp.0 as i32 == HOT_KEY => {
+        WM_HOTKEY if HOT_KEYS.contains(&(wp.0 as i32)) => {
             let person = s.stop_by_person.load(Ordering::SeqCst);
             (s.events)(Event::StopKey { person });
         }
@@ -622,7 +621,7 @@ unsafe extern "system" fn proc_(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         WM_STOP_KEY => {
             let change = unsafe { &mut *(lp.0 as *mut ChangeKey) };
-            change_stop_key(w, s, change);
+            change.result = Some(change_stop_key(w, s, &change.combo));
         }
         m if m == running_message() => notify(
             s,

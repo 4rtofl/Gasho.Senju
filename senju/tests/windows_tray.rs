@@ -42,15 +42,17 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
-    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
-    VIRTUAL_KEY, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_RETURN, VK_TAB,
+    GetKeyboardLayout, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE, KLF_NOTELLSHELL, LoadKeyboardLayoutW, MOD_ALT, MOD_CONTROL, MOUSEEVENTF_ABSOLUTE,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEINPUT, RegisterHotKey, SendInput,
+    UnloadKeyboardLayout, UnregisterHotKey, VIRTUAL_KEY, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_OEM_4,
+    VK_RETURN, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, FindWindowExW, FindWindowW, GetClientRect, GetDlgItem, GetForegroundWindow,
     GetMenuItemRect, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, HMENU, IsWindowVisible, MN_GETHMENU,
     PostMessageW, SC_CLOSE, SM_CXSCREEN, SM_CYSCREEN, SendMessageW, SetCursorPos, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CONTEXTMENU, WM_GETTEXT, WM_SYSCOMMAND,
+    WM_CONTEXTMENU, WM_GETTEXT, WM_INPUTLANGCHANGEREQUEST, WM_SYSCOMMAND,
 };
 use windows::core::{PCWSTR, w};
 
@@ -793,6 +795,106 @@ async fn closed_or_ended_the_window_to_register_changes_nothing_and_gasho_senju_
             .then_some(())
     });
     unchanged();
+}
+
+/// On a Russian keyboard's layout, which has no Latin letters: a stop key that another program holds is not taken, and
+/// the one before still stops gasho-senju. The Gasho server turns the registration away while the window of the stop key
+/// is open: the window to register opens once that one closes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_key_it_cannot_change_stays_and_the_window_to_register_waits_for_the_stop_keys() {
+    if !wanted() {
+        return;
+    }
+    let _desktop = DESKTOP.lock().await;
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("senju.json");
+    let settings_file = dir.path().join("senju-settings.json");
+    write_registration(&config, &hub.url);
+    // Only the stop key stops it here. The Russian layout has no "[": the key it has now is not found again there.
+    std::fs::write(
+        &settings_file,
+        r#"{"touchStop":false,"stopKey":"ctrl+alt+bracketleft"}"#,
+    )
+    .unwrap();
+    let mut senju = Running(
+        Command::new(BIN)
+            .env("GASHO_SENJU_CONFIG", &config)
+            .env("GASHO_SENJU_LOG", dir.path().join("senju.jsonl"))
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = senju.0.id();
+    let mut conn = hub.next().await;
+    let menu = open_menu(tray_window(&config), pid);
+    pick(menu, STOP_KEY);
+    let form = until("the window of the stop key in front", || {
+        window(w!("GashoSenjuForm"), Some("止めるキーを変える"), pid).filter(|w| unsafe { GetForegroundWindow() } == *w)
+    });
+    let russian = unsafe { LoadKeyboardLayoutW(w!("00000419"), KLF_NOTELLSHELL) }.unwrap();
+    unsafe {
+        PostMessageW(
+            Some(form),
+            WM_INPUTLANGCHANGEREQUEST,
+            WPARAM(0),
+            LPARAM(russian.0 as isize),
+        )
+    }
+    .unwrap();
+    until("the window on the Russian layout", || {
+        let thread = unsafe { GetWindowThreadProcessId(form, None) };
+        (unsafe { GetKeyboardLayout(thread) } == russian).then_some(())
+    });
+    // HKM_SETHOTKEY, with Ctrl and Alt (HOTKEYF_CONTROL | HOTKEYF_ALT), and 「変える」.
+    let choose = |key: u8| {
+        let keys = unsafe { GetDlgItem(Some(form), 201) }.unwrap();
+        let value = usize::from(key) | (0x06 << 8);
+        unsafe { SendMessageW(keys, 0x0401, Some(WPARAM(value)), Some(LPARAM(0))) };
+        sleep(Duration::from_millis(300));
+        press(form, 1);
+    };
+
+    // Another program (this one) holds Ctrl+Alt+J.
+    unsafe { RegisterHotKey(None, 1, MOD_CONTROL | MOD_ALT, u32::from(b'J')) }.unwrap();
+    choose(b'J');
+    until("why the stop key was not changed", || {
+        message_text(form)
+            .contains("ほかのプログラムが使っています")
+            .then_some(())
+    });
+    let _ = unsafe { UnregisterHotKey(None, 1) };
+    let stop_key = [VK_LCONTROL, VK_LMENU, VK_OEM_4];
+    person_presses(&stop_key);
+    conn.status_until(|s| s["stopped"] == true).await;
+    // (Within a second of the stop, the key does not start it again.)
+    sleep(Duration::from_millis(1200));
+    person_presses(&stop_key);
+    conn.status_until(|s| s["stopped"] == false).await;
+
+    // The Gasho server revokes the registration: no window opens beside the one that is open.
+    conn.close(4001, "unknown device").await;
+    assert!(conn.closed_within(WAIT).await);
+    sleep(Duration::from_millis(1500));
+    assert_eq!(register_window(pid), None);
+    // A free stop key is taken, and its window closes: the window to register opens, once.
+    choose(b'K');
+    let register = until("the window to register", || register_window(pid));
+    assert_eq!(settings(&settings_file)["stopKey"], "ctrl+alt+k");
+    sleep(Duration::from_millis(1500));
+    shot("tray-12-register-after-stop-key", Some(rect(register.hwnd)));
+    let open = children(pid)
+        .into_iter()
+        .filter(|p| window(PCWSTR::null(), Some(REGISTER_TITLE), *p).is_some());
+    assert_eq!(open.count(), 1);
+    unsafe { PostMessageW(Some(register.hwnd), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0)) }.unwrap();
+    register.gone(pid);
+    sleep(Duration::from_millis(1500));
+    assert_eq!(register_window(pid), None);
+    assert!(senju.0.try_wait().unwrap().is_none());
+    drop(senju);
+    let _ = unsafe { UnloadKeyboardLayout(russian) };
 }
 
 #[tokio::test(flavor = "multi_thread")]

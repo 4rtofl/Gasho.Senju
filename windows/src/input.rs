@@ -15,7 +15,7 @@ use gasho_senju_core::keys::{Key, Modifier, Named};
 use gasho_senju_core::platform::{Button, Failure, Result};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyboardLayout, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS,
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
     MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
@@ -61,7 +61,7 @@ impl Desk for Desktop {
     }
 
     fn char_key(&self, c: char) -> Result<(VIRTUAL_KEY, bool)> {
-        char_key(c)
+        char_key(c, layout_in_front())
     }
 }
 
@@ -226,8 +226,24 @@ impl<D: Desk> Input<D> {
     }
 
     fn pressed(&self, k: &Key) -> Result<Pressed> {
-        let (vk, extended, shift) = virtual_key(k, |c| self.desk.char_key(c))?;
+        let (vk, extended, shift) = virtual_key(k, |c| {
+            let on_layout = self.desk.char_key(c);
+            // Pressed alone, the letter's key would type another character.
+            if self.in_shortcut() {
+                on_layout.or_else(|e| latin_key(c).ok_or(e))
+            } else {
+                on_layout
+            }
+        })?;
         Ok(Pressed::new(vk, extended, shift))
+    }
+
+    /// Whether Ctrl, Alt or the Windows key is down: a key pressed now is a shortcut's.
+    fn in_shortcut(&self) -> bool {
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        [Modifier::Ctrl, Modifier::Alt, Modifier::Super]
+            .iter()
+            .any(|m| held.contains_key(&Key::Modifier(*m)))
     }
 
     pub fn type_text(&self, text: &str, interval: Duration, stopped: &dyn Fn() -> bool) -> Result<()> {
@@ -308,14 +324,18 @@ fn virtual_key(
     Ok((vk, extended, false))
 }
 
-/// The key of a character on the keyboard's layout of the window in front, and whether Shift is needed for it.
-fn char_key(c: char) -> Result<(VIRTUAL_KEY, bool)> {
-    let mut units = [0u16; 2];
-    let units = c.encode_utf16(&mut units);
-    let layout = unsafe {
+/// The keyboard's layout of the window in front.
+pub(crate) fn layout_in_front() -> HKL {
+    unsafe {
         let thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
         GetKeyboardLayout(thread)
-    };
+    }
+}
+
+/// The key of a character on `layout`, and whether Shift is needed for it.
+fn char_key(c: char, layout: HKL) -> Result<(VIRTUAL_KEY, bool)> {
+    let mut units = [0u16; 2];
+    let units = c.encode_utf16(&mut units);
     let scan = if units.len() == 1 {
         unsafe { VkKeyScanExW(units[0], layout) }
     } else {
@@ -334,6 +354,14 @@ fn char_key(c: char) -> Result<(VIRTUAL_KEY, bool)> {
         )));
     }
     Ok((VIRTUAL_KEY(vk), state & 1 != 0))
+}
+
+/// The key of a letter or a digit on any layout, and whether Shift goes with it (a capital's). Programs read shortcuts
+/// by the virtual key, which is the letter's own even where the layout has no Latin letters (Russian, Greek): the
+/// person's Ctrl+C works there.
+fn latin_key(c: char) -> Option<(VIRTUAL_KEY, bool)> {
+    c.is_ascii_alphanumeric()
+        .then(|| (VIRTUAL_KEY(c.to_ascii_uppercase() as u16), c.is_ascii_uppercase()))
 }
 
 /// A key as it is sent: its virtual key and scan code, whether it is one of the extended keys, and whether Shift goes
@@ -383,9 +411,9 @@ fn key_input(vk: VIRTUAL_KEY, extended: bool, down: bool) -> INPUT {
     Pressed::new(vk, extended, false).input(down)
 }
 
-/// The key of the stop key's combo, for RegisterHotKey.
-pub(crate) fn hot_key(k: &Key) -> Result<VIRTUAL_KEY> {
-    virtual_key(k, char_key).map(|(vk, _, _)| vk)
+/// The key of the stop key's combo on `layout`, for RegisterHotKey.
+pub(crate) fn hot_key(k: &Key, layout: HKL) -> Result<VIRTUAL_KEY> {
+    virtual_key(k, |c| char_key(c, layout).or_else(|e| latin_key(c).ok_or(e))).map(|(vk, _, _)| vk)
 }
 
 fn unicode(unit: u16, down: bool) -> INPUT {
@@ -398,7 +426,11 @@ fn unicode(unit: u16, down: bool) -> INPUT {
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_1, VK_OEM_PLUS, VK_W};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        KLF_NOTELLSHELL, LoadKeyboardLayoutW, UnloadKeyboardLayout, VK_1, VK_7, VK_A, VK_C, VK_OEM_PLUS, VK_S, VK_W,
+        VK_Z,
+    };
+    use windows::core::{PCWSTR, w};
 
     use super::*;
 
@@ -463,6 +495,96 @@ mod tests {
                 .get(&c)
                 .copied()
                 .ok_or_else(|| Failure::Unsupported(format!("キーボードに「{c}」のキーがありません。")))
+        }
+    }
+
+    /// One of Windows' own keyboard layouts, by its name (KLID).
+    struct Loaded(HKL);
+
+    impl Loaded {
+        fn new(name: PCWSTR) -> Loaded {
+            Loaded(unsafe { LoadKeyboardLayoutW(name, KLF_NOTELLSHELL) }.unwrap())
+        }
+
+        /// A desktop whose window in front has this layout, as far as `chars` go.
+        fn desk(&self, chars: &str) -> TestDesk {
+            let keys: Vec<_> = chars
+                .chars()
+                .filter_map(|c| char_key(c, self.0).ok().map(|key| (c, key)))
+                .collect();
+            TestDesk::with_layout(&keys)
+        }
+    }
+
+    impl Drop for Loaded {
+        fn drop(&mut self) {
+            // The desktop's own layout stays.
+            if self.0 != unsafe { GetKeyboardLayout(0) } {
+                let _ = unsafe { UnloadKeyboardLayout(self.0) };
+            }
+        }
+    }
+
+    #[test]
+    fn on_a_layout_without_latin_letters_shortcuts_and_the_stop_key_have_the_keys_the_person_presses() {
+        let russian = Loaded::new(w!("00000419"));
+        // The key of "c" has the Cyrillic "с" there, and no key has "c".
+        assert_eq!(char_key('с', russian.0), Ok((VK_C, false)));
+        assert!(char_key('c', russian.0).is_err());
+        let c = Key::Char('c');
+        for m in [Modifier::Ctrl, Modifier::Alt, Modifier::Super] {
+            let input = Input::on(russian.desk("c"));
+            input.key(&Key::Modifier(m), true).unwrap();
+            input.key(&c, true).unwrap();
+            input.key(&c, false).unwrap();
+            assert_eq!(input.desk.keys()[1..], [(VK_C, true), (VK_C, false)], "{m:?}");
+        }
+        assert_eq!(hot_key(&Key::Char('s'), russian.0), Ok(VK_S));
+        assert_eq!(hot_key(&Key::Char('1'), russian.0), Ok(VK_1));
+
+        // Alone, or with Shift only, that key would type "с" for "c": it is not pressed.
+        let input = Input::on(russian.desk("c"));
+        assert!(matches!(input.key(&c, true), Err(Failure::Unsupported(_))));
+        input.key(&Key::Modifier(Modifier::Shift), true).unwrap();
+        assert!(matches!(input.key(&c, true), Err(Failure::Unsupported(_))));
+        assert_eq!(input.desk.keys(), [(VK_LSHIFT, true)]);
+        // Other characters' keys differ between layouts.
+        let input = Input::on(russian.desk("["));
+        input.key(&Key::Modifier(Modifier::Ctrl), true).unwrap();
+        assert!(matches!(input.key(&Key::Char('['), true), Err(Failure::Unsupported(_))));
+        assert!(hot_key(&Key::Char('['), russian.0).is_err());
+    }
+
+    #[test]
+    fn on_a_layout_with_latin_letters_a_characters_key_and_its_shift_are_the_layouts() {
+        let cases = [
+            // US, German (QWERTZ) and French (AZERTY: the digits need Shift).
+            (
+                w!("00000409"),
+                [('c', VK_C, false), ('1', VK_1, false), ('+', VK_OEM_PLUS, true)],
+            ),
+            (
+                w!("00000407"),
+                [('z', VK_Z, false), ('/', VK_7, true), ('+', VK_OEM_PLUS, false)],
+            ),
+            (
+                w!("0000040c"),
+                [('a', VK_A, false), ('1', VK_1, true), ('+', VK_OEM_PLUS, true)],
+            ),
+        ];
+        for (name, keys) in cases {
+            let layout = Loaded::new(name);
+            for (c, vk, shift) in keys {
+                let input = Input::on(layout.desk(&c.to_string()));
+                input.key(&Key::Modifier(Modifier::Ctrl), true).unwrap();
+                input.key(&Key::Char(c), true).unwrap();
+                let mut sent = vec![(VK_LCONTROL, true), (vk, true)];
+                if shift {
+                    sent.insert(1, (VK_LSHIFT, true));
+                }
+                assert_eq!(input.desk.keys(), sent, "{c:?} on {:?}", layout.0);
+                assert_eq!(hot_key(&Key::Char(c), layout.0), Ok(vk), "{c:?} on {:?}", layout.0);
+            }
         }
     }
 

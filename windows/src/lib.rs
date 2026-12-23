@@ -257,7 +257,8 @@ impl Handle {
         self.0.stop_key()
     }
 
-    /// Makes `combo` the stop key, if the keyboard has its key and no other program holds it.
+    /// Makes `combo` the stop key, if the keyboard has its key and no other program holds it; otherwise the stop key
+    /// stays as it is.
     pub fn set_stop_key(&self, combo: Combo) -> std::result::Result<(), String> {
         shell::set_stop_key(&self.0, combo)
     }

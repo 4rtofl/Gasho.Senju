@@ -188,7 +188,7 @@ fn run(s: &Senju, command: Value) -> ScreenResult {
 /// Runs `command` as one that waited `waited` for the commands before it.
 fn run_after(s: &Senju, command: Value, waited: Duration) -> ScreenResult {
     let c: ScreenCommand = serde_json::from_value(command).unwrap();
-    s.run("r", &session(), &c, waited)
+    s.run_waited("r", &session(), &c, waited)
 }
 
 fn picture(r: &ScreenResult) -> Frame {

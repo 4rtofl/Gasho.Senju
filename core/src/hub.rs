@@ -126,7 +126,7 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
             }
             let s = worker.clone();
             let done = tokio::task::spawn_blocking(move || {
-                let result = s.run(&id, &session, &command, came.elapsed());
+                let result = s.run_waited(&id, &session, &command, came.elapsed());
                 SenjuToHub::ScreenResult { request_id: id, result }
             })
             .await;

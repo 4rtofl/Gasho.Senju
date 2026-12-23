@@ -471,8 +471,13 @@ impl Senju {
         now.map(|what| from_failure(Failure::NeedsHuman(what)))
     }
 
+    /// Does a command and records it with its answer.
+    pub fn run(&self, request_id: &str, session: &ScreenSession, command: &ScreenCommand) -> ScreenResult {
+        self.run_waited(request_id, session, command, Duration::ZERO)
+    }
+
     /// Does a command that waited `waited` since it came, and records it with its answer.
-    pub fn run(
+    pub fn run_waited(
         &self,
         request_id: &str,
         session: &ScreenSession,

@@ -32,6 +32,8 @@ struct Desk {
     per_char: Mutex<Duration>,
     /// The screen changes with each capture.
     moving: std::sync::atomic::AtomicU8,
+    /// Once input has been sent, captures fail with this.
+    blind: Mutex<Option<String>>,
 }
 
 struct Fake(Arc<Desk>);
@@ -69,6 +71,11 @@ impl Platform for Fake {
         Ok(displays())
     }
     fn capture(&self, d: &Display) -> crate::platform::Result<Frame> {
+        if let Some(why) = self.0.blind.lock().unwrap().clone()
+            && !self.0.inputs.lock().unwrap().is_empty()
+        {
+            return Err(Failure::Failed(why));
+        }
         let mut f = self.0.frames.lock().unwrap()[&d.id].clone();
         let n = self.0.moving.load(std::sync::atomic::Ordering::SeqCst);
         if n > 0 {
@@ -175,8 +182,13 @@ fn session() -> ScreenSession {
 }
 
 fn run(s: &Senju, command: Value) -> ScreenResult {
+    run_after(s, command, Duration::ZERO)
+}
+
+/// Runs `command` as one that waited `waited` for the commands before it.
+fn run_after(s: &Senju, command: Value, waited: Duration) -> ScreenResult {
     let c: ScreenCommand = serde_json::from_value(command).unwrap();
-    s.run("r", &session(), &c)
+    s.run("r", &session(), &c, waited)
 }
 
 fn picture(r: &ScreenResult) -> Frame {
@@ -472,6 +484,71 @@ fn a_click_where_the_screen_changed_since_the_last_screenshot_is_not_made() {
 }
 
 #[test]
+fn after_a_stop_a_click_or_a_drag_where_the_screen_changed_is_not_made() {
+    let (s, d, _dir) = start();
+    let red = d.frames.lock().unwrap()["0"].clone();
+    let white = Frame::filled(1440, 900, [255, 255, 255]);
+    for (command, then) in [
+        (json!({ "type": "click", "x": 140, "y": 140 }), white),
+        (
+            json!({ "type": "drag", "x": 140, "y": 140, "toX": 400, "toY": 400 }),
+            red,
+        ),
+    ] {
+        run(&s, json!({ "type": "screenshot" }));
+        s.stop("試験");
+        // Meanwhile the person moved the window: what the agent saw at (140, 140) is not there.
+        d.frames.lock().unwrap().insert("0".into(), then.clone());
+        s.resume();
+        let r = run(&s, command);
+        assert_eq!(kind(&r), Some(ScreenRefusalKind::Failed), "{r:?}");
+        assert_eq!(picture(&r).pixel(140, 140), then.pixel(140, 140));
+        assert_eq!(inputs(&d), vec![]);
+    }
+}
+
+#[test]
+fn after_a_stop_a_click_where_the_screen_did_not_change_goes_without_a_new_screenshot() {
+    let (s, d, _dir) = start();
+    run(&s, json!({ "type": "screenshot" }));
+    s.stop("試験");
+    s.resume();
+    let r = run(&s, json!({ "type": "click", "x": 140, "y": 140, "screenshot": false }));
+    assert_eq!(r.refused, None, "{r:?}");
+    assert_eq!(
+        inputs(&d),
+        vec![
+            Input::Move(140, 140),
+            Input::Button(Button::Left, true),
+            Input::Button(Button::Left, false)
+        ]
+    );
+}
+
+#[test]
+fn when_the_screen_cannot_be_captured_after_a_click_the_answer_says_it_clicked_and_why() {
+    let (s, d, _dir) = start();
+    run(&s, json!({ "type": "screenshot" }));
+    *d.blind.lock().unwrap() = Some("画面を撮る部品が答えません。".into());
+    let r = run(&s, json!({ "type": "click", "x": 140, "y": 140 }));
+    assert_eq!(kind(&r), Some(ScreenRefusalKind::Failed), "{r:?}");
+    let reason = r.refused.unwrap().reason;
+    assert!(
+        reason.starts_with("左ボタンで (140, 140) を 1 回押しました。"),
+        "{reason}"
+    );
+    assert!(reason.contains("画面を撮る部品が答えません。"), "{reason}");
+    assert_eq!(
+        inputs(&d),
+        vec![
+            Input::Move(140, 140),
+            Input::Button(Button::Left, true),
+            Input::Button(Button::Left, false)
+        ]
+    );
+}
+
+#[test]
 fn keys_go_down_in_order_and_up_the_other_way_round_but_not_the_stop_key() {
     let (s, d, _dir) = start();
     let r = run(
@@ -552,6 +629,43 @@ fn text_too_long_to_type_in_time_is_refused_with_how_much_fits() {
     );
     assert_eq!(r.refused, None);
     assert_eq!(inputs(&d), vec![Input::Type("日本語".into())]);
+}
+
+#[test]
+fn text_that_no_longer_fits_in_what_the_wait_left_is_not_typed() {
+    let (s, d, _dir) = start();
+    // 140 characters take 14 seconds: in time for a command that did not wait.
+    let text = "あ".repeat(140);
+    let late = json!({ "type": "type_text", "text": text, "screenshot": false });
+    // 25 s - 10.05 s waited - 0.1 s to settle - 2 s = 12.85 s, 128 characters.
+    let r = run_after(&s, late.clone(), Duration::from_millis(10_050));
+    assert_eq!(kind(&r), Some(ScreenRefusalKind::Failed), "{r:?}");
+    let reason = r.refused.unwrap().reason;
+    assert!(reason.contains("128 字ほど"), "{reason}");
+    assert_eq!(inputs(&d), vec![]);
+    assert_eq!(run(&s, late).refused, None);
+    assert_eq!(inputs(&d), vec![Input::Type(text)]);
+}
+
+#[test]
+fn a_command_that_waited_past_the_budget_is_not_done_and_is_recorded_so() {
+    let (s, d, dir) = start();
+    let budget = options().budget;
+    let click = json!({ "type": "click", "x": 140, "y": 140, "screenshot": false });
+    let r = run_after(&s, click.clone(), budget + Duration::from_millis(10));
+    assert_eq!(kind(&r), Some(ScreenRefusalKind::Failed), "{r:?}");
+    assert!(r.refused.unwrap().reason.contains("行っていません"));
+    assert_eq!(inputs(&d), vec![]);
+    let text = std::fs::read_to_string(dir.path().join("senju.jsonl")).unwrap();
+    let recorded: Value = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .find(|l: &Value| l["kind"] == "command")
+        .expect("the command is recorded");
+    assert_eq!(recorded["result"]["refused"]["kind"], "failed", "{recorded}");
+    // One that waited less is done as before.
+    assert_eq!(run_after(&s, click, budget / 2).refused, None);
+    assert_eq!(inputs(&d).len(), 3);
 }
 
 #[test]

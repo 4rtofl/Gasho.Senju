@@ -13,14 +13,14 @@
 //!   text that was put there (wl-clip-persist sets what others copied again, itself).
 //! - The thread ends with its connection to the compositor; the next `put()` starts another.
 //! - Primary selection offers are destroyed immediately, and `Finished` disables the device.
-use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::collections::{HashMap, VecDeque};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use wayland_client::backend::ObjectId;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_registry::WlRegistry;
@@ -52,9 +52,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const OTHERS_READ: Duration = Duration::from_millis(100);
 const MAX_ACTIVE_WRITERS: usize = 8;
 
-static ACTIVE_WRITERS: AtomicUsize = AtomicUsize::new(0);
-
-type Content = Vec<(String, Vec<u8>)>;
+type Content = Vec<(String, Arc<[u8]>)>;
 
 enum Job {
     Put {
@@ -233,7 +231,16 @@ struct State {
     pasting: Option<ObjectId>,
     /// How many times the text was read since it could be pasted.
     pasted: usize,
+    writing: Arc<Mutex<Writing>>,
     finished: bool,
+}
+
+/// What others read of the clipboard. MAX_ACTIVE_WRITERS of the reads are written to at once, and the others wait for
+/// their turn: wl-clip-persist reads every type at once, and sets what it got as the clipboard, the empty ones too.
+#[derive(Default)]
+struct Writing {
+    waiting: VecDeque<(OwnedFd, Arc<[u8]>)>,
+    threads: usize,
 }
 
 impl State {
@@ -266,14 +273,17 @@ impl State {
         if self.pasting.as_ref() == Some(&source_id) {
             self.pasted += 1;
         }
-        if ACTIVE_WRITERS.load(Ordering::Relaxed) >= MAX_ACTIVE_WRITERS {
-            return;
+        let mut writing = self.writing.lock().unwrap_or_else(|e| e.into_inner());
+        writing.waiting.push_back((fd, bytes));
+        if writing.threads < MAX_ACTIVE_WRITERS {
+            writing.threads += 1;
+            let writing = self.writing.clone();
+            std::thread::spawn(move || {
+                while let Some((fd, bytes)) = next_to_write(&writing) {
+                    write_with_timeout(fd, &bytes, WRITE_TIMEOUT);
+                }
+            });
         }
-        ACTIVE_WRITERS.fetch_add(1, Ordering::Relaxed);
-        std::thread::spawn(move || {
-            write_with_timeout(fd, &bytes, WRITE_TIMEOUT);
-            ACTIVE_WRITERS.fetch_sub(1, Ordering::Relaxed);
-        });
     }
 
     fn cancel_source(&mut self, source_id: ObjectId) {
@@ -284,8 +294,22 @@ impl State {
     }
 }
 
+/// The read whose turn it is. None: none waits, and the thread that asks ends.
+fn next_to_write(writing: &Mutex<Writing>) -> Option<(OwnedFd, Arc<[u8]>)> {
+    let mut writing = writing.lock().unwrap_or_else(|e| e.into_inner());
+    let next = writing.waiting.pop_front();
+    if next.is_none() {
+        writing.threads -= 1;
+    }
+    next
+}
+
 fn write_with_timeout(fd: OwnedFd, bytes: &[u8], timeout: Duration) {
     let deadline = Instant::now() + timeout;
+    // In a pipe that blocks, a write longer than its room lasts until the other side reads, however late that is.
+    if let Ok(flags) = fcntl_getfl(&fd) {
+        let _ = fcntl_setfl(&fd, flags | OFlags::NONBLOCK);
+    }
     let mut file = std::fs::File::from(fd);
     let mut offset = 0usize;
     while offset < bytes.len() {
@@ -308,7 +332,7 @@ fn write_with_timeout(fd: OwnedFd, bytes: &[u8], timeout: Duration) {
                 match file.write(&bytes[offset..]) {
                     Ok(0) => return,
                     Ok(n) => offset += n,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {}
                     Err(_) => return,
                 }
             }
@@ -453,7 +477,7 @@ impl Client {
                         }
                         out.extend_from_slice(&buf[..n]);
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
                     Err(e) => return Err(format!("failed to read clipboard MIME {mime}: {e}")),
                 },
                 Err(e) if e == rustix::io::Errno::INTR => {}
@@ -484,7 +508,7 @@ impl Client {
             }
             let bytes = self.read_offer(&offer, &mime, KEEP_AT_MOST.saturating_sub(total), deadline)?;
             total += bytes.len();
-            saved.push((mime, bytes));
+            saved.push((mime, bytes.into()));
         }
         Ok((Some(offer_id), saved))
     }
@@ -528,10 +552,8 @@ impl Client {
             return Err("clipboard changed while saving previous contents".into());
         }
         self.saved = Some(saved);
-        let content: Content = TEXT_TYPES
-            .iter()
-            .map(|t| ((*t).to_string(), text.as_bytes().to_vec()))
-            .collect();
+        let bytes: Arc<[u8]> = text.as_bytes().into();
+        let content: Content = TEXT_TYPES.iter().map(|t| ((*t).to_string(), bytes.clone())).collect();
         let id = self.set_source(content)?;
         self.text = text.to_string();
         self.state.pasting = Some(id);

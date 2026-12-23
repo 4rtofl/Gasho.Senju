@@ -14,7 +14,7 @@ mod fake_compositor;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use fake_compositor::{Answer, FakeCompositor, Holder};
+use fake_compositor::{Answer, FakeCompositor, Holder, read_each};
 use gasho_senju_wayland::{APP_ID, clipboard, hyprland};
 
 const TEXT: &str = "text/plain;charset=utf-8";
@@ -142,6 +142,51 @@ fn the_clipboard_has_again_what_it_had() {
             assert_eq!(desktop.paste(TEXT).as_deref(), Some("前".as_bytes()));
             assert_eq!(desktop.paste(PNG).as_deref(), Some(&png[..]));
         }
+    });
+}
+
+/// An app copies in more types than gasho-senju writes at once, each longer than a pipe holds (64 KiB): it is written
+/// only as it is read. The types, and what each has.
+fn copy_in_many_types(desktop: &FakeCompositor) -> (Vec<String>, Vec<&'static [u8]>) {
+    let types: Vec<String> = (0..20).map(|i| format!("image/x-{i}")).collect();
+    let bytes: Vec<&'static [u8]> = (0..20u8)
+        .map(|i| {
+            let picture: &'static [u8] = vec![i; 200_000].leak();
+            picture
+        })
+        .collect();
+    let content: Vec<(&str, Answer)> = types
+        .iter()
+        .zip(bytes.iter().copied())
+        .map(|(t, b)| (t.as_str(), Answer::Now(b)))
+        .collect();
+    desktop.copy(&content);
+    (types, bytes)
+}
+
+#[test]
+fn a_client_that_reads_every_type_at_once_gets_all_of_what_was_put_back() {
+    each(|desktop, clip| {
+        let (types, bytes) = copy_in_many_types(desktop);
+        paste_japanese(desktop, clip);
+        assert_eq!(desktop.holder(), Holder::Senju);
+        let pipes = desktop.ask_for(&types);
+        // gasho-senju is asked for all of them before the first is read.
+        sleep(Duration::from_millis(200));
+        for ((mime, bytes), got) in types.iter().zip(bytes).zip(read_each(pipes)) {
+            assert!(got == bytes, "{mime}: {} bytes", got.len());
+        }
+    });
+}
+
+#[test]
+fn clients_that_never_read_do_not_keep_others_from_what_was_put_back() {
+    each(|desktop, clip| {
+        let (types, bytes) = copy_in_many_types(desktop);
+        paste_japanese(desktop, clip);
+        let _never_read = desktop.ask_for(&types[..10]);
+        let got = desktop.paste(&types[10]).unwrap();
+        assert!(got == bytes[10], "{} bytes", got.len());
     });
 }
 

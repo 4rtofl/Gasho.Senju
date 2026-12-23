@@ -139,11 +139,11 @@ CI の `test (linux-wayland-kde)` は、`ubuntu-22.04` のランナーで流し�
 
 `GASHO_SENJU_SHOT_DIR` にフォルダーを渡すと、試験で撮った画面を PNG で残します。CI では、artifact `wayland-gnome-shots`・`wayland-kde-shots` に置きます。試験が落ちると、`desktop.sh` が画面の記録（コンポジターとポータルの出力）の末尾を出します。
 
-日本語を貼るときに、貼る先が打った文を受け取り、コピーしてあった中身が消えないことは、`wayland/tests/clipboard.rs` でも確かめます。試験の中に仮のコンポジター（`wayland/tests/fake_compositor/`）を立て、GNOME・KDE 用と Hyprland 用のクリップボードの両方を、中身を渡さないアプリ、貼っているあいだにコピーするアプリ、貼るのが遅いアプリ、置いた文をすぐ読むプログラムや同じ中身で置き直すプログラムを相手に動かし、コンポジターとの接続も切ります。画面は要らず、CI の `test (linux-x64)` で流れます。
+日本語を貼るときに、貼る先が打った文を受け取り、コピーしてあった中身が消えないことは、`wayland/tests/clipboard.rs` でも確かめます。試験の中に仮のコンポジター（`wayland/tests/fake_compositor/`）を立て、GNOME・KDE 用と Hyprland 用のクリップボードの両方を、中身を渡さないアプリ、貼っているあいだにコピーするアプリ、貼るのが遅いアプリ、置いた文をすぐ読むプログラムや同じ中身で置き直すプログラム、戻した中身のすべての型を一度に読むプログラム、読まないプログラムを相手に動かし、コンポジターとの接続も切ります。画面は要らず、CI の `test (linux-x64)` で流れます。
 
 次の 2 つも、画面は要らず、CI の `test (linux-x64)` で流れます。
 
-- `wayland/tests/stop_key.rs`：ポータルが起動し直したときに止めるキーを頼み直すこと、起動し直しが無ければ 1 度しか頼まないこと、1 回押すと 1 回だけ届くこと、人が断ったら頼み直さないこと。KDE では、答えない GNOME の `org.gnome.ScreenSaver` を待たないこと。試験ごとに `dbus-daemon`（Debian・Ubuntu の `dbus` パッケージ）で自分の D-Bus を立て、仮のポータルを相手に動かします。Hyprland の止めるキーも同じコードです
+- `wayland/tests/stop_key.rs`：ポータルが起動し直したときに止めるキーを頼み直すこと、落ちたまま戻らなければ起動を頼み、起動できなければ理由を伝えること、起動し直しが無ければ 1 度しか頼まないこと、1 回押すと 1 回だけ届くこと、人が断ったら頼み直さず、問いの途中で裏のプロセスが落ちたときは頼み直すこと。KDE では、答えない GNOME の `org.gnome.ScreenSaver` を待たないこと。試験ごとに `dbus-daemon`（Debian・Ubuntu の `dbus` パッケージ）で自分の D-Bus を立て、仮のポータルを相手に動かします。Hyprland の止めるキーも同じコードです
 - `wayland/tests/outputs.rs`：コンポジターが起動し直したあとも、画面の構成の変化を知ること。試験の中の仮のコンポジターを相手に動かします
 
 ### Windows の試験

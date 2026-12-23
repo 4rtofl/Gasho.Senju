@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! The stop key, taken from the desktop with the GlobalShortcuts portal (GNOME 48 and later, KDE Plasma 6, Hyprland):
-//! asked for as gasho-senju starts, and again when the portals that had it were started again.
+//! asked for as gasho-senju starts, and again when the portals that had it were started again. A portal that went down
+//! is started for it (`Portals`).
 use std::time::{Duration, Instant};
 
 use ashpd::desktop::global_shortcuts::{
@@ -19,12 +20,18 @@ use crate::bus::{Now, Portals, path_of};
 
 /// The id of the stop key's shortcut.
 pub const SHORTCUT: &str = "stop";
+/// How long after an answer the bus may tell that a portal had gone down before it: it tells so on another connection.
+const TOLD_WITHIN: Duration = Duration::from_millis(500);
 
 /// Why the desktop gave no stop key.
 enum NotGiven {
-    /// The person said no to the desktop's question.
-    Denied,
+    /// The answer to the question: the person said no.
+    Denied(String),
+    /// The answer to the question: something else, which GNOME's portal says too when the person closes its dialog.
+    Other(String),
     Failed(String),
+    /// The portal was started again, and does not answer what it was asked before.
+    PortalAgain,
 }
 
 /// A session of the GlobalShortcuts portal, for the stop key.
@@ -41,37 +48,54 @@ type Pressed = BoxStream<'static, Activated>;
 /// are or why there are none. `pressed`: called each time they are pressed.
 ///
 /// The desktop is asked once, and again only when a portal was started again and the stop key is gone with it. A person
-/// who said no is not asked again.
+/// who said no is not asked again. What answers no while a portal goes down is not the person.
 pub async fn keep(portals: &Portals, trigger: &str, mut given: impl FnMut(Result<String, String>), pressed: impl Fn()) {
     let mut now = portals.watch();
-    let mut short = 0;
+    let (mut short, mut had) = (0, false);
     loop {
         let began = Instant::now();
         let at = now.borrow_and_update().clone();
         let mut held = None;
-        // A portal that is started again while it is asked never answers.
+        // A portal that goes down while it is asked never answers.
         let got = tokio::select! {
-            got = ask(&at.conn, trigger, &mut held) => Some(got),
-            () = portals.started_again(&at) => None,
+            got = ask(&at.conn, trigger, &mut held) => got,
+            gone = portals.gone(&at) => Err(gone.map_or(NotGiven::PortalAgain, NotGiven::Failed)),
         };
-        match got {
-            Some(Ok(keys)) => {
+        // Why there is no stop key until a portal is started again. None: it is asked for again now.
+        let why = match got {
+            Ok(keys) => {
+                had = true;
                 given(Ok(keys));
-                if let Some((shortcuts, activated)) = &mut held {
-                    shortcuts.hear(activated, portals, &mut now, &at, &pressed).await;
+                match &mut held {
+                    Some((shortcuts, activated)) => shortcuts.hear(activated, portals, &mut now, &at, &pressed).await,
+                    None => None,
                 }
             }
-            Some(Err(NotGiven::Denied)) => {
-                given(Err("the person did not let gasho-senju take the keys".into()));
-                return;
+            Err(NotGiven::PortalAgain) => None,
+            Err(NotGiven::Failed(e)) => Some(e),
+            // The person had said yes.
+            Err(NotGiven::Other(e)) if had => Some(e),
+            Err(NotGiven::Denied(e) | NotGiven::Other(e)) => {
+                tokio::time::sleep(TOLD_WITHIN).await;
+                let undisturbed = now.borrow().undisturbed_since(&at);
+                if undisturbed {
+                    given(Err(format!("the person did not let gasho-senju take the keys: {e}")));
+                    return;
+                }
+                Some(format!("a portal went down as it was asked: {e}"))
             }
-            Some(Err(NotGiven::Failed(e))) => {
-                given(Err(e));
+        };
+        if let Some(why) = why {
+            given(Err(why));
+            loop {
                 if now.changed().await.is_err() {
                     return;
                 }
+                let there = now.borrow().down.is_none();
+                if there {
+                    break;
+                }
             }
-            None => {}
         }
         // The session from before, if any of the portals still has it, would hold the keys.
         if let Some((shortcuts, _)) = held {
@@ -137,18 +161,18 @@ impl Shortcuts {
                 .iter()
                 .find(|s| s.id() == SHORTCUT)
                 .map(|s| s.trigger_description().to_string()),
-            Err(ashpd::Error::Response(ResponseError::Cancelled)) => return Err(NotGiven::Denied),
             Err(e) => {
-                // GNOME's portal 48.0 answers a binding that went well as if it had not (its 27511907 mends that): what
-                // the session has bound tells.
-                let bound = match e {
-                    ashpd::Error::Response(ResponseError::Other) => self.bound().await.filter(|k| !k.is_empty()),
-                    _ => None,
-                };
-                if bound.is_none() {
-                    return Err(NotGiven::Failed(format!("GlobalShortcuts' BindShortcuts: {e}")));
+                let said = format!("GlobalShortcuts' BindShortcuts: {e}");
+                match e {
+                    ashpd::Error::Response(ResponseError::Cancelled) => return Err(NotGiven::Denied(said)),
+                    // GNOME's portal 48.0 answers a binding that went well as if it had not (its 27511907 mends that):
+                    // what the session has bound tells.
+                    ashpd::Error::Response(ResponseError::Other) => {
+                        let bound = self.bound().await.filter(|k| !k.is_empty());
+                        Some(bound.ok_or(NotGiven::Other(said))?)
+                    }
+                    _ => return Err(NotGiven::Failed(said)),
                 }
-                bound
             }
         };
         keys.ok_or_else(|| NotGiven::Failed("the desktop bound no stop key".into()))
@@ -168,7 +192,8 @@ impl Shortcuts {
             .map(|s| s.trigger_description().to_string())
     }
 
-    /// Hears the stop key, until a portal was started again and the desktop no longer has it for this session.
+    /// Hears the stop key, until a portal was started again and the desktop no longer has it for this session (None), or
+    /// the portal went down and could not be started (why).
     async fn hear(
         &self,
         activated: &mut Pressed,
@@ -176,7 +201,7 @@ impl Shortcuts {
         now: &mut watch::Receiver<Now>,
         at: &Now,
         pressed: &impl Fn(),
-    ) {
+    ) -> Option<String> {
         loop {
             tokio::select! {
                 Some(a) = activated.next() => {
@@ -187,16 +212,14 @@ impl Shortcuts {
                 }
                 told = now.changed() => {
                     if told.is_err() {
-                        return;
+                        return None;
                     }
-                    let kept = tokio::select! {
+                    tokio::select! {
                         biased;
-                        () = portals.started_again(at) => false,
-                        bound = self.bound() => bound.is_some(),
+                        gone = portals.gone(at) => return gone,
+                        // None: the desktop does not have it any more.
+                        bound = self.bound() => bound?,
                     };
-                    if !kept {
-                        return;
-                    }
                 }
             }
         }

@@ -738,7 +738,7 @@ fn a_scroll_goes_no_further_than_the_notch_where_the_person_touched() {
 #[test]
 fn a_scroll_turns_the_wheel_notch_by_notch_as_far_as_it_was_told() {
     let (s, d, _dir) = start();
-    for (dx, dy) in [(0, 5), (0, -5), (4, 0), (-2, 5)] {
+    for (dx, dy) in [(0_i32, 5_i32), (0, -5), (4, 0), (-2, 5)] {
         let r = run(
             &s,
             json!({ "type": "scroll", "x": 3, "y": 4, "dx": dx, "dy": dy, "screenshot": false }),

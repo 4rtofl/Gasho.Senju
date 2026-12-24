@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
 import { test, type TestContext } from "node:test";
 import { type CacheLike, type Env, handle, route } from "../src/install.ts";
 
@@ -271,4 +272,41 @@ test("HEAD answers like GET without the body; other methods are 405", async () =
 test("a trailing slash on RELEASES makes no difference", async () => {
 	const res = await handle(get("/senju/1.0.0/gasho-senju-darwin-arm64.zip"), { RELEASES: `${RELEASES}/` });
 	assert.equal(res.headers.get("Location"), `${RELEASES}/download/senju-v1.0.0/gasho-senju-darwin-arm64.zip`);
+});
+
+// CI runs these tests without npm install, so cloudflare.config.ts is read as text: importing it would need cf/config.
+const file = (path: string) => new URL(`../${path}`, import.meta.url);
+
+test("cloudflare.config.ts deploys the same Worker as the wrangler.jsonc it replaced", () => {
+	// Without the comment lines, the white space and the trailing commas, so that only the values are compared.
+	const config = readFileSync(file("cloudflare.config.ts"), "utf8").replace(/^\s*\/\/.*$/gm, "").replace(/\s+/g, "").replace(/,(?=[}\])])/g, "");
+	for (const part of [
+		'name:"gasho-senju-install"',
+		'entrypoint:"src/index.ts"',
+		'compatibilityDate:"2026-11-01"',
+		"workersDev:false",
+		"observability:{enabled:true}",
+		'triggers:[triggers.fetch({pattern:"gasho.4rtofl.org/senju/*",zone:"4rtofl.org"})]',
+		`env:{RELEASES:bindings.text("${RELEASES}")}`,
+	]) {
+		assert.ok(config.includes(part), part);
+	}
+});
+
+test("the Worker is run, deployed and tailed with cf, and wrangler.jsonc is gone", () => {
+	assert.equal(existsSync(file("wrangler.jsonc")), false);
+	const { scripts, devDependencies } = JSON.parse(readFileSync(file("package.json"), "utf8"));
+	assert.equal(scripts.dev, "cf dev");
+	assert.equal(scripts.deploy, "cf deploy");
+	assert.equal(scripts.tail, "cf observability tail --worker gasho-senju-install");
+	// cf build runs wrangler, so both are needed.
+	assert.ok(devDependencies.cf);
+	assert.ok(devDependencies.wrangler);
+});
+
+test("the README gives no wrangler command", () => {
+	const readme = readFileSync(file("README.md"), "utf8");
+	assert.doesNotMatch(readme, /wrangler (login|deploy|dev|tail)|wrangler\.jsonc/);
+	assert.match(readme, /npx cf auth login/);
+	assert.match(readme, /npx cf deploy/);
 });

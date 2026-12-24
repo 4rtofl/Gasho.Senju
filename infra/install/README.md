@@ -6,7 +6,7 @@ SPDX-License-Identifier: MPL-2.0
 
 # gasho-senju-install
 
-`https://gasho.4rtofl.org/senju/` から gasho-senju のリリースを返す Cloudflare Worker（[4rtofl/Gasho.Epic#1117](https://github.com/4rtofl/Gasho.Epic/issues/1117)）。4rtofl/Gasho.Hub の `infra/install`（`/hub/` を返す `gasho-hub-install`）と同じ形です。ファイルの本体は、このリポジトリの GitHub Releases（tag は `senju-v<版>`。README の「リリース」）に置き、この Worker が返します。install.sh とインストーラーには、この URL だけを教えます。置き場を変えるときは、この Worker（`wrangler.jsonc` の `vars.RELEASES` と `src/install.ts`）だけを直します。
+`https://gasho.4rtofl.org/senju/` から gasho-senju のリリースを返す Cloudflare Worker（[4rtofl/Gasho.Epic#1117](https://github.com/4rtofl/Gasho.Epic/issues/1117)）。4rtofl/Gasho.Hub の `infra/install`（`/hub/` を返す `gasho-hub-install`）と同じ形です。ファイルの本体は、このリポジトリの GitHub Releases（tag は `senju-v<版>`。README の「リリース」）に置き、この Worker が返します。install.sh とインストーラーには、この URL だけを教えます。置き場を変えるときは、この Worker（`cloudflare.config.ts` の `env.RELEASES` と `src/install.ts`）だけを直します。
 
 | パス | 返すもの |
 |---|---|
@@ -26,17 +26,17 @@ SPDX-License-Identifier: MPL-2.0
 
 ## デプロイの手順
 
-4rtofl.org の Cloudflare に入れる人が流します。Cloudflare には `npx wrangler login` でログインしておきます。
+4rtofl.org の Cloudflare に入れる人が流します。Cloudflare には `npx cf auth login` でログインしておきます（wrangler のログインは引き継がれません）。`cf` の `cf build` が中で wrangler を呼ぶので、wrangler も依存に残しています。
 
 `gasho.4rtofl.org` の DNS のレコード（`AAAA` `gasho` `100::`、Proxied）は、gasho-daemon の Worker（4rtofl/Gasho.Daemon の `infra/install`）のために作ってあるので、作らなくてよいです。この Worker は、同じ host の `/senju/` の route を足すだけです。
 
 ```sh
 cd infra/install
 npm install
-npx wrangler deploy
+npx cf deploy
 ```
 
-route（`gasho.4rtofl.org/senju/*`、zone `4rtofl.org`）は `wrangler.jsonc` の `routes` に書いてあるので、deploy で付きます。ほかの Worker の route（`/daemon/*`・`/hub/*`・`/web/*`・`/gpui/*`）とは重ならないので、そちらは触りません。`workers.dev` には出しません（`workers_dev: false`）。`npx wrangler tail` を開いておくと、要求と、GitHub が 404 のほかを返したときのログが見られます。
+route（`gasho.4rtofl.org/senju/*`、zone `4rtofl.org`）は `cloudflare.config.ts` の `triggers` に書いてあるので、deploy で付きます。ほかの Worker の route（`/daemon/*`・`/hub/*`・`/web/*`・`/gpui/*`）とは重ならないので、そちらは触りません。`workers.dev` には出しません（`workersDev: false`）。`npx cf observability tail --worker gasho-senju-install` を開いておくと、要求と、GitHub が 404 のほかを返したときのログが見られます。
 
 デプロイしたら、次で確かめます。`/senju/install.sh` が返るのは、`install.sh` の入ったリリースを公開してからです。
 
@@ -52,10 +52,10 @@ curl -fsSL https://gasho.4rtofl.org/senju/install.sh | head -40   # VERSION が�
 
 ```sh
 npm install
-npx wrangler dev        # http://localhost:8787/senju/latest.json などで、本物の GitHub から取って返す
+npx cf dev        # http://localhost:8787/senju/latest.json などで、本物の GitHub から取って返す
 ```
 
-`wrangler dev` は Cloudflare へのログインが要りません（手元の workerd で動く）。キャッシュは `.wrangler/` に置かれます。
+`cf dev` は Cloudflare へのログインが要りません（手元の workerd で動く）。キャッシュは `.cloudflare/` に置かれます。
 
 ## テスト
 

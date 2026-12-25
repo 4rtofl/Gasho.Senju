@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Credentials {
-    /// Base URL of the Gasho server, e.g. http://192.168.1.10:7740
+    /// Base URL of the Gasho server, e.g. http://192.168.1.10:7742
     pub server: String,
     pub device_id: String,
     pub token: String,

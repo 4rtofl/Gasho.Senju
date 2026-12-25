@@ -51,7 +51,7 @@ macOS と Linux では、下の「[install.sh で入れる](#installsh-で入れ
 上の「使う前に：Gasho の側」で作ったコードを渡して、GUI の機械のターミナルで流します。
 
 ```sh
-curl -fsSL https://gasho.4rtofl.org/senju/install.sh | sh -s -- --server http://<Gasho サーバー>:7740 --code <コード>
+curl -fsSL https://gasho.4rtofl.org/senju/install.sh | sh -s -- --server http://<Gasho サーバー>:7742 --code <コード>
 ```
 
 install.sh は、最新のリリースのその機械のアーカイブを取り、`manifest.json` と同じ SHA-256 かを確かめて開き、`gasho-senju register` で登録します。登録が通ってから、install.sh を流した利用者が動かしている gasho-senju を止め、新しいものに置き換えます。同じ機械のほかの利用者の gasho-senju は、止めずに動かしておきます。登録が断られたときは、何も変えずに終わります。空きが無いなどで新しいものを置けなかったときは、理由を出して終わり、前の gasho-senju が動き続けます（macOS では、前のアプリを開き直します）。
@@ -66,7 +66,7 @@ install.sh は、最新のリリースのその機械のアーカイブを取り
 - コードを引数に書かずに渡すときは、`--code` のかわりに `GASHO_SENJU_CODE` を `sh` に付けます。install.sh は、コードを `gasho-senju register` だけに渡します
 
   ```sh
-  curl -fsSL https://gasho.4rtofl.org/senju/install.sh | GASHO_SENJU_CODE=<コード> sh -s -- --server http://<Gasho サーバー>:7740
+  curl -fsSL https://gasho.4rtofl.org/senju/install.sh | GASHO_SENJU_CODE=<コード> sh -s -- --server http://<Gasho サーバー>:7742
   ```
 
 - `--server` とコードを省くと、前に登録した gasho-senju（`~/.config/gasho/senju.json`、`GASHO_SENJU_CONFIG`）を、登録はそのままで新しい版に置き換えます。登録が無ければ、何もせずに終わります
@@ -80,7 +80,7 @@ install.sh は、最新のリリースのその機械のアーカイブを取り
 2. ターミナルで、Gasho サーバーに登録します（登録には、macOS の許可は要りません）
 
    ```sh
-   "/Applications/Gasho Senju.app/Contents/MacOS/gasho-senju" register --server http://<Gasho サーバー>:7740 --code <コード>
+   "/Applications/Gasho Senju.app/Contents/MacOS/gasho-senju" register --server http://<Gasho サーバー>:7742 --code <コード>
    ```
 
 3. Finder で `Gasho Senju.app` を開くか、`open -a "Gasho Senju"` で起動します（LaunchServices から開く）。**gasho-daemon からも、ターミナルからも起動しません**（下の「[使い方（macOS）](#使い方macos)」）
@@ -90,7 +90,7 @@ install.sh は、最新のリリースのその機械のアーカイブを取り
 
 1. `gasho-senju-windows-x64.zip` を展開し、`gasho-senju.exe` を、自分だけが書ける場所（例：`%LOCALAPPDATA%\Programs\gasho-senju\`）に置きます。Visual C++ の再頒布可能パッケージは要りません（C のランタイムを中に入れて組んでいる）
 2. `gasho-senju.exe` は、コードの署名をしていません（Gasho.GPUI と同じ）。そのため、初めて開くときに、Microsoft Defender SmartScreen が「Windows によって PC が保護されました」と出すことがあります。出たら「詳細情報」→「実行」で開きます。この注意は、ブラウザーが付けるダウンロードの印（Mark of the Web）があるときに出るので、PowerShell の `Unblock-File <gasho-senju.exe のパス>` で印を外しても出なくなります。どちらも、取ってきたファイルが本物か（上の `gh attestation verify` と `manifest.json` の SHA-256）を確かめてからにします
-3. `gasho-senju.exe` をダブルクリックします。登録のウィンドウが出るので、Gasho サーバーの URL（`http://<Gasho サーバー>:7740`）と、Gasho の「端末」の画面で作った登録のコードを入れて「登録する」を押します。登録できると、通知領域（タスク バーの右下）に常駐して、Gasho サーバーにつながります。**管理者として開きません。** 管理者として（UAC で昇格して）開くと、gasho-senju は理由を窓で出して終わります
+3. `gasho-senju.exe` をダブルクリックします。登録のウィンドウが出るので、Gasho サーバーの URL（`http://<Gasho サーバー>:7742`）と、Gasho の「端末」の画面で作った登録のコードを入れて「登録する」を押します。登録できると、通知領域（タスク バーの右下）に常駐して、Gasho サーバーにつながります。**管理者として開きません。** 管理者として（UAC で昇格して）開くと、gasho-senju は理由を窓で出して終わります
 4. ログオンのたびに動かすには、通知領域の gasho-senju のアイコンのメニューで「ログオン時に起動する」をオンにします（下の「[使い方（Windows）](#使い方windows)」）
 
 ### Linux
@@ -100,7 +100,7 @@ glibc 2.35 以降の x86_64 で動きます（Ubuntu 22.04 で組んでいる）
 ```sh
 mkdir -p ~/.local/bin
 tar -xzf gasho-senju-linux-x64.tar.gz -C ~/.local/bin
-~/.local/bin/gasho-senju register --server http://<Gasho サーバー>:7740 --code <コード>
+~/.local/bin/gasho-senju register --server http://<Gasho サーバー>:7742 --code <コード>
 # デスクトップのセッションの中で動かす（Ctrl+C で終わる）
 ~/.local/bin/gasho-senju run
 ```
@@ -137,7 +137,7 @@ X11 と Wayland のどちらで動くかは、起動したセッションで決�
 
 ```sh
 # Gasho の「端末」の画面で作った登録のコードで、Gasho サーバーに登録する
-gasho-senju register --server http://<Gasho サーバー>:7740 --code <コード>
+gasho-senju register --server http://<Gasho サーバー>:7742 --code <コード>
 # デスクトップの中で動かす（Ctrl+C で終わる）
 gasho-senju run
 ```
@@ -152,7 +152,7 @@ gasho-senju run
 GNOME 45 以降（mutter と xdg-desktop-portal-gnome）と、KDE Plasma 6.1 以降（kwin と xdg-desktop-portal-kde）で動きます。画面は xdg-desktop-portal の ScreenCast と PipeWire で撮り、入力は RemoteDesktop のポータルで送ります。wlroots の系統（Sway など）は、RemoteDesktop のポータルが無いので対象外です（起動すると、理由を出して終わります）。
 
 ```sh
-gasho-senju register --server http://<Gasho サーバー>:7740 --code <コード>
+gasho-senju register --server http://<Gasho サーバー>:7742 --code <コード>
 # デスクトップのセッションの中で動かす（Ctrl+C で終わる）
 gasho-senju run
 ```
@@ -193,7 +193,7 @@ ASCII の字（と改行・タブ）は、キーとして送ります。日本�
 Hyprland（Omarchy 等）の `xdg-desktop-portal-hyprland` には `RemoteDesktop` ポータルが無いので、Hyprland がネイティブに公開している Wayland プロトコル（`zxdg_output_manager_v1`・`zwlr_screencopy_manager_v1`・`zwlr_virtual_pointer_manager_v1`・`zwp_virtual_keyboard_manager_v1`・`ext_data_control_manager_v1` / `zwlr_data_control_manager_v1`）を直接使います。
 
 ```sh
-gasho-senju register --server http://<Gasho サーバー>:7740 --code <コード>
+gasho-senju register --server http://<Gasho サーバー>:7742 --code <コード>
 # Hyprland のセッションの中で動かす（Ctrl+C で終わる）
 gasho-senju run
 ```
@@ -252,7 +252,7 @@ PowerShell などのコンソールから引数を付けて起動すると、今
 
 ```powershell
 # Gasho の「端末」の画面で作った登録のコードで、Gasho サーバーに登録する
-gasho-senju.exe register --server http://<Gasho サーバー>:7740 --code <コード>
+gasho-senju.exe register --server http://<Gasho サーバー>:7742 --code <コード>
 # 動かす（Ctrl+C か、メニューの「gasho-senju を終わる」で終わる）
 gasho-senju.exe run
 gasho-senju.exe version
@@ -293,7 +293,7 @@ macOS 14 以降で動きます（画面は ScreenCaptureKit で撮る）。`Gash
 2. ターミナルで、Gasho の「端末」の画面で作った登録のコードで、Gasho サーバーに登録します（登録には許可は要りません）
 
    ```sh
-   "/Applications/Gasho Senju.app/Contents/MacOS/gasho-senju" register --server http://<Gasho サーバー>:7740 --code <コード>
+   "/Applications/Gasho Senju.app/Contents/MacOS/gasho-senju" register --server http://<Gasho サーバー>:7742 --code <コード>
    ```
 
 3. Finder で `Gasho Senju.app` を開くか、`open -a "Gasho Senju"` で起動します。オプションを渡すときは `open -a "Gasho Senju" --args run --stop-key ctrl+alt+shift+g` のようにします。ログインのたびに動かすには、システム設定の「一般」→「ログイン項目と機能拡張」の「ログイン時に開く」に `Gasho Senju` を足します

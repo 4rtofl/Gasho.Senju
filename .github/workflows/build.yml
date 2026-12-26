@@ -15,8 +15,8 @@
 # It runs on every pull request too: CI (ci.yml) builds on the runner's Ubuntu, and a change that builds there but not
 # with Ubuntu 22.04's glibc and PipeWire 0.3.48's headers would otherwise fail only in a release, which the Worker
 # starts by itself, and no release could be made until it was fixed. The run job then starts the program on the
-# systems the README names, with PipeWire's library alone (no build tools, no PipeWire service): first without it, to
-# see the loader's error the README quotes, then with the package the README says.
+# systems docs/usage.md names, with PipeWire's library alone (no build tools, no PipeWire service): first without it, to
+# see the loader's error docs/usage.md quotes, then with the package it says.
 #
 # No Swatinem/rust-cache: a release's build is built from nothing, as here.
 name: Build
@@ -82,7 +82,7 @@ jobs:
           name: build-linux-x64
           path: bin
       - run: chmod +x bin/gasho-senju
-      # Without PipeWire's library, the loader stops it before it starts (README.md「Linux」).
+      # Without PipeWire's library, the loader stops it before it starts (docs/usage.md「Linux」).
       - name: without libpipewire
         shell: bash
         run: |

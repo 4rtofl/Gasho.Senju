@@ -6,7 +6,7 @@ SPDX-License-Identifier: MPL-2.0
 
 # gasho-senju-install
 
-`https://gasho.4rtofl.org/senju/` から gasho-senju のリリースを返す Cloudflare Worker（[4rtofl/Gasho.Epic#1117](https://github.com/4rtofl/Gasho.Epic/issues/1117)）。4rtofl/Gasho.Hub の `infra/install`（`/hub/` を返す `gasho-hub-install`）と同じ形です。ファイルの本体は、このリポジトリの GitHub Releases（tag は `senju-v<版>`。README の「リリース」）に置き、この Worker が返します。install.sh とインストーラーには、この URL だけを教えます。置き場を変えるときは、この Worker（`cloudflare.config.ts` の `env.RELEASES` と `src/install.ts`）だけを直します。
+`https://gasho.4rtofl.org/senju/` から gasho-senju のリリースを返す Cloudflare Worker（[4rtofl/Gasho.Epic#1117](https://github.com/4rtofl/Gasho.Epic/issues/1117)）。4rtofl/Gasho.Hub の `infra/install`（`/hub/` を返す `gasho-hub-install`）と同じ形です。ファイルの本体は、このリポジトリの GitHub Releases（tag は `senju-v<版>`。[docs/release.md](../../docs/release.md)）に置き、この Worker が返します。install.sh とインストーラーには、この URL だけを教えます。置き場を変えるときは、この Worker（`cloudflare.config.ts` の `env.RELEASES` と `src/install.ts`）だけを直します。
 
 | パス | 返すもの |
 |---|---|

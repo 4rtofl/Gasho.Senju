@@ -21,7 +21,7 @@
 #     as it starts: build.yml's run job starts it on Ubuntu 22.04 with PipeWire 0.3.48, and on machines with 1.x)
 #   - until when: until the crate libspa builds with PipeWire 0.3.48's headers again (its features leave out what is
 #     newer), or until the releases leave Ubuntu 22.04 (then build on Ubuntu 24.04 or Debian 13 as it is). Remove this
-#     part then, and README.md's and CONTRIBUTING.md's lines on it
+#     part then, and docs/release.md's and CONTRIBUTING.md's lines on it
 set -eu
 export DEBIAN_FRONTEND=noninteractive
 apt-get update

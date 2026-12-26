@@ -11,11 +11,15 @@
 # a container (wayland/tests/Dockerfile and desktop.sh): GNOME's and KDE's, each a check (senju/tests/wayland.rs). The
 # design in .ael/ is checked against the code by AEL (ael).
 #
+# A draft pull request does not run macOS's job: it runs when the draft is marked ready (ready_for_review), with no new
+# push (4rtofl/Gasho.Epic#1435).
+#
 # The jobs keep their target/ with Swatinem/rust-cache: only a run on main saves it, and a pull request reads main's.
 name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
 
@@ -278,8 +282,13 @@ jobs:
   # macOS's lints and tests in one job: macOS runners are few and shared by every repository of the account, so a run
   # waits for one only once (4rtofl/Gasho.Epic#1165). The tests come first; clippy and the scripts' syntax run after
   # them even when they fail, as when each was a job of its own, and each fails as a step of its own.
+  #
+  # Not on a draft pull request (4rtofl/Gasho.Epic#1435). GitHub counts a skipped job as a success of the check of its
+  # name, so there it has another name: darwin-arm64 is on a commit only when the job ran. (GitHub does not evaluate the
+  # name of a skipped job: the check of a draft is named by the text of the expression below.)
   darwin:
-    name: darwin-arm64
+    name: ${{ github.event.pull_request.draft && 'darwin (skipped on a draft)' || 'darwin-arm64' }}
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: macos-15
     steps:
       - id: checkout

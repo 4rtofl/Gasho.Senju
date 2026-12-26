@@ -24,3 +24,23 @@ path = [
 ]
 SPDX-FileCopyrightText = "2026 The AEL authors (https://github.com/0xff-ai/ael)"
 SPDX-License-Identifier = "Apache-2.0"
+
+# The logo of the READMEs: Twemoji's 🙏, changed.
+[[annotations]]
+path = "assets/readme/logo.svg"
+precedence = "override"
+SPDX-FileCopyrightText = "2019 Twitter, Inc and other contributors"
+SPDX-License-Identifier = "CC-BY-4.0"
+
+# The pictures at the top of the READMEs: a drawing of screen control with a made-up app, which has the logo above in it.
+[[annotations]]
+path = [
+  "assets/readme/hero-ja.webp",
+  "assets/readme/hero-en.webp",
+]
+precedence = "override"
+SPDX-FileCopyrightText = [
+  "2026 4rtofl",
+  "2019 Twitter, Inc and other contributors",
+]
+SPDX-License-Identifier = "MPL-2.0 AND CC-BY-4.0"

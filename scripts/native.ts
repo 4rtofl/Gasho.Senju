@@ -76,7 +76,7 @@ export const LINUX_LIBRARIES = [
   "librt.so.1",
   "libutil.so.1",
 ];
-/** The secrets a release of macOS needs: Developer ID's certificate and Apple's notary service (README.md「リリース」). */
+/** The secrets a release of macOS needs: Developer ID's certificate and Apple's notary service (docs/release.md「macOS の署名と公証の secret」). */
 export const MAC_RELEASE_SECRETS = [
   "APPLE_DEVELOPER_ID_P12",
   "APPLE_DEVELOPER_ID_PASSWORD",
@@ -120,7 +120,7 @@ export function macSigning(env: NodeJS.ProcessEnv): MacSigning {
   const missing = MAC_RELEASE_SECRETS.filter((name) => !env[name]?.trim());
   if (missing.length > 0) {
     throw new Error(
-      `a release of macOS is signed with Developer ID and notarized, and the Actions secrets ${missing.join(", ")} are not set: nothing is released (README.md「リリース」)`,
+      `a release of macOS is signed with Developer ID and notarized, and the Actions secrets ${missing.join(", ")} are not set: nothing is released (docs/release.md「macOS の署名と公証の secret」)`,
     );
   }
   return { release: true };

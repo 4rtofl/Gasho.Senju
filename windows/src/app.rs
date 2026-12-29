@@ -7,10 +7,11 @@
 //! registration; the start at logon (HKCU's Run, which needs no administrator); and the windows that tell the person
 //! what went wrong, register it, and choose its stop key.
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
-    LPARAM, WIN32_ERROR, WPARAM,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GENERIC_READ, GENERIC_WRITE,
+    GetLastError, HANDLE, LPARAM, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -139,6 +140,26 @@ pub fn single(instance: &str) -> Single {
         Ok(_) => Ok(last == ERROR_ALREADY_EXISTS),
         Err(e) => Err(WIN32_ERROR::from_error(&e).unwrap_or(last)),
     })
+}
+
+/// As [`single`], for a gasho-senju that an update started in place of the one that ran (4rtofl/Gasho.Epic#1979): that
+/// one ends once it has started this one, so this one waits up to `within` for its mutex to go.
+pub fn single_within(instance: &str, within: Duration) -> Single {
+    let name = wide(&format!("Global\\GashoSenju-{instance}"));
+    let end = Instant::now() + within;
+    loop {
+        let made = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) };
+        let last = unsafe { GetLastError() };
+        match made {
+            Ok(h) if last == ERROR_ALREADY_EXISTS && Instant::now() < end => {
+                // Not kept: held here, the mutex would stay after the one before ended.
+                let _ = unsafe { CloseHandle(h) };
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Ok(_) => return single_of(Ok(last == ERROR_ALREADY_EXISTS)),
+            Err(e) => return single_of(Err(WIN32_ERROR::from_error(&e).unwrap_or(last))),
+        }
+    }
 }
 
 /// Has the gasho-senju that runs for `instance` tell the person it does: whether it was found (it may still be

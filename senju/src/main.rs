@@ -21,6 +21,8 @@ use gasho_senju_core::record::{self, Record};
 use gasho_senju_core::senju::Options;
 #[cfg(not(windows))]
 use gasho_senju_core::senju::Senju;
+#[cfg(not(windows))]
+use gasho_senju_core::update::Updater;
 
 #[cfg(windows)]
 mod tray;
@@ -55,6 +57,10 @@ does not tell gasho-senju of the person's touch: the desktop asks the person the
 and use the screen, and shows that it is shared. The stop key is asked of the desktop (its GlobalShortcuts portal:
 GNOME 48 and later, KDE Plasma 6), which may ask the person and let them choose other keys; ending the sharing stops
 gasho-senju too, and is the only way without that portal.
+
+Gasho updates gasho-senju from its devices screen: gasho-senju downloads the version from GASHO_SENJU_RELEASES
+(https://gasho.4rtofl.org/senju), checks its SHA-256, puts it in its place and starts again, where it may write to the
+folder it is in.
 
 Files: GASHO_SENJU_CONFIG (~/.config/gasho/senju.json; %APPDATA%\\gasho\\senju.json on Windows) keeps the
 registration, GASHO_SENJU_LOG ($XDG_STATE_HOME/gasho/senju.jsonl; %LOCALAPPDATA%\\gasho\\senju.jsonl on Windows) the
@@ -318,6 +324,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         None => Record::none(),
     };
     let senju = start(&a, record)?;
+    // Whether Gasho can update it where it is installed, and the arguments it starts again with.
+    let update = Updater::here();
+    let again: Vec<String> = std::env::args().skip(1).collect();
     eprintln!(
         "gasho-senju {} for \"{}\" ({}), the Gasho server at {}",
         gasho_senju_core::VERSION,
@@ -327,7 +336,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     );
     #[cfg(target_os = "macos")]
     gasho_senju_macos::app::run(move || {
-        serve(senju, credentials, file).map_err(|e| {
+        serve(senju, credentials, file, update, again).map_err(|e| {
             if let Some((title, text)) = e.window(stderr_is_nowhere()) {
                 gasho_senju_macos::app::alert(title, text);
             }
@@ -335,7 +344,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         })
     });
     #[cfg(not(target_os = "macos"))]
-    serve(senju, credentials, file)
+    serve(senju, credentials, file, update, again)
         .map(|_| ExitCode::SUCCESS)
         .map_err(|e| e.error)
 }
@@ -362,6 +371,10 @@ impl From<End> for Ended {
                 text: "同じ登録の gasho-senju が、ほかの所でつながりました。どちらか 1 つだけを動かしてください。"
                     .into(),
             },
+            End::Updated(version) => Ended {
+                error: format!("gasho-senju {version} took this one's place"),
+                text: format!("gasho-senju を {version} に更新しました。"),
+            },
         }
     }
 }
@@ -375,9 +388,16 @@ impl Ended {
     }
 }
 
-/// Stays connected to the Gasho server until stopped (Ctrl+C).
+/// Stays connected to the Gasho server until stopped (Ctrl+C), or until an update from Gasho put a newer gasho-senju in
+/// this one's place: that one is started with `again`, this one's arguments, and this one ends.
 #[cfg(not(windows))]
-fn serve(senju: Arc<Senju>, credentials: Credentials, file: std::path::PathBuf) -> Result<(), Ended> {
+fn serve(
+    senju: Arc<Senju>,
+    credentials: Credentials,
+    file: std::path::PathBuf,
+    update: Arc<Updater>,
+    again: Vec<String>,
+) -> Result<(), Ended> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -387,14 +407,25 @@ fn serve(senju: Arc<Senju>, credentials: Credentials, file: std::path::PathBuf) 
             text: e.to_string(),
         })?;
     rt.block_on(async move {
-        let connect = Connect {
-            credentials,
-            file: Some(file),
-            backoff: Backoff::default(),
-        };
-        tokio::select! {
-            end = hub::run(senju, connect) => Err(end.into()),
-            _ = tokio::signal::ctrl_c() => Ok(()),
+        loop {
+            let connect = Connect {
+                credentials: credentials.clone(),
+                file: Some(file.clone()),
+                backoff: Backoff::default(),
+                update: Some(update.clone()),
+            };
+            let end = tokio::select! {
+                end = hub::run(senju.clone(), connect) => end,
+                _ = tokio::signal::ctrl_c() => return Ok(()),
+            };
+            match end {
+                End::Updated(version) => match update.restart(&again) {
+                    Ok(()) => return Ok(()),
+                    // The new one is in its place, but this one goes on until it is started by hand.
+                    Err(why) => update.fail(&version, &why),
+                },
+                end => return Err(end.into()),
+            }
         }
     })
 }

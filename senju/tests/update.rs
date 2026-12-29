@@ -27,7 +27,9 @@ use gasho_senju_testhub::manifest;
 use gasho_senju_testhub::{Answer, CODE, DEVICE_ID, NEWER, Releases, TestHub, release};
 use serde_json::{Value, json};
 
-/// The stand-in of a newer gasho-senju, built beside gasho-senju (cargo build --all-targets).
+/// The stand-in of a newer gasho-senju, built beside gasho-senju (cargo build --all-targets). On macOS, it is in the
+/// archives macos/ci/prepare-test.sh makes.
+#[cfg(not(target_os = "macos"))]
 fn newer() -> PathBuf {
     let path = Path::new(env!("CARGO_BIN_EXE_gasho-senju"))
         .with_file_name(format!("gasho-senju-newer{}", std::env::consts::EXE_SUFFIX));

@@ -183,6 +183,7 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
                 return;
             };
             let (conn, id, ..) = &request;
+            // A command of a connection that dropped is neither done nor answered on the next one.
             if now.load(Ordering::SeqCst) != *conn {
                 worker.record().event("dropped", Some(id));
                 continue;

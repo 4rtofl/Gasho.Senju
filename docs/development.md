@@ -45,3 +45,15 @@ macos/scripts/notarize.sh "dist/Gasho Senju.app" dist/gasho-senju-macos.zip   # 
 - `senju/`：実行ファイル `gasho-senju`
 - `testhub/`：試験のための仮の Gasho サーバー
 - `scripts/`：リリースの組み立て・詰め・公開（Node.js）
+
+## 部品の境界
+
+crate のあいだの依存は、次の向きに保ちます。機械では確かめていないので、レビューで見ます。
+
+- **`core/` は、デスクトップの部品（`x11/`・`wayland/`・`windows/`・`macos/`）を使わない**：部品は `core/` の `Platform` の trait を実装するだけにし、どの部品を使うかは `senju/` が選んで渡します。止めるスイッチ、「人の操作が要る」の状態、座標の換算、記録を 1 か所に置くと、デスクトップを足しても、断る・止まるの決まりが揃います。デスクトップごとにリポジトリを分けないのも、Gasho サーバーとのつなぎと止めるスイッチを、それぞれに写さないためです
+- **Gasho サーバーにつなぐのは `core/` だけにする**：WebSocket（`tokio-tungstenite`）と HTTP（`ureq`）の crate を、部品と `senju/` では使いません。命令の入口が 1 つなら、止めるスイッチと「人の操作が要る」の状態を確かめずに命令をする道ができません。部品は、protocol の型を `gasho_senju_core::protocol` から読みます
+- **手元に口を開けない**：命令は、登録した Gasho サーバーへ外向きにつないだ口からだけ受けます。`TcpListener` などで待ち受けないことを確かめる試験はありません
+- **`testhub/` は試験だけが使う**：`Cargo.toml` では `dev-dependencies` にだけ置きます。仮の Gasho サーバーは、登録の答えを試験の都合で返すので、本体から使えると、本物の確かめを通らない登録や命令が入り得ます
+- **protocol の型は、このリポジトリに写さない**：`Cargo.toml` の `gasho-protocol` の `rev` で取ります。写すと、Gasho サーバー・gasho-daemon・gasho-senju で形がずれ、命令や答えが読めなくなります
+
+部品が OS の許可の問いやロック画面を越えないこと（[使い方](usage.md)）のうち、macOS の TCC と、Windows の UAC・ロック画面は、CI では確かめきれないので、実機で確かめます。

@@ -33,7 +33,6 @@ main のルールセットは、PR に次のチェックを求めます。すべ
 - `build (linux-x64)`（`build.yml`。すべての PR で、linux-x64 をリリースと同じ形で組む。下の「バイナリを受け取る」）
 - `run (linux-x64, <image>)`（`build.yml`。組んだものを、Ubuntu 22.04・24.04、Debian 12・13、Fedora、Arch Linux のコンテナーで、PipeWire のライブラリだけを入れて起動する）
 - `native (darwin-arm64)`・`native (linux-x64)`・`native (windows-x64)`・`pack`（`release.yml` の試し。`release.yml`・`scripts/`・`macos/scripts/` を変えた PR だけ。下の「リリース」）
-- `ael`（`ci.yml`。`.ael/` の設計とコードを AEL で突き合わせる。下の「AEL」。必須にするかは、2 週の様子見のあとに別の Issue で決める。[4rtofl/Gasho.Epic#1200](https://github.com/4rtofl/Gasho.Epic/issues/1200)）
 
 必須のチェックや、下の「手元で確かめる」のコマンドを変えたときは、このファイルを同じ PR で直します。[Gasho.Epic の CONTRIBUTING.md](https://github.com/4rtofl/Gasho.Epic/blob/main/CONTRIBUTING.md) の必須のチェックの表も、同じ親の Issue の中で直します（[この決まりを変えるとき](https://github.com/4rtofl/Gasho.Epic/blob/main/CONTRIBUTING.md#この決まりを変えるとき)）。
 
@@ -194,48 +193,6 @@ Gasho からの更新（[docs/usage.md の「Gasho から更新する」](docs/u
 - `senju/tests/update.rs` は、OS ごとの入れ方のまま、本物の gasho-senju を置き換えて動かし直す所までを確かめます。Linux は X11 の試験と同じ画面（`GASHO_SENJU_TEST_DISPLAY`）、Windows は `GASHO_SENJU_TEST_WINDOWS=1`、macOS は `macos/ci/prepare-test.sh` の出す `GASHO_SENJU_MACOS_APP`・`GASHO_SENJU_MACOS_NEWER`・`GASHO_SENJU_MACOS_NEWER_OTHER` があるときだけ動きます。CI の `test (linux-x64)`・`test (windows-x64)`・`darwin-arm64` が流します
 
 新しいバージョンは、代わりのプログラム（`testhub/src/bin/gasho-senju-newer.rs`。`cargo build --all-targets` が `target/debug/` に作る）です。`version` に `gasho-senju 9.9.9` と答え、起動されると、引き継いだ登録で 9.9.9 として `hello` を送り、起動のされ方（引数）を知らせます。macOS では、`prepare-test.sh` がこれを `Gasho Senju.app` にして、試験のアプリと同じ証明書で署名した zip と、その場で作った別の証明書で署名した zip を作ります。別の証明書のものは、置き換えられないことを確かめるために使います。
-
-## AEL
-
-`.ael/` には、gasho-senju の設計を [AEL](https://ael.sh/docs/)（Agentic Engineering Language。[0xff-ai/ael](https://github.com/0xff-ai/ael) の v0.3.0）の KCL で書いています（[4rtofl/Gasho.Epic#1200](https://github.com/4rtofl/Gasho.Epic/issues/1200)）。主なコンポーネントとその持ち主のファイル（`impl.Bind` の `owns`）、禁じる依存（`forbids`）とその理由の Decision、守っている不変条件と、それを確かめる試験（`verified_by`）です。CI の `ael` の job が、`ael check` で、構文木からコードと突き合わせます。禁じた依存を破る `use` を足すと、理由の Decision を添えて落ちます。
-
-- `.ael/system.k`：コンポーネントと持ち主、禁じる依存。`.ael/intent.k`：要求と不変条件、試験との結び。`.ael/reasoning.k`：Decision と Assumption。`.ael/kcl.mod`：AEL の KCL の package。`.ael/ael.pins`：結んだ記号と試験のハッシュ（`ael pin` が作る。手で書かない）
-- ワークスペースの crate には、その crate のコンポーネントの子に、package 名で import されるときの外のコンポーネント（`core_crate` など）を置いています。AEL v0.3.0 が crate の名前をディレクトリ名から引くためです（`.ael/reasoning.k` の `crate_alias_components`）
-
-### `.ael/` を変える PR
-
-- `.ael/` の下を変える sub PR は、親の `bump:*` によらず、人のレビュー（CODEOWNERS の `*` の行の人の Approve）に回ります。決まりは [Gasho.Epic の CONTRIBUTING.md](https://github.com/4rtofl/Gasho.Epic/blob/main/CONTRIBUTING.md) にあります
-- CI の `ael` の job は、PR の `.ael/` の変更を受け入れた形（`ael check --allow-spec-edit`）で、コードと合わせて確かめます。受け入れるかを決めるのは、この job でなく、Epic の PR の人のレビューです
-- コードを仕様に合わせられないときは、仕様を曲げて合わせません。`impl.Gap` か Decision に書き、PR の本文で知らせます
-
-### エージェントが触る前に
-
-エージェントは、コードや `.ael/` に触る前に、AEL のスキルの ael-understand（`.claude/skills/ael-understand/SKILL.md`・`.agents/skills/ael-understand/SKILL.md`）に従って、触るファイルの持ち主、禁じる依存、結んだ試験、関わる Decision を `.ael/*.k` で読みます。コードを変えるときは ael-code、`.ael/` を直すときは ael-edit、新しく書くときは ael-init に従います。4 つのスキルは、0xff-ai/ael の v0.3.0 の `skills/` を変えずに写したもので、Apache-2.0 です（`REUSE.toml`）。版を上げるときは、写し直します。
-
-### 手元では `ael` を動かさない
-
-手元の機械には `ael` を入れず、動かしません（入れるかは利用者が決めます）。スキルが `ael map`・`ael contract`・`ael check` を求めるところは、`.ael/*.k` を読み、CI の `ael` の job の結果で確かめます。落ちたら、次で読んで直します。
-
-```sh
-gh pr checks <PR の番号> -R 4rtofl/Gasho.Senju
-gh run view <run の ID> -R 4rtofl/Gasho.Senju --log-failed
-```
-
-`ael` の job は、v0.3.0 のリリースの `ael-x86_64-unknown-linux-gnu.tar.gz` を落とし、リリースの `SHA256SUMS` と合うときだけ使います。合わなければ落ちます。版は `ci.yml` の `AEL_VERSION` の 1 か所です。PR では `ael check --allow-spec-edit --incremental --base HEAD^1 --strict` と `ael diff --base HEAD^1 --fail-on-breaking HEAD` を、main の push では `ael check --strict` を流します。PR で比べる相手の `HEAD^1` は、checkout したマージのコミットの 1 つめの親で、そのマージを作ったときの base です。CI を待つあいだに base が進んでも、比べる相手は変わりません（[4rtofl/Gasho.Epic#1456](https://github.com/4rtofl/Gasho.Epic/issues/1456)）。
-
-### pin のファイルを受け取る
-
-`code`・`verified_by` で結んだ記号や試験を変えると、`.ael/ael.pins` を作り直す必要があります（無い・古いと、`ael check --strict` が `pin/needs-update` か `drift/*` で落ちます）。pin のハッシュは `ael pin` でしか作れないので、`ael` の job が最後に（check が落ちても）`ael pin` を流し、作り直した `.ael/ael.pins` を Artifact `ael-pins` に上げます。
-
-```sh
-# .ael/ に直に落とすと、ael.pins があるとき file exists で落ちるので、一時のフォルダーに落とす
-pins=$(mktemp -d)
-gh run download <run の ID> -R 4rtofl/Gasho.Senju -n ael-pins -D "$pins"
-git diff --no-index .ael/ael.pins "$pins/ael.pins"   # 結び先が意図どおりかを読む
-cp "$pins/ael.pins" .ael/ael.pins
-```
-
-届いたものと手元の差分を読み、変わった記号と試験が、変えたつもりのものだけかを確かめてからコミットします。試験の中身を弱めて pin を合わせることはしません（ael-edit の「Verify and pin」）。
 
 ## リリース
 

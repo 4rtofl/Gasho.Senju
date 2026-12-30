@@ -5,12 +5,14 @@
 //! The connection to the Gasho server, as gasho-daemon keeps its own (its hub_client.rs): a WebSocket to `/ws/senju`
 //! opened with the device's token (hello), its state once welcomed (status, and again whenever it changes), the
 //! commands done one at a time (screen.request -> screen.result), and connecting again with backoff when it drops or
-//! falls silent.
+//! falls silent. An `update` has it put a newer version of itself in its place (update.rs): it answers whether it took
+//! it (update.result), tells its steps in `status`, answers the commands it still has, and ends for whoever runs it to
+//! start the new one.
 //! When the URL opens no WebSocket, `/.well-known/gasho-hub` says where the Gasho server went: gasho-senju goes there by
 //! itself on the same host only, and never from https to http; else it tells the person to register it again.
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use futures_util::{Sink, SinkExt, StreamExt};
@@ -26,6 +28,7 @@ use crate::credentials::{self, Credentials, Undiscovered};
 use crate::message::{self, Incoming};
 use crate::seen::View;
 use crate::senju::Senju;
+use crate::update::{Ready, Updater};
 
 /// The Gasho server does not know the registration, or revoked it: register again.
 pub const CLOSE_INVALID_CREDENTIALS: u16 = 4001;
@@ -41,6 +44,8 @@ const WELCOME_WITHIN: Duration = Duration::from_secs(30);
 const SILENT_FOR: Duration = Duration::from_secs(90);
 /// How often the desktop is asked whether it still waits for the person.
 const ASK_AGAIN: Duration = Duration::from_secs(2);
+/// How long an update that is ready waits for the commands under way to be answered, before gasho-senju starts again.
+const RESTART_WITHIN: Duration = Duration::from_secs(30);
 
 /// Why gasho-senju stopped connecting.
 #[derive(Debug, PartialEq, Eq)]
@@ -49,6 +54,8 @@ pub enum End {
     Rejected(String),
     /// Another gasho-senju with this registration connected (4002): connecting again would only push it out.
     Replaced(String),
+    /// An update put this version in gasho-senju's place: whoever runs it starts it again (`Updater::restart`).
+    Updated(String),
 }
 
 /// How long to wait before connecting again.
@@ -77,6 +84,9 @@ pub struct Connect {
     /// Where the registration is kept: told the Gasho server's new URL when it moved.
     pub file: Option<PathBuf>,
     pub backoff: Backoff,
+    /// The updates from Gasho, where gasho-senju takes them: `status` tells of them (`update`). Without it, an
+    /// `update` is refused.
+    pub update: Option<Arc<Updater>>,
 }
 
 /// When a command came, by two clocks: on Linux and macOS, `Instant` stands still while the machine sleeps.
@@ -113,6 +123,21 @@ fn do_request(senju: &Senju, (conn, request_id, session, command, came): Request
     (conn, m, answer.view)
 }
 
+/// The answer to a command that came, or was still waiting, while an update starts gasho-senju again.
+fn restarting(request_id: String) -> SenjuToHub {
+    SenjuToHub::ScreenResult {
+        request_id,
+        result: ScreenResult {
+            image: None,
+            text: None,
+            refused: Some(ScreenRefusal {
+                kind: ScreenRefusalKind::Failed,
+                reason: "gasho-senju を新しいバージョンに更新して、動かし直しています。この命令は行っていません。少し待って、画面を撮り直してから、もう一度送ってください。".into(),
+            }),
+        },
+    }
+}
+
 fn text(m: &SenjuToHub) -> String {
     serde_json::to_string(m).expect("a message is JSON")
 }
@@ -130,11 +155,16 @@ async fn send(to: &mut (impl Sink<Message> + Unpin), m: String, by: Instant) -> 
 pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
     let (requests, mut queued) = mpsc::unbounded_channel::<Request>();
     let (answers, mut answered) = mpsc::unbounded_channel::<Reply>();
+    // What an update downloaded and checked (None: it failed, and `status` tells why).
+    let (installs, mut installed) = mpsc::unbounded_channel::<Option<Ready>>();
+    // An update starts gasho-senju again: the commands still waiting are answered, not done.
+    let turned_away = Arc::new(AtomicBool::new(false));
     // The connection now: a command that came on one before is not done (the Gasho server gave up on it).
     let current = Arc::new(AtomicU64::new(0));
     // The commands are done one at a time, in the order they came: the screen is one.
     let worker = senju.clone();
     let now = current.clone();
+    let turning_away = turned_away.clone();
     let doing = tokio::spawn(async move {
         loop {
             let request = tokio::select! {
@@ -157,6 +187,12 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
                 worker.record().event("dropped", Some(id));
                 continue;
             }
+            if turning_away.load(Ordering::SeqCst) {
+                let (conn, request_id, ..) = request;
+                worker.record().event("not done for the update", Some(&request_id));
+                let _ = answers.send((conn, restarting(request_id), None));
+                continue;
+            }
             let s = worker.clone();
             match tokio::task::spawn_blocking(move || do_request(&s, request)).await {
                 Ok(reply) => {
@@ -171,7 +207,11 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
         credentials: creds,
         file,
         backoff: wait,
+        update,
     } = c;
+    let status = || text(&senju.status_with(update.as_ref().map(|u| u.info())));
+    // The update that is ready, and by when gasho-senju starts again with it.
+    let mut pending: Option<(Ready, Instant)> = None;
     let mut server = creds.server.clone();
     let mut url = match credentials::senju_url(&server) {
         Ok(u) => u,
@@ -211,8 +251,14 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
                 let (mut write, mut read) = ws.split();
                 let mut changes = senju.watch();
                 let mut close: Option<(u16, String)> = None;
+                // The commands of this connection that are not answered yet.
+                let mut outstanding = 0usize;
                 if send(&mut write, hello.clone(), gone_at).await {
                     loop {
+                        let restart_by = pending.as_ref().map(|(_, by)| *by);
+                        if restart_by.is_some() && outstanding == 0 {
+                            break;
+                        }
                         tokio::select! {
                             frame = timeout_at(gone_at, read.next()) => {
                                 let Ok(frame) = frame else { break };
@@ -246,13 +292,61 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
                                             changes.mark_unchanged();
                                             // Answers of a connection before belong to requests the Gasho server gave up.
                                             while answered.try_recv().is_ok() {}
-                                            if !send(&mut write, text(&senju.status()), gone_at).await {
+                                            if !send(&mut write, status(), gone_at).await {
                                                 break;
                                             }
                                         }
                                         Incoming::Message(HubToSenju::ScreenRequest { request_id, session, command }) => {
-                                            if ready {
+                                            if !ready {
+                                                continue;
+                                            }
+                                            if pending.is_some() {
+                                                senju.record().event("not done for the update", Some(&request_id));
+                                                if !send(&mut write, text(&restarting(request_id)), gone_at).await {
+                                                    break;
+                                                }
+                                            } else {
+                                                outstanding += 1;
                                                 let _ = requests.send((conn, request_id, session, command, Came::now()));
+                                            }
+                                        }
+                                        Incoming::Message(HubToSenju::Update { request_id, version }) => {
+                                            if !ready {
+                                                continue;
+                                            }
+                                            let begun = match &update {
+                                                Some(u) => u.begin(&version),
+                                                None => Err("この gasho-senju は、Gasho からは更新できません。".to_string()),
+                                            };
+                                            let error = begun.err();
+                                            log(&match &error {
+                                                None => format!("updating to {version}"),
+                                                Some(why) => format!("the update to {version} was refused: {why}"),
+                                            });
+                                            senju.record().event(
+                                                if error.is_none() { "update" } else { "update refused" },
+                                                Some(&version),
+                                            );
+                                            // As it is taken: the step it starts with, whatever comes of it meanwhile.
+                                            let taken = status();
+                                            // Under way from here, whether or not the Gasho server hears of it.
+                                            if error.is_none()
+                                                && let Some(u) = update.clone()
+                                            {
+                                                let done = installs.clone();
+                                                tokio::task::spawn_blocking(move || {
+                                                    let _ = done.send(u.install(&version));
+                                                });
+                                            }
+                                            let m = SenjuToHub::UpdateResult {
+                                                request_id,
+                                                ok: error.is_none(),
+                                                error,
+                                            };
+                                            if !send(&mut write, text(&m), gone_at).await
+                                                || !send(&mut write, taken, gone_at).await
+                                            {
+                                                break;
                                             }
                                         }
                                         Incoming::Message(HubToSenju::Unrecognized) => {}
@@ -274,6 +368,17 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
                                                 break;
                                             }
                                         }
+                                        Incoming::UnreadableUpdate { request_id, why } => {
+                                            log(&format!("could not read update {request_id}: {why}"));
+                                            let m = SenjuToHub::UpdateResult {
+                                                request_id,
+                                                ok: false,
+                                                error: Some("この更新の命令は、このバージョンの gasho-senju には読めませんでした（知らない欄があります）。".into()),
+                                            };
+                                            if !send(&mut write, text(&m), gone_at).await {
+                                                break;
+                                            }
+                                        }
                                         Incoming::Dropped(why) => log(&format!("dropped a message: {why}")),
                                     },
                                     Some(Ok(Message::Close(frame))) => {
@@ -286,6 +391,7 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
                             }
                             Some((from, m, view)) = answered.recv(), if ready => {
                                 if from == conn {
+                                    outstanding = outstanding.saturating_sub(1);
                                     if !send(&mut write, text(&m), gone_at).await {
                                         break;
                                     }
@@ -294,10 +400,24 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
                             }
                             Ok(()) = changes.changed(), if ready => {
                                 changes.mark_unchanged();
-                                if !send(&mut write, text(&senju.status()), gone_at).await {
+                                if !send(&mut write, status(), gone_at).await {
                                     break;
                                 }
                             }
+                            Some(got) = installed.recv(), if ready && pending.is_none() => {
+                                if let Some(release) = got {
+                                    if let Some(u) = &update {
+                                        u.restarting(&release.version);
+                                    }
+                                    turned_away.store(true, Ordering::SeqCst);
+                                    pending = Some((release, Instant::now() + RESTART_WITHIN));
+                                }
+                                if !send(&mut write, status(), gone_at).await {
+                                    break;
+                                }
+                            }
+                            // A command that never answers does not keep the update waiting.
+                            () = tokio::time::sleep_until(restart_by.unwrap_or(gone_at)), if restart_by.is_some() => break,
                         }
                     }
                 }
@@ -308,6 +428,31 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
         // Nothing it was sent is done any more.
         current.store(0, Ordering::SeqCst);
         senju.set_connected(false);
+        // The update that is ready takes this one's place, now that nothing waits for an answer here.
+        if let (Some((release, _)), Some(u)) = (pending.take(), update.clone()) {
+            let version = release.version.clone();
+            let putting = u.clone();
+            let put = tokio::task::spawn_blocking(move || putting.put(&release))
+                .await
+                .unwrap_or_else(|e| {
+                    let why = e.to_string();
+                    u.fail(&version, &why);
+                    Err(why)
+                });
+            match put {
+                Ok(()) => {
+                    log(&format!("gasho-senju {version} is in its place: starting again"));
+                    senju.record().event("updated", Some(&version));
+                    doing.abort();
+                    return End::Updated(version);
+                }
+                Err(why) => {
+                    senju.record().event("update failed", Some(&why));
+                    turned_away.store(false, Ordering::SeqCst);
+                    continue;
+                }
+            }
+        }
         let (code, reason) = close.unwrap_or_else(|| {
             let silent = ready && Instant::now() >= gone_at;
             let why = silent.then(|| format!("nothing came for {} s", SILENT_FOR.as_secs()));

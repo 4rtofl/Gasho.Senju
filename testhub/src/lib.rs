@@ -6,6 +6,11 @@
 //! (`kind: "senju"` only) and answers a device's id and token, `/.well-known/gasho-hub` answers what the test says, and
 //! `/ws/senju` takes a gasho-senju's WebSocket. Each connection is answered in turn as the test says: welcomed (and
 //! handed to the test, which sends commands and reads what comes back), or closed with a code.
+//!
+//! For the updates (4rtofl/Gasho.Epic#1979), it has a fake place of gasho-senju's releases too ([`Releases`]: the
+//! `manifest.json` and the archives of each version, as gasho.4rtofl.org/senju answers them), the archives as
+//! scripts/pack.ts makes them ([`tar_gz`], [`zip`]), and a stand-in of a newer gasho-senju (the program
+//! gasho-senju-newer, of version [`NEWER`]).
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,6 +27,8 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 pub const CODE: &str = "ABCD-1234";
 pub const DEVICE_ID: &str = "senju-1";
 pub const TOKEN: &str = "token-of-senju-1";
+/// The version the stand-in of a newer gasho-senju (gasho-senju-newer) says it is.
+pub const NEWER: &str = "9.9.9";
 
 /// How a connection is answered: after its hello, but for one that is not opened.
 #[derive(Clone, Debug)]
@@ -77,7 +84,11 @@ async fn head(s: &mut TcpStream) -> Option<(String, String)> {
     None
 }
 
-async fn respond(mut s: TcpStream, status: &str, body: &str) {
+async fn respond(s: TcpStream, status: &str, body: &str) {
+    respond_with(s, status, "application/json", body.as_bytes()).await;
+}
+
+async fn respond_with(mut s: TcpStream, status: &str, kind: &str, body: &[u8]) {
     // The request, to its end (headers and a body as long as it says).
     let mut req = Vec::new();
     let mut buf = [0u8; 4096];
@@ -98,11 +109,14 @@ async fn respond(mut s: TcpStream, status: &str, body: &str) {
             Ok(n) => req.extend_from_slice(&buf[..n]),
         }
     }
-    let res = format!(
-        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+    let head = format!(
+        "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
         body.len()
     );
-    let _ = s.write_all(res.as_bytes()).await;
+    if s.write_all(head.as_bytes()).await.is_ok() {
+        let _ = s.write_all(body).await;
+    }
+    let _ = s.shutdown().await;
 }
 
 async fn read_body(s: &mut TcpStream) -> Vec<u8> {
@@ -338,6 +352,30 @@ impl Senju {
         }
     }
 
+    /// Sends an update to `version` (as the Gasho server does when the app asks), and waits for its answer: the
+    /// `update.result`.
+    pub async fn update(&mut self, id: &str, version: &str) -> Value {
+        self.send(json!({ "type": "update", "requestId": id, "version": version }))
+            .await;
+        loop {
+            let m = self.recv_kind("update.result").await;
+            if m["requestId"] == id {
+                return m;
+            }
+        }
+    }
+
+    /// Sends a command (as a session's) without waiting for its answer (`result` reads it).
+    pub async fn ask(&mut self, id: &str, command: Value) {
+        self.send(json!({
+            "type": "screen.request",
+            "requestId": id,
+            "session": { "machine": "m1", "sessionId": "s1", "name": "a session" },
+            "command": command,
+        }))
+        .await;
+    }
+
     /// Sends a command (as a session's) and waits for its answer: the `result`.
     pub async fn request(&mut self, id: &str, command: Value) -> Value {
         self.send(json!({
@@ -388,4 +426,141 @@ impl Senju {
             }
         }
     }
+}
+
+/// The SHA-256 of `bytes`, in hex, as `manifest.json` says it.
+pub fn sha256(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The `manifest.json` of a release of `version` with one archive, `file`, for `platform` (scripts/pack.ts).
+pub fn manifest(version: &str, platform: &str, file: &str, archive: &[u8]) -> String {
+    json!({
+        "version": version,
+        "platforms": { platform: { "file": file, "sha256": sha256(archive), "size": archive.len() } },
+    })
+    .to_string()
+}
+
+/// A .tar.gz with one file at its top, as the release's of Linux has gasho-senju.
+pub fn tar_gz(name: &str, data: &[u8], mode: u32) -> Vec<u8> {
+    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut tar = tar::Builder::new(gz);
+    let mut header = tar::Header::new_gnu();
+    header.set_size(data.len() as u64);
+    header.set_mode(mode);
+    header.set_entry_type(tar::EntryType::Regular);
+    tar.append_data(&mut header, name, data).expect("a file is added");
+    tar.into_inner().expect("the tar ends").finish().expect("the gzip ends")
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// A .zip with one file at its top (stored, not deflated), as the release's of Windows has gasho-senju.exe.
+pub fn zip(name: &str, data: &[u8]) -> Vec<u8> {
+    let (crc, size, name_len) = (crc32(data), data.len() as u32, name.len() as u16);
+    // What the local header and the central directory's entry share: the version needed … the name's length.
+    let mut shared = Vec::new();
+    shared.extend_from_slice(&10u16.to_le_bytes()); // version needed: 1.0 (stored)
+    shared.extend_from_slice(&0x0800u16.to_le_bytes()); // the name is UTF-8
+    shared.extend_from_slice(&0u16.to_le_bytes()); // stored
+    shared.extend_from_slice(&0u16.to_le_bytes()); // time
+    shared.extend_from_slice(&0x0021u16.to_le_bytes()); // date: 1980-01-01
+    shared.extend_from_slice(&crc.to_le_bytes());
+    shared.extend_from_slice(&size.to_le_bytes());
+    shared.extend_from_slice(&size.to_le_bytes());
+    shared.extend_from_slice(&name_len.to_le_bytes());
+    shared.extend_from_slice(&0u16.to_le_bytes()); // extra
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+    out.extend_from_slice(&shared);
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(data);
+    let directory = out.len() as u32;
+    out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+    out.extend_from_slice(&((3u16 << 8) | 10).to_le_bytes()); // made by Unix: the external attributes carry the mode
+    out.extend_from_slice(&shared);
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk
+    out.extend_from_slice(&0u16.to_le_bytes()); // internal attributes
+    out.extend_from_slice(&((0o100755u32) << 16).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // where the local header is
+    out.extend_from_slice(name.as_bytes());
+    let directory_len = out.len() as u32 - directory;
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&directory_len.to_le_bytes());
+    out.extend_from_slice(&directory.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+/// A fake place of gasho-senju's releases, as gasho.4rtofl.org/senju: it answers the files it was given by their path
+/// (`/<version>/manifest.json`, `/<version>/<archive>`), and 404 for anything else.
+pub struct Releases {
+    /// http://127.0.0.1:<port>: what GASHO_SENJU_RELEASES is given.
+    pub url: String,
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl Releases {
+    /// Answers `files`: each a path (`/1.2.3/manifest.json`) and what is there.
+    pub async fn start(files: Vec<(String, Vec<u8>)>) -> Releases {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let record = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let Some((method, path)) = head(&mut s).await else {
+                    continue;
+                };
+                record.lock().unwrap().push(path.clone());
+                match files.iter().find(|(p, _)| method == "GET" && *p == path) {
+                    Some((_, body)) => respond_with(s, "200 OK", "application/octet-stream", body).await,
+                    None => respond(s, "404 Not Found", r#"{"error":"not found"}"#).await,
+                }
+            }
+        });
+        Releases { url, asked }
+    }
+
+    /// A place with one release: `version`, whose archive for `platform` is `file`.
+    pub async fn with(version: &str, platform: &str, file: &str, archive: Vec<u8>) -> Releases {
+        Releases::start(release(version, platform, file, archive)).await
+    }
+
+    /// The paths it was asked for, in order.
+    pub fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+/// The files of a release for [`Releases::start`]: the manifest of `version`, and its archive `file` for `platform`.
+pub fn release(version: &str, platform: &str, file: &str, archive: Vec<u8>) -> Vec<(String, Vec<u8>)> {
+    vec![
+        (
+            format!("/{version}/manifest.json"),
+            manifest(version, platform, file, &archive).into_bytes(),
+        ),
+        (format!("/{version}/{file}"), archive),
+    ]
 }

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use gasho_protocol::{
     Int, MouseButton, ScreenAction, ScreenCommand, ScreenImage, ScreenRefusal, ScreenRefusalKind, ScreenResult,
-    ScreenSession, SenjuScreen, SenjuToHub,
+    ScreenSession, SenjuScreen, SenjuToHub, SenjuUpdateInfo,
 };
 use tokio::sync::watch;
 
@@ -445,8 +445,13 @@ impl Senju {
             .collect()
     }
 
-    /// The `status` the Gasho server is sent.
+    /// The `status` the Gasho server is sent, without the updates.
     pub fn status(&self) -> SenjuToHub {
+        self.status_with(None)
+    }
+
+    /// The `status` the Gasho server is sent, with what the updates are like (`update`), where gasho-senju takes them.
+    pub fn status_with(&self, update: Option<SenjuUpdateInfo>) -> SenjuToHub {
         let (stopped, needs_human) = {
             let s = self.state();
             (s.stopped.is_some(), s.needs_human())
@@ -456,6 +461,7 @@ impl Senju {
             needs_human,
             screens: self.screens(),
             commands: self.platform.commands(),
+            update,
         }
     }
 

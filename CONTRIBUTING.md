@@ -167,7 +167,7 @@ Linux から Windows の target の型だけを確かめるときは、`rustup t
 
 `senju/tests/macos.rs` は、署名した `Gasho Senju.app` を `open` で開き（LaunchServices から開いたときだけ動くため）、試験の窓（`senju/tests/macos/TestWindow.swift` を別の .app にしたもの）を撮り、押し、テキスト欄に日本語を打ちます。メニューバーに印があること、ターミナルから起動すると断ること、止めるスイッチ（人がマウスに触れたとき・止めるキー）で命令が断られ、止めるキーが窓に届かないことも確かめます。別の試験で、登録を取り消されて終わるときに理由の窓が出ることと、人が終わらせたときは出ないことを確かめます。人の入力は、試験の窓が送ります。Gasho サーバーは仮のもの（`testhub/`）です。
 
-試験の前に、`macos/ci/prepare-test.sh <dir>` が、`target/debug/gasho-senju` から 2 つの .app を作って署名し（`APPLE_DEVELOPER_ID_P12` も `GASHO_SENJU_SIGNING_P12` も無いときは、その場で作った証明書で）、置き場を `GASHO_SENJU_MACOS_APP=…`・`GASHO_SENJU_MACOS_WINDOW=…` の行で出します。この 2 つが無いときは試験を飛ばし、CI の `darwin-arm64` は `GASHO_SENJU_REQUIRE_MACOS=1` で、飛ばさずに落とします。
+試験の前に、`macos/ci/prepare-test.sh <dir>` が、`target/debug/gasho-senju` から 2 つの .app を作って署名し（`APPLE_DEVELOPER_ID_P12` も `GASHO_SENJU_SIGNING_P12` も無いときは、その場で作った証明書で）、置き場を `GASHO_SENJU_MACOS_APP=…`・`GASHO_SENJU_MACOS_WINDOW=…` の行で出します（下の「更新の試験」の zip の置き場も出します）。この 2 つが無いときは試験を飛ばし、CI の `darwin-arm64` は `GASHO_SENJU_REQUIRE_MACOS=1` で、飛ばさずに落とします。
 
 2 つの .app には、画面収録とアクセシビリティの許可が要ります。CI では、`macos/ci/grant-tcc.sh` が、試験の準備としてだけ、macOS の許可の記録（TCC.db）に書きます（GitHub の macOS のランナーで、`GITHUB_ACTIONS=true` のときだけ動く）。CI の `darwin-arm64` が、この準備をしてこの試験を流します。手元で流すのは、利用者が頼んだときと、GitHub Actions が使えないときだけです（上の「手元で確かめる」）。手元の Mac では、このスクリプトは使わず、人がシステム設定で 2 つの .app を許します。試験のあいだ（1 分ほど）は、マウスとキーボードに触れないでください。
 
@@ -185,6 +185,15 @@ GASHO_SENJU_REQUIRE_MACOS=1 cargo test --locked --test macos
 GitHub の macOS の arm64 のランナーが足りないと、job が取り消されます（"not acquired by Runner"）。そのときはコードを変えず、流し直します。
 
 Linux から macOS の target の型だけを確かめるときは、`rustup target add aarch64-apple-darwin` のあとで `cargo clippy --target aarch64-apple-darwin` を流します。Windows と同じく、TLS の依存（aws-lc-sys）は Linux の上では組めないので、TLS の feature を外した写しで流します。.app を作る・署名する・試すのは、CI の macOS で行います。
+
+### 更新の試験
+
+Gasho からの更新（[docs/usage.md の「Gasho から更新する」](docs/usage.md#gasho-から更新する)）は、2 か所で試します。どちらも、Gasho サーバーと公開の場所は仮のもの（`testhub/` の `TestHub` と `Releases`）で、本物の公開の場所には何も頼みません。
+
+- `core/src/hub/tests.rs` と `core/src/update/tests.rs` は、画面なしで、どの OS でも流れます。`status` の `update`、`update.result`、段階（`install`・`restart`）、SHA-256 が合わない・落とせない・起動しないときに何も置き換えないこと、同じか古いバージョンと途中の更新を断ること、動かし直す前に受けている命令に答えることを確かめます
+- `senju/tests/update.rs` は、OS ごとの入れ方のまま、本物の gasho-senju を置き換えて動かし直す所までを確かめます。Linux は X11 の試験と同じ画面（`GASHO_SENJU_TEST_DISPLAY`）、Windows は `GASHO_SENJU_TEST_WINDOWS=1`、macOS は `macos/ci/prepare-test.sh` の出す `GASHO_SENJU_MACOS_APP`・`GASHO_SENJU_MACOS_NEWER`・`GASHO_SENJU_MACOS_NEWER_OTHER` があるときだけ動きます。CI の `test (linux-x64)`・`test (windows-x64)`・`darwin-arm64` が流します
+
+新しいバージョンは、代わりのプログラム（`testhub/src/bin/gasho-senju-newer.rs`。`cargo build --all-targets` が `target/debug/` に作る）です。`version` に `gasho-senju 9.9.9` と答え、起動されると、引き継いだ登録で 9.9.9 として `hello` を送り、起動のされ方（引数）を知らせます。macOS では、`prepare-test.sh` がこれを `Gasho Senju.app` にして、試験のアプリと同じ証明書で署名した zip と、その場で作った別の証明書で署名した zip を作ります。別の証明書のものは、置き換えられないことを確かめるために使います。
 
 ## AEL
 

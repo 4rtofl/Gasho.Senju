@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use gasho_protocol::SenjuPlatform;
-use gasho_senju_testhub::{Answer, CODE, DEVICE_ID, TOKEN, TestHub};
+use gasho_senju_testhub::{Answer, CODE, DEVICE_ID, Releases, TOKEN, TestHub, manifest};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -25,6 +25,7 @@ use crate::keys::Key;
 use crate::platform::{Button, Display, Events, Failure, Platform};
 use crate::record::Record;
 use crate::senju::{Options, Senju};
+use crate::update::{Place, Updater};
 
 /// A desktop of one small screen that does whatever it is told.
 struct Small {
@@ -165,6 +166,7 @@ fn connect(s: &Arc<Senju>, server: &str, file: Option<PathBuf>) -> tokio::task::
             credentials: creds(server),
             file,
             backoff: fast(),
+            update: None,
         },
     ))
 }
@@ -486,6 +488,7 @@ async fn a_registration_not_known_or_taken_by_another_stops_connecting() {
                 credentials: wrong,
                 file: None,
                 backoff: fast(),
+                update: None,
             },
         ),
     )
@@ -859,4 +862,465 @@ async fn what_changed_is_not_clicked_when_the_connection_dropped_before_its_imag
     // That image was sent: the click goes.
     let r = second.request("r4", click).await;
     assert!(r.get("refused").is_none(), "{r}");
+}
+
+// ---- The updates from Gasho (4rtofl/Gasho.Epic#1979) ----
+
+/// Where a test's gasho-senju is installed: a folder of the test's. A release's archive stands for the program in it,
+/// and what was put in place is the file `installed`.
+struct Fake {
+    dir: PathBuf,
+    /// What the new program says its version is, or why it does not start on this machine.
+    says: std::result::Result<String, String>,
+    /// The new program does not say it until the test lets it: the update is under way meanwhile.
+    held: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl Place for Fake {
+    fn platform(&self) -> String {
+        "test-os".into()
+    }
+    fn work(&self) -> PathBuf {
+        self.dir.join("work")
+    }
+    fn unpack(&self, archive: &Path, into: &Path) -> std::result::Result<PathBuf, String> {
+        let program = into.join("program");
+        std::fs::copy(archive, &program).map_err(|e| e.to_string())?;
+        Ok(program)
+    }
+    fn says(&self, _: &Path) -> std::result::Result<String, String> {
+        let held = self.held.lock().unwrap().take();
+        if let Some(held) = held {
+            let _ = held.recv();
+        }
+        self.says.clone()
+    }
+    fn put(&self, unpacked: &Path) -> std::result::Result<(), String> {
+        std::fs::copy(unpacked.join("program"), installed(&self.dir))
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+    fn restart(&self, _: &[String]) -> std::result::Result<(), String> {
+        Ok(())
+    }
+}
+
+/// What an update put in place, in the folder of a [`Fake`].
+fn installed(dir: &Path) -> PathBuf {
+    dir.join("installed")
+}
+
+/// The archive of the release the tests publish, and its name.
+const ARCHIVE: &[u8] = b"the gasho-senju of 9.9.9";
+const FILE: &str = "gasho-senju-test-os.tar.gz";
+
+/// A place of releases with 9.9.9 for the test's machine.
+async fn published() -> Releases {
+    Releases::with("9.9.9", "test-os", FILE, ARCHIVE.to_vec()).await
+}
+
+/// The updates of a gasho-senju of version 1.2.3 installed in `dir`, whose new program says `says`.
+fn updates(dir: &Path, releases: &str, says: std::result::Result<&str, &str>) -> Arc<Updater> {
+    updates_held(dir, releases, says, None)
+}
+
+fn updates_held(
+    dir: &Path,
+    releases: &str,
+    says: std::result::Result<&str, &str>,
+    held: Option<std::sync::mpsc::Receiver<()>>,
+) -> Arc<Updater> {
+    let place = Fake {
+        dir: dir.to_path_buf(),
+        says: says.map(str::to_string).map_err(str::to_string),
+        held: Mutex::new(held),
+    };
+    Updater::new(Ok(Box::new(place)), releases, "1.2.3")
+}
+
+fn connect_updating(s: &Arc<Senju>, server: &str, update: Arc<Updater>) -> tokio::task::JoinHandle<End> {
+    tokio::spawn(run(
+        s.clone(),
+        Connect {
+            credentials: creds(server),
+            file: None,
+            backoff: fast(),
+            update: Some(update),
+        },
+    ))
+}
+
+async fn ended(run: tokio::task::JoinHandle<End>) -> End {
+    tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .expect("gasho-senju ends")
+        .unwrap()
+}
+
+/// The status that tells the update failed: its `update`.
+async fn failed(conn: &mut gasho_senju_testhub::Senju) -> serde_json::Value {
+    let status = conn.status_until(|s| s["update"].get("failed").is_some()).await;
+    assert!(status["update"].get("progress").is_none(), "{status}");
+    assert_eq!(status["update"]["canUpdate"], true, "{status}");
+    status["update"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_tells_that_it_can_be_updated_from_gasho_where_it_can() {
+    let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
+    let releases = published().await;
+    let dir = tempfile::tempdir().unwrap();
+    let s = senju();
+    let _run = connect_updating(
+        &s,
+        &hub.url,
+        updates(dir.path(), &releases.url, Ok("gasho-senju 9.9.9")),
+    );
+    let mut conn = hub.next().await;
+    let status = conn.status().await;
+    assert_eq!(status["update"], json!({ "canUpdate": true }), "{status}");
+    // The rest of the status is as it was.
+    assert_eq!(status["stopped"], false);
+    assert_eq!(status["screens"][0]["id"], "0");
+    // Nothing was asked of the releases: it does not look for a new version by itself.
+    assert_eq!(releases.asked(), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn where_it_cannot_be_updated_from_gasho_status_tells_why_and_an_update_is_refused() {
+    let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
+    let releases = published().await;
+    let why = "gasho-senju の入っているフォルダー（/opt/gasho）に書き込めないので、Gasho からは更新できません。";
+    let s = senju();
+    let update = Updater::new(Err(why.to_string()), &releases.url, "1.2.3");
+    let _run = connect_updating(&s, &hub.url, update);
+    let mut conn = hub.next().await;
+    let status = conn.status().await;
+    assert_eq!(
+        status["update"],
+        json!({ "canUpdate": false, "reason": why }),
+        "{status}"
+    );
+
+    let r = conn.update("u1", "9.9.9").await;
+    assert_eq!(
+        r,
+        json!({ "type": "update.result", "requestId": "u1", "ok": false, "error": why })
+    );
+    let status = conn.status().await;
+    assert_eq!(
+        status["update"],
+        json!({ "canUpdate": false, "reason": why }),
+        "{status}"
+    );
+    assert_eq!(releases.asked(), Vec::<String>::new());
+
+    // A gasho-senju that is not told where it is installed refuses, too, and says nothing of updates.
+    let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
+    let _run = connect(&s, &hub.url, None);
+    let mut conn = hub.next().await;
+    assert!(conn.status().await.get("update").is_none());
+    let r = conn.update("u2", "9.9.9").await;
+    assert_eq!(r["ok"], false, "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_is_answered_then_installed_and_put_in_place_and_gasho_senju_ends_to_start_again() {
+    let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
+    let releases = published().await;
+    let dir = tempfile::tempdir().unwrap();
+    let s = senju();
+    let run = connect_updating(
+        &s,
+        &hub.url,
+        updates(dir.path(), &releases.url, Ok("gasho-senju 9.9.9")),
+    );
+    let mut conn = hub.next().await;
+    conn.status().await;
+
+    conn.send(json!({ "type": "update", "requestId": "u1", "version": "9.9.9" }))
+        .await;
+    // It is answered first, then the steps come in the status, in order.
+    let mut told = Vec::new();
+    loop {
+        let m = conn.recv().await;
+        let step = m["update"]["progress"]["step"].as_str().map(str::to_string);
+        if m["type"] == "update.result" {
+            assert_eq!(m, json!({ "type": "update.result", "requestId": "u1", "ok": true }));
+            told.push("result".to_string());
+        } else if let Some(step) = step {
+            assert_eq!(m["update"]["progress"]["version"], "9.9.9", "{m}");
+            assert!(m["update"]["progress"]["at"].as_i64().unwrap() > 0, "{m}");
+            assert!(m["update"].get("failed").is_none(), "{m}");
+            if told.last() != Some(&step) {
+                told.push(step.clone());
+            }
+            if step == "restart" {
+                break;
+            }
+        }
+    }
+    assert_eq!(told, ["result", "install", "restart"]);
+
+    // It ends for whoever runs it to start the new one, which is in its place by then.
+    assert_eq!(ended(run).await, End::Updated("9.9.9".into()));
+    assert_eq!(std::fs::read(installed(dir.path())).unwrap(), ARCHIVE);
+    assert_eq!(
+        releases.asked(),
+        ["/9.9.9/manifest.json".to_string(), format!("/9.9.9/{FILE}")]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_archive_whose_sha256_is_not_the_manifests_is_not_put_in_place() {
+    let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
+    // The manifest tells of another archive of the same size than the one that is there.
+    let other = b"another gasho-senju of 9.9".to_vec();
+    assert_eq!(other.len(), ARCHIVE.len() + 2);
+    let same_size = b"some other bytes of 9.9.9...".to_vec()[..ARCHIVE.len()].to_vec();
+    let releases = Releases::start(vec![
+        (
+            "/9.9.9/manifest.json".into(),
+            manifest("9.9.9", "test-os", FILE, &same_size).into_bytes(),
+        ),
+        (format!("/9.9.9/{FILE}"), ARCHIVE.to_vec()),
+        // And one of another size.
+        (
+            "/9.9.8/manifest.json".into(),
+            manifest("9.9.8", "test-os", FILE, &other).into_bytes(),
+        ),
+        (format!("/9.9.8/{FILE}"), ARCHIVE.to_vec()),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let s = senju();
+    let _run = connect_updating(
+        &s,
+        &hub.url,
+        updates(dir.path(), &releases.url, Ok("gasho-senju 9.9.9")),
+    );
+    let mut conn = hub.next().await;
+    conn.status().await;
+
+    let r = conn.update("u1", "9.9.9").await;
+    assert_eq!(r["ok"], true, "{r}");
+    let update = failed(&mut conn).await;
+    assert_eq!(update["failed"]["version"], "9.9.9", "{update}");
+    assert!(
+        update["failed"]["error"].as_str().unwrap().contains("SHA-256"),
+        "{update}"
+    );
+    assert!(update["failed"]["at"].as_i64().unwrap() > 0, "{update}");
+    assert!(!installed(dir.path()).exists());
+    assert!(!dir.path().join("work").exists(), "what it downloaded is gone");
+
+    // The next update takes the failure away, and fails by itself.
+    let r = conn.update("u2", "9.9.8").await;
+    assert_eq!(r["ok"], true, "{r}");
+    let status = conn.status().await;
+    assert!(status["update"].get("failed").is_none(), "{status}");
+    let update = failed(&mut conn).await;
+    assert_eq!(update["failed"]["version"], "9.9.8", "{update}");
+    assert!(!installed(dir.path()).exists());
+
+    // It still answers commands.
+    let r = conn.request("r1", json!({ "type": "screenshot" })).await;
+    assert!(r.get("refused").is_none(), "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_that_cannot_be_downloaded_is_told_and_nothing_is_put_in_place() {
+    let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
+    // 9.9.9 has a manifest, but its archive is not there; 9.9.8 is not published; 9.9.7 is of another machine only.
+    let releases = Releases::start(vec![
+        (
+            "/9.9.9/manifest.json".into(),
+            manifest("9.9.9", "test-os", FILE, ARCHIVE).into_bytes(),
+        ),
+        (
+            "/9.9.7/manifest.json".into(),
+            manifest("9.9.7", "another-os", FILE, ARCHIVE).into_bytes(),
+        ),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let s = senju();
+    let _run = connect_updating(
+        &s,
+        &hub.url,
+        updates(dir.path(), &releases.url, Ok("gasho-senju 9.9.9")),
+    );
+    let mut conn = hub.next().await;
+    conn.status().await;
+    for (id, version, why) in [
+        ("u1", "9.9.9", "404"),
+        ("u2", "9.9.8", "404"),
+        ("u3", "9.9.7", "test-os"),
+    ] {
+        let r = conn.update(id, version).await;
+        assert_eq!(r["ok"], true, "{r}");
+        let update = failed(&mut conn).await;
+        assert_eq!(update["failed"]["version"], version, "{update}");
+        assert!(update["failed"]["error"].as_str().unwrap().contains(why), "{update}");
+        assert!(!installed(dir.path()).exists());
+    }
+
+    // The place of the releases does not answer at all.
+    let gone = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        format!("http://{}", l.local_addr().unwrap())
+    };
+    let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
+    let _run = connect_updating(&s, &hub.url, updates(dir.path(), &gone, Ok("gasho-senju 9.9.9")));
+    let mut conn = hub.next().await;
+    conn.status().await;
+    let r = conn.update("u4", "9.9.9").await;
+    assert_eq!(r["ok"], true, "{r}");
+    let update = failed(&mut conn).await;
+    assert!(
+        update["failed"]["error"].as_str().unwrap().contains("落とせません"),
+        "{update}"
+    );
+    assert!(!installed(dir.path()).exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_version_an_older_one_and_what_is_no_version_are_refused_without_a_download() {
+    let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
+    let releases = published().await;
+    let dir = tempfile::tempdir().unwrap();
+    let s = senju();
+    let _run = connect_updating(
+        &s,
+        &hub.url,
+        updates(dir.path(), &releases.url, Ok("gasho-senju 9.9.9")),
+    );
+    let mut conn = hub.next().await;
+    conn.status().await;
+    // It runs 1.2.3.
+    for (n, version) in [
+        "1.2.3",
+        "1.2.2",
+        "0.9.9",
+        "1.2",
+        "v9.9.9",
+        "9.9.9-beta",
+        "9.9.9.1",
+        "09.9.9",
+        "../9.9.9",
+        "9.9.9/../../x",
+        "",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = conn.update(&format!("u{n}"), version).await;
+        assert_eq!(r["ok"], false, "{version}: {r}");
+        assert!(!r["error"].as_str().unwrap().is_empty(), "{version}: {r}");
+        let status = conn.status().await;
+        assert_eq!(status["update"], json!({ "canUpdate": true }), "{version}: {status}");
+    }
+    assert_eq!(releases.asked(), Vec::<String>::new());
+    assert!(!installed(dir.path()).exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_that_comes_while_one_is_under_way_is_refused() {
+    let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
+    let releases = published().await;
+    let dir = tempfile::tempdir().unwrap();
+    let s = senju();
+    let (go_on, held) = std::sync::mpsc::channel();
+    let update = updates_held(dir.path(), &releases.url, Ok("gasho-senju 9.9.9"), Some(held));
+    let run = connect_updating(&s, &hub.url, update);
+    let mut conn = hub.next().await;
+    conn.status().await;
+
+    let r = conn.update("u1", "9.9.9").await;
+    assert_eq!(r["ok"], true, "{r}");
+    conn.status_until(|s| s["update"]["progress"]["step"] == "install")
+        .await;
+    let r = conn.update("u2", "9.9.9").await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().unwrap().contains("途中"), "{r}");
+    // The one under way is as it was, and goes on.
+    let status = conn.status().await;
+    assert_eq!(status["update"]["progress"]["step"], "install", "{status}");
+    assert!(status["update"].get("failed").is_none(), "{status}");
+    go_on.send(()).unwrap();
+    assert_eq!(ended(run).await, End::Updated("9.9.9".into()));
+    assert_eq!(std::fs::read(installed(dir.path())).unwrap(), ARCHIVE);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_version_that_does_not_start_here_or_is_another_version_is_not_put_in_place() {
+    let releases = published().await;
+    for says in [
+        Err("新しい gasho-senju が、この機械で起動しません（exit status: 127）。何も変えていません。"),
+        Ok("gasho-senju 9.9.8"),
+        Ok(""),
+    ] {
+        let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let s = senju();
+        let _run = connect_updating(&s, &hub.url, updates(dir.path(), &releases.url, says));
+        let mut conn = hub.next().await;
+        conn.status().await;
+        let r = conn.update("u1", "9.9.9").await;
+        assert_eq!(r["ok"], true, "{r}");
+        let update = failed(&mut conn).await;
+        assert_eq!(update["failed"]["version"], "9.9.9", "{update}");
+        let error = update["failed"]["error"].as_str().unwrap();
+        match says {
+            Err(why) => assert_eq!(error, why),
+            Ok(said) => assert!(error.contains(&format!("「{said}」")), "{error}"),
+        }
+        assert!(!installed(dir.path()).exists());
+        // It goes on as the version it was.
+        let r = conn.request("r1", json!({ "type": "screenshot" })).await;
+        assert!(r.get("refused").is_none(), "{r}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_commands_it_still_has_are_answered_before_it_starts_again() {
+    let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
+    let releases = published().await;
+    let dir = tempfile::tempdir().unwrap();
+    // An operation takes half a second to settle.
+    let options = Options {
+        settle_first: Duration::from_millis(500),
+        ..quick()
+    };
+    let s = senju_made(Arc::default(), Record::none(), options);
+    let (go_on, held) = std::sync::mpsc::channel();
+    let update = updates_held(dir.path(), &releases.url, Ok("gasho-senju 9.9.9"), Some(held));
+    let run = connect_updating(&s, &hub.url, update);
+    let mut conn = hub.next().await;
+    conn.status().await;
+    let r = conn.update("u1", "9.9.9").await;
+    assert_eq!(r["ok"], true, "{r}");
+
+    // One command is being done and two wait for it when the update is ready.
+    for id in ["doing", "waiting", "waiting too"] {
+        conn.ask(id, json!({ "type": "move", "x": 1, "y": 1 })).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    go_on.send(()).unwrap();
+    conn.status_until(|s| s["update"]["progress"]["step"] == "restart")
+        .await;
+    // One that comes after that is answered too, not left waiting.
+    conn.ask("late", json!({ "type": "screenshot" })).await;
+
+    // The one being done is done; the others are answered that they were not.
+    let r = conn.result("doing").await;
+    assert!(r.get("refused").is_none(), "{r}");
+    for id in ["waiting", "waiting too", "late"] {
+        let r = conn.result(id).await;
+        assert_eq!(r["refused"]["kind"], "failed", "{id}: {r}");
+        assert!(r["refused"]["reason"].as_str().unwrap().contains("更新"), "{id}: {r}");
+    }
+    // Only then does it end to start again.
+    assert_eq!(ended(run).await, End::Updated("9.9.9".into()));
+    assert_eq!(std::fs::read(installed(dir.path())).unwrap(), ARCHIVE);
 }

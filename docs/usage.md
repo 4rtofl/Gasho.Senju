@@ -69,6 +69,7 @@ install.sh は、最新のリリースのその機械のアーカイブを取り
   curl -fsSL https://gasho.4rtofl.org/senju/install.sh | GASHO_SENJU_CODE=<コード> sh -s -- --server http://<Gasho サーバー>:7742
   ```
 
+- 入れたあとの更新は、Gasho の「端末」の画面からもできます（下の「[Gasho から更新する](#gasho-から更新する)」）
 - `--server` とコードを省くと、前に登録した gasho-senju（`~/.config/gasho/senju.json`、`GASHO_SENJU_CONFIG`）を、登録はそのままで新しい版に置き換えます。登録が無ければ、何もせずに終わります
 - macOS では、初めて開いたときに、画面収録とアクセシビリティの許可を聞かれます。「[macOS の許可](#macos-の許可)」のとおりに許し、メニューバーの印 →「gasho-senju を終わる」で終わらせて、`open -a "Gasho Senju"` でもう一度開きます。`/Applications` に書ける人（Mac の管理者）が流します
 - Linux では、先に PipeWire のライブラリを入れておきます（下の「[Linux](#linux)」の表）。入っていないと、install.sh は何も変えずに終わります。Wayland では、初めての起動で、デスクトップが画面を見せて操作させてよいかを聞きます。Hyprland は XDG の autostart を読まないので、`~/.config/hypr/hyprland.conf` に `exec-once = ~/.local/bin/gasho-senju run` を足します
@@ -132,6 +133,32 @@ X11 と Wayland のどちらで動くかは、起動したセッションで決�
 | 止めるキー | ある | GlobalShortcuts のポータルに頼む（GNOME 48 以降・KDE Plasma 6）。無いデスクトップでは、デスクトップの共有の表示で、人が共有を止める | xdg-desktop-portal-hyprland の GlobalShortcuts に頼む。無い場合は Ctrl+C か Gasho 側で止める |
 | 印 | 主な画面の右上に出す | 出さない（デスクトップが共有中であることを出す） | 出さない |
 | 日本語を打つ | 空いたキーに割り当てて打つ | クリップボードに置いて `Ctrl+V` で貼る | `ext_data_control_manager_v1` / `zwlr_data_control_manager_v1` でクリップボードに置いて `Ctrl+V` で貼る |
+
+## Gasho から更新する
+
+Gasho のアプリの「端末」の画面から、つながっている gasho-senju を新しいバージョンに更新できます（[4rtofl/Gasho.Epic#1979](https://github.com/4rtofl/Gasho.Epic/issues/1979)。Gasho Canary のビルドだけが頼みます）。その機械で install.sh を流し直さなくても、gasho-senju が自分を置き換えて動かし直します。
+
+1. Gasho サーバーから、更新の命令（バージョンだけ）が届きます。gasho-senju は、受けたか断ったかをすぐ答えます
+2. 公開の場所（`https://gasho.4rtofl.org/senju`。`GASHO_SENJU_RELEASES` で変えられる）から、そのバージョンの `manifest.json` と、その機械のアーカイブを落とします。落とす先は gasho-senju が決め、Gasho サーバーからは受け取りません
+3. アーカイブの大きさと SHA-256 が `manifest.json` と同じかを確かめ、gasho-senju のあるフォルダーの `.gasho-senju-update/` に開きます。macOS では、開いた `Gasho Senju.app` の署名が、今動いているアプリと同じ署名者（Developer ID のチーム）のものかを `codesign` で確かめます
+4. 開いた新しい gasho-senju に `version` を答えさせ、この機械で起動して、そのバージョンであることを確かめます
+5. 受けている画面の命令に答え（行っていない、という断り）を返してから、今の入れ場所のものと置き換え、動かし直します。登録（`senju.json`）と設定、引数は、そのまま引き継ぎます
+
+どこかで合わなければ、何も置き換えずに、理由を Gasho に伝えます（端末の画面のカードに出ます）。前の gasho-senju は、そのまま動き続けます。置き換える前に起動を確かめるので、動かし直したあとに前のバージョンへ自動で戻すことはしません。
+
+| | 置き換えるもの | 動かし直し方 |
+|---|---|---|
+| Linux | 動いている `gasho-senju`（install.sh なら `~/.local/bin/gasho-senju`） | 同じプロセスが、同じ引数と環境のまま、新しいものに替わる |
+| macOS | 動いている `Gasho Senju.app` まるごと | `open` で開き直す（LaunchServices から。画面収録とアクセシビリティの許可は、署名が同じなので残る） |
+| Windows | 動いている `gasho-senju.exe` | 新しいものを起動して、前のものが終わる。通知領域のアイコンは出直す。「ログオン時に起動する」は、同じパスなのでそのまま |
+
+断るもの：今と同じか古いバージョン、`x.y.z` の形でないバージョン、更新の途中に届いた更新の命令。自分で新しいバージョンを調べて、命令なしに更新することはしません。前のバージョンに戻す操作もありません。
+
+次の入れ方では、Gasho からは更新できません。Gasho のカードに理由が出るので、その機械で入れ直します（macOS・Linux は install.sh を流し直す、Windows は新しい `gasho-senju.exe` に置き換える）。
+
+- gasho-senju のあるフォルダーに、動かしている利用者が書き込めない（`/usr/local/bin` や `C:\Program Files` に置いた、macOS で `/Applications` に書けない利用者が動かしている、など）
+- macOS で、`Gasho Senju.app` の中からでなく動かしている、署名の無い（読めない）アプリを動かしている、または macOS が読み取り専用の写しから動かしている（App Translocation。アプリケーションフォルダに移して開き直す）
+- その機械向けのリリースが無い（Linux の x86_64、macOS の Apple シリコン、Windows の x64 のほか）
 
 ## 使い方（Linux・X11）
 

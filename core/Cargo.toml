@@ -17,9 +17,18 @@ gasho-protocol.workspace = true
 png.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 ureq.workspace = true
+
+# What unpacks a release's archive of each machine (core/src/update.rs): macOS has ditto.
+[target.'cfg(target_os = "linux")'.dependencies]
+flate2.workspace = true
+tar.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+zip.workspace = true
 
 [dev-dependencies]
 gasho-senju-testhub = { path = "../testhub" }

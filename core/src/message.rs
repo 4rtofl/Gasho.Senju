@@ -15,6 +15,11 @@ pub enum Incoming {
         request_id: String,
         why: String,
     },
+    /// An update that did not read: answered with `ok: false`.
+    UnreadableUpdate {
+        request_id: String,
+        why: String,
+    },
     /// Anything else that did not read: dropped.
     Dropped(String),
 }
@@ -32,6 +37,10 @@ pub fn read(text: &str) -> Incoming {
         raw.get("requestId").and_then(|r| r.as_str()),
     ) {
         (Some("screen.request"), Some(id)) if !id.is_empty() => Incoming::Unreadable {
+            request_id: id.to_string(),
+            why,
+        },
+        (Some("update"), Some(id)) if !id.is_empty() => Incoming::UnreadableUpdate {
             request_id: id.to_string(),
             why,
         },
@@ -78,6 +87,24 @@ mod tests {
             ),
             Incoming::Unreadable { .. }
         ));
+    }
+
+    #[test]
+    fn an_update_reads_and_one_with_a_field_not_known_is_answered_by_its_request_id() {
+        assert_eq!(
+            read(r#"{"type":"update","requestId":"u1","version":"1.2.3"}"#),
+            Incoming::Message(HubToSenju::Update {
+                request_id: "u1".into(),
+                version: "1.2.3".into()
+            })
+        );
+        // The Gasho server gives no URL: an update with one is not done.
+        let m = read(r#"{"type":"update","requestId":"u2","version":"1.2.3","url":"http://elsewhere/"}"#);
+        let Incoming::UnreadableUpdate { request_id, why } = m else {
+            panic!("read as {m:?}")
+        };
+        assert_eq!(request_id, "u2");
+        assert!(why.contains("url"), "{why}");
     }
 
     #[test]

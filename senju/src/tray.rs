@@ -19,6 +19,7 @@ use gasho_senju_core::credentials::{Credentials, credentials_path, load_credenti
 use gasho_senju_core::hub::{self, Backoff, Connect, End};
 use gasho_senju_core::record::{self, Record};
 use gasho_senju_core::senju::Senju;
+use gasho_senju_core::update::{UPDATED_ENV, Updater};
 use gasho_senju_windows::app::{self, Ended, Registering, Single};
 use gasho_senju_windows::settings::{self, Settings};
 use gasho_senju_windows::{Handle, Menu, MenuState, Options as WindowsOptions, Pick, Windows};
@@ -28,6 +29,9 @@ use super::{hostname, run_args, stop_key};
 
 /// How long after the menu's "再開する" the person's touch does not stop gasho-senju: their hand is still on the mouse.
 const QUIET_AFTER_RESUME: Duration = Duration::from_secs(3);
+
+/// How long a gasho-senju that an update started waits for the one it replaced to end.
+const REPLACED_ENDS_WITHIN: Duration = Duration::from_secs(30);
 
 /// What the menu asks of the connection.
 enum Ask {
@@ -251,7 +255,13 @@ pub(crate) fn run(args: &[String], resident: bool, console: bool) -> Result<(), 
     }
     let file = credentials_path();
     let instance = app::instance(&file);
-    match app::single(&instance) {
+    // Started by an update in place of the one that ran: that one ends as soon as it has started this one.
+    let only = if std::env::var_os(UPDATED_ENV).is_some() {
+        app::single_within(&instance, REPLACED_ENDS_WITHIN)
+    } else {
+        app::single(&instance)
+    };
+    match only {
         Single::Only => {}
         Single::Running => {
             let told = app::tell_running(&instance);
@@ -309,6 +319,10 @@ pub(crate) fn run(args: &[String], resident: bool, console: bool) -> Result<(), 
         },
         Err(e) => return Err(e),
     };
+
+    // Whether Gasho can update it where it is installed, and the arguments it starts again with.
+    let update = Updater::here();
+    let again: Vec<String> = std::env::args().skip(1).collect();
 
     let (asks, mut asked) = mpsc::unbounded_channel();
     let tray = Arc::new(Tray {
@@ -383,6 +397,7 @@ pub(crate) fn run(args: &[String], resident: bool, console: bool) -> Result<(), 
                 credentials: credentials.clone(),
                 file: Some(file.clone()),
                 backoff: Backoff::default(),
+                update: Some(update.clone()),
             };
             let end = tokio::select! {
                 end = hub::run(senju.clone(), connect) => end,
@@ -399,6 +414,15 @@ pub(crate) fn run(args: &[String], resident: bool, console: bool) -> Result<(), 
             };
             senju.set_connected(false);
             let why = match end {
+                // An update from Gasho put a newer gasho-senju in this one's place: it is started, and this one ends.
+                End::Updated(version) => match update.restart(&again) {
+                    Ok(()) => return Ok(()),
+                    Err(why) => {
+                        update.fail(&version, &why);
+                        tray.tell("更新した gasho-senju を起動できませんでした", &why, true);
+                        continue;
+                    }
+                },
                 End::Rejected(why) => {
                     if !resident {
                         return Err(format!(

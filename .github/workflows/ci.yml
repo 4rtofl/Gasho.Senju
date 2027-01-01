@@ -11,6 +11,14 @@
 # a container (wayland/tests/Dockerfile and desktop.sh): GNOME's and KDE's, each a check (senju/tests/wayland.rs).
 #
 # The jobs keep their target/ with Swatinem/rust-cache: only a run on main saves it, and a pull request reads main's.
+#
+# A pull request that touches nothing of the program (documents, infra/: the list is in scripts/light.ts) leaves out the
+# heavy jobs' steps, and waits for no runner of macOS or Windows (4rtofl/Gasho.Epic#2221). The job `changes` judges. On
+# main, and when the judgement fails, its output is empty and every step runs: the heavy jobs have
+# `if: ${{ !cancelled() }}`, as without it they would be skipped when `changes` fails, and a skipped required check
+# counts as passed. The jobs themselves are never skipped, so that the checks keep their names (a skipped job's matrix
+# is not written into its name). A step put into a heavy job takes `if: needs.changes.outputs.light != 'true'`;
+# scripts/light.test.ts checks all of this.
 name: CI
 
 on:
@@ -28,6 +36,33 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Whether the pull request touches nothing of the program (scripts/light.ts): then light is "true", and the heavy
+  # jobs leave out their steps. Only for a pull request into main: one on another's branch is compared with that branch,
+  # and were its base changed to main later, the checks it passed light would stay (no new run starts), with the other's
+  # commits in it that no check has seen.
+  changes:
+    name: changes
+    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      light: ${{ steps.light.outputs.light }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2 # the merge commit, and its first parent to compare it with
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # Main's script, so that a pull request does not judge itself.
+      - id: light
+        continue-on-error: true
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git show HEAD^1:scripts/light.ts > "$RUNNER_TEMP/light.mts"
+          node "$RUNNER_TEMP/light.mts"
+
   fmt:
     name: fmt
     runs-on: ubuntu-latest
@@ -66,31 +101,44 @@ jobs:
 
   clippy:
     name: clippy (linux-x64)
+    needs: changes
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - if: needs.changes.outputs.light != 'true'
+        uses: actions/checkout@v4
       # The Wayland part reads the screen with PipeWire's C library (its bindings are made with clang).
-      - run: sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev clang libclang-dev
-      - uses: Swatinem/rust-cache@v2
+      - if: needs.changes.outputs.light != 'true'
+        run: sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev clang libclang-dev
+      - if: needs.changes.outputs.light != 'true'
+        uses: Swatinem/rust-cache@v2
         with:
           key: clippy
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy --all-targets --locked -- -D warnings
+      - if: needs.changes.outputs.light != 'true'
+        run: cargo clippy --all-targets --locked -- -D warnings
 
   test:
     name: test (linux-x64)
+    needs: changes
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y xvfb libpipewire-0.3-dev clang libclang-dev
-      - uses: Swatinem/rust-cache@v2
+      - if: needs.changes.outputs.light != 'true'
+        uses: actions/checkout@v4
+      - if: needs.changes.outputs.light != 'true'
+        run: sudo apt-get update && sudo apt-get install -y xvfb libpipewire-0.3-dev clang libclang-dev
+      - if: needs.changes.outputs.light != 'true'
+        uses: Swatinem/rust-cache@v2
         with:
           key: test
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo build --all-targets --locked
+      - if: needs.changes.outputs.light != 'true'
+        run: cargo build --all-targets --locked
       # The X11 test sends input to the display GASHO_SENJU_TEST_DISPLAY names, and fails without one here
       # (GASHO_SENJU_REQUIRE_X11): it is not skipped in CI.
-      - name: cargo test (on Xvfb)
+      - if: needs.changes.outputs.light != 'true'
+        name: cargo test (on Xvfb)
         env:
           GASHO_SENJU_TEST_DISPLAY: ":99"
           GASHO_SENJU_REQUIRE_X11: "1"
@@ -103,6 +151,8 @@ jobs:
   # session bus, PipeWire and the portals are its own. The first consent is given beforehand there, in the test only.
   test-wayland:
     name: test (linux-wayland-${{ matrix.desktop }})
+    needs: changes
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -118,11 +168,12 @@ jobs:
           - desktop: kde
             runner: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - if: needs.changes.outputs.light != 'true'
+        uses: actions/checkout@v4
       # kwin's screencast renders with OpenGL on a DRM device: vgem's, a virtual one (Mesa renders in software). It is
       # in linux-modules-extra on ubuntu-22.04's runners.
       - name: a DRM device (KDE)
-        if: matrix.desktop == 'kde'
+        if: matrix.desktop == 'kde' && needs.changes.outputs.light != 'true'
         run: |
           sudo modprobe vgem || {
             sudo apt-get update && sudo apt-get install -y "linux-modules-extra-$(uname -r)" && sudo modprobe vgem
@@ -130,9 +181,11 @@ jobs:
           uname -r
           ls -l /dev/dri
           for d in /sys/class/drm/card*; do echo "$d: $(cat "$d/device/uevent" | tr '\n' ' ')"; done
-      - run: docker build -t gasho-senju-wayland-test wayland/tests
+      - if: needs.changes.outputs.light != 'true'
+        run: docker build -t gasho-senju-wayland-test wayland/tests
       # The Wayland test fails without its desktop here (GASHO_SENJU_REQUIRE_WAYLAND): it is not skipped in CI.
-      - name: cargo test (on the container's desktop)
+      - if: needs.changes.outputs.light != 'true'
+        name: cargo test (on the container's desktop)
         run: |
           mkdir -p "$RUNNER_TEMP/shots"
           devices=""
@@ -145,7 +198,7 @@ jobs:
             wayland/tests/desktop.sh ${{ matrix.desktop }} cargo test --locked -p gasho-senju --test wayland
       # The test's screenshots, for the pull request (gh run download).
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && needs.changes.outputs.light != 'true'
         with:
           name: wayland-${{ matrix.desktop }}-shots
           path: ${{ runner.temp }}/shots
@@ -153,28 +206,39 @@ jobs:
 
   clippy-windows:
     name: clippy (windows-x64)
-    runs-on: windows-latest
+    needs: changes
+    if: ${{ !cancelled() }}
+    runs-on: ${{ needs.changes.outputs.light == 'true' && 'ubuntu-latest' || 'windows-latest' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
+      - if: needs.changes.outputs.light != 'true'
+        uses: actions/checkout@v4
+      - if: needs.changes.outputs.light != 'true'
+        uses: Swatinem/rust-cache@v2
         with:
           key: clippy
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy --all-targets --locked -- -D warnings
+      - if: needs.changes.outputs.light != 'true'
+        run: cargo clippy --all-targets --locked -- -D warnings
 
   test-windows:
     name: test (windows-x64)
-    runs-on: windows-latest
+    needs: changes
+    if: ${{ !cancelled() }}
+    runs-on: ${{ needs.changes.outputs.light == 'true' && 'ubuntu-latest' || 'windows-latest' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
+      - if: needs.changes.outputs.light != 'true'
+        uses: actions/checkout@v4
+      - if: needs.changes.outputs.light != 'true'
+        uses: Swatinem/rust-cache@v2
         with:
           key: test
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo build --all-targets --locked
+      - if: needs.changes.outputs.light != 'true'
+        run: cargo build --all-targets --locked
       # What the runner's desktop is like, for whoever reads a failure: its screens, and the integrity level and UAC
       # gasho-senju runs with.
-      - name: the desktop
+      - if: needs.changes.outputs.light != 'true'
+        name: the desktop
         shell: pwsh
         run: |
           whoami /groups | Select-String "Mandatory Label"
@@ -182,14 +246,15 @@ jobs:
           Add-Type -AssemblyName System.Windows.Forms
           [System.Windows.Forms.Screen]::AllScreens | Format-Table DeviceName, Primary, Bounds
       # The Windows test sends input to the runner's desktop, and runs only with GASHO_SENJU_TEST_WINDOWS.
-      - name: cargo test (on the desktop)
+      - if: needs.changes.outputs.light != 'true'
+        name: cargo test (on the desktop)
         env:
           GASHO_SENJU_TEST_WINDOWS: "1"
           GASHO_SENJU_SHOT_DIR: ${{ runner.temp }}/shots
         run: cargo test --locked
       # The test's screenshots, for the pull request (gh run download).
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && needs.changes.outputs.light != 'true'
         with:
           name: windows-shots
           path: ${{ runner.temp }}/shots
@@ -197,7 +262,7 @@ jobs:
       # The program the test ran (a debug build, of the GUI subsystem as a release's), for trying it on a Windows
       # machine by hand: gh run download <run> -n windows-exe.
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && needs.changes.outputs.light != 'true'
         with:
           name: windows-exe
           path: target/debug/gasho-senju.exe
@@ -209,19 +274,25 @@ jobs:
   # them even when they fail, as when each was a job of its own, and each fails as a step of its own.
   darwin:
     name: darwin-arm64
-    runs-on: macos-15
+    needs: changes
+    if: ${{ !cancelled() }}
+    runs-on: ${{ needs.changes.outputs.light == 'true' && 'ubuntu-latest' || 'macos-15' }}
     steps:
-      - id: checkout
+      - if: needs.changes.outputs.light != 'true'
+        id: checkout
         uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
+      - if: needs.changes.outputs.light != 'true'
+        uses: Swatinem/rust-cache@v2
         with:
           key: darwin
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo build --all-targets --locked
+      - if: needs.changes.outputs.light != 'true'
+        run: cargo build --all-targets --locked
       # Gasho Senju.app and the test's window as an app, signed: with Developer ID when the repository has its secret
       # (APPLE_DEVELOPER_ID_P12), otherwise with a certificate made here. Not notarized: releases do that
       # (4rtofl/Gasho.Senju#5).
-      - name: the apps
+      - if: needs.changes.outputs.light != 'true'
+        name: the apps
         env:
           APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
           APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_PASSWORD }}
@@ -229,27 +300,30 @@ jobs:
         run: macos/ci/prepare-test.sh "$RUNNER_TEMP/apps" >> "$GITHUB_ENV"
       # The test's preparation, in CI only: the apps may record the screen and send input, as the person would allow
       # them in System Settings (gasho-senju itself never goes past macOS's questions).
-      - name: the permissions (CI only)
+      - if: needs.changes.outputs.light != 'true'
+        name: the permissions (CI only)
         run: macos/ci/grant-tcc.sh "$GASHO_SENJU_MACOS_APP" "$GASHO_SENJU_MACOS_WINDOW"
-      - name: the screen
+      - if: needs.changes.outputs.light != 'true'
+        name: the screen
         run: system_profiler SPDisplaysDataType | sed -n '/Displays:/,$p'
       # The macOS test sends input to the runner's screen, and fails without the apps here (GASHO_SENJU_REQUIRE_MACOS).
-      - name: cargo test (on the screen)
+      - if: needs.changes.outputs.light != 'true'
+        name: cargo test (on the screen)
         env:
           GASHO_SENJU_REQUIRE_MACOS: "1"
           GASHO_SENJU_SHOT_DIR: ${{ runner.temp }}/shots
         run: cargo test --locked
       # The test's screenshots, for the pull request (gh run download), and what gasho-senju said.
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && needs.changes.outputs.light != 'true'
         with:
           name: macos-shots
           path: ${{ runner.temp }}/shots
           if-no-files-found: ignore
       - name: cargo clippy
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && needs.changes.outputs.light != 'true' }}
         run: cargo clippy --all-targets --locked -- -D warnings
       # The scripts of the app (bundle, sign, notarize) and of the test's preparation.
       - name: the scripts' syntax
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && needs.changes.outputs.light != 'true' }}
         run: for f in macos/scripts/*.sh macos/ci/*.sh; do bash -n "$f"; done

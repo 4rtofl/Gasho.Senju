@@ -21,8 +21,8 @@ use gasho_protocol::{
 };
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout_at};
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 use crate::credentials::{self, Credentials, Undiscovered};
 use crate::message::{self, Incoming};
@@ -166,9 +166,21 @@ impl Unconnected {
     }
 }
 
-/// Sends `m`: whether it went by `by`. Nothing is read meanwhile, so what limits the reading limits this too.
-async fn send(to: &mut (impl Sink<Message> + Unpin), m: String, by: Instant) -> bool {
-    matches!(timeout_at(by, to.send(Message::text(m))).await, Ok(Ok(())))
+/// Sends `m`, or tells why it did not go by `by`, without what it said (a WebSocket's error has none of it). Nothing is
+/// read meanwhile, so what limits the reading limits this too.
+async fn send(to: &mut (impl Sink<Message, Error = WsError> + Unpin), m: String, by: Instant) -> Result<(), String> {
+    match timeout_at(by, to.send(Message::text(m))).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(format!("could not send: {e}")),
+        Err(_) => Err("could not send in time".into()),
+    }
+}
+
+/// Whether the connection is lost, by what [`send`] says: `broken` keeps why.
+fn lost(broken: &mut Option<String>, sent: Result<(), String>) -> bool {
+    let Err(why) = sent else { return false };
+    *broken = Some(why);
+    true
 }
 
 /// Connects to the Gasho server and keeps connecting, until it says not to.
@@ -278,7 +290,7 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
                 let mut close: Option<(u16, String)> = None;
                 // The commands of this connection that are not answered yet.
                 let mut outstanding = 0usize;
-                if send(&mut write, hello.clone(), gone_at).await {
+                if !lost(&mut broken, send(&mut write, hello.clone(), gone_at).await) {
                     loop {
                         let restart_by = pending.as_ref().map(|(_, by)| *by);
                         if restart_by.is_some() && outstanding == 0 {
@@ -318,7 +330,7 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
                                             changes.mark_unchanged();
                                             // Answers of a connection before belong to requests the Gasho server gave up.
                                             while answered.try_recv().is_ok() {}
-                                            if !send(&mut write, status(), gone_at).await {
+                                            if lost(&mut broken, send(&mut write, status(), gone_at).await) {
                                                 break;
                                             }
                                         }
@@ -328,7 +340,7 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
                                             }
                                             if pending.is_some() {
                                                 senju.record().event("not done for the update", Some(&request_id));
-                                                if !send(&mut write, text(&restarting(request_id)), gone_at).await {
+                                                if lost(&mut broken, send(&mut write, text(&restarting(request_id)), gone_at).await) {
                                                     break;
                                                 }
                                             } else {
@@ -369,8 +381,8 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
                                                 ok: error.is_none(),
                                                 error,
                                             };
-                                            if !send(&mut write, text(&m), gone_at).await
-                                                || !send(&mut write, taken, gone_at).await
+                                            if lost(&mut broken, send(&mut write, text(&m), gone_at).await)
+                                                || lost(&mut broken, send(&mut write, taken, gone_at).await)
                                             {
                                                 break;
                                             }
@@ -390,7 +402,7 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
                                                     }),
                                                 },
                                             };
-                                            if !send(&mut write, text(&m), gone_at).await {
+                                            if lost(&mut broken, send(&mut write, text(&m), gone_at).await) {
                                                 break;
                                             }
                                         }
@@ -401,7 +413,7 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
                                                 ok: false,
                                                 error: Some("この更新の命令は、このバージョンの gasho-senju には読めませんでした（知らない欄があります）。".into()),
                                             };
-                                            if !send(&mut write, text(&m), gone_at).await {
+                                            if lost(&mut broken, send(&mut write, text(&m), gone_at).await) {
                                                 break;
                                             }
                                         }
@@ -422,7 +434,7 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
                             Some((from, m, view)) = answered.recv(), if ready => {
                                 if from == conn {
                                     outstanding = outstanding.saturating_sub(1);
-                                    if !send(&mut write, text(&m), gone_at).await {
+                                    if lost(&mut broken, send(&mut write, text(&m), gone_at).await) {
                                         break;
                                     }
                                     senju.saw(view);
@@ -430,7 +442,7 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
                             }
                             Ok(()) = changes.changed(), if ready => {
                                 changes.mark_unchanged();
-                                if !send(&mut write, status(), gone_at).await {
+                                if lost(&mut broken, send(&mut write, status(), gone_at).await) {
                                     break;
                                 }
                             }
@@ -442,7 +454,7 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
                                     turned_away.store(true, Ordering::SeqCst);
                                     pending = Some((release, Instant::now() + RESTART_WITHIN));
                                 }
-                                if !send(&mut write, status(), gone_at).await {
+                                if lost(&mut broken, send(&mut write, status(), gone_at).await) {
                                     break;
                                 }
                             }
@@ -493,7 +505,7 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
         let (code, reason) = close.unwrap_or_else(|| {
             let silent = ready && Instant::now() >= gone_at;
             let why = silent.then(|| format!("nothing came for {} s", SILENT_FOR.as_secs()));
-            (u16::from(CloseCode::Abnormal), why.or(broken).unwrap_or_default())
+            (u16::from(CloseCode::Abnormal), broken.or(why).unwrap_or_default())
         });
         if !ready {
             let why = if !reason.is_empty() {

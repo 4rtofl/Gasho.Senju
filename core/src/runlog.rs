@@ -44,6 +44,14 @@ pub fn say(level: Level, module: &str, said: Arguments) {
     }
 }
 
+/// Says something to whoever sees the standard error, and keeps it out of the log: it may have what the person typed.
+pub fn show(level: Level, said: &str) {
+    match gasho_log::global() {
+        Some(log) => log.only_mirror(level, said),
+        None => eprintln!("gasho-senju: {said}"),
+    }
+}
+
 /// The part a line is from, by its module: `hub` for gasho_senju_core::hub, `wayland::bus` for gasho_senju_wayland::bus.
 fn from(module: &str) -> &str {
     let m = module.strip_prefix("gasho_senju_").unwrap_or(module);

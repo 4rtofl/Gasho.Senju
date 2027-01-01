@@ -7,14 +7,16 @@
 //! what was typed: a text is recorded by how many characters it has, and [`scrub_typed`] has the records of the versions
 //! before, which kept it, be the same (4rtofl/Gasho.Epic#2232).
 //!
-//! Whoever writes to a record, starts it again or rewrites it holds the lock of `<name>.lock` beside it meanwhile.
+//! Whoever writes to a record, starts it again or rewrites it holds the lock of `<name>.lock` beside it meanwhile. Where
+//! that lock cannot be taken, lines are added all the same, and nothing else is done: another one's line could be lost.
 use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gasho_protocol::{ScreenCommand, ScreenResult, ScreenSession};
@@ -30,14 +32,20 @@ const SCRUB_TRIES: usize = 3;
 pub struct Record {
     /// Where it is kept (Windows' menu turns the record on and off).
     path: Mutex<Option<PathBuf>>,
+    /// It was said that the lock cannot be taken.
+    unlocked: AtomicBool,
 }
 
 /// Where the record is kept: GASHO_SENJU_LOG, else $XDG_STATE_HOME/gasho/senju.jsonl (~/.local/state), and
 /// %LOCALAPPDATA%\gasho\senju.jsonl on Windows.
 pub fn default_path() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("GASHO_SENJU_LOG") {
-        return Some(PathBuf::from(p));
-    }
+    std::env::var_os("GASHO_SENJU_LOG")
+        .map(PathBuf::from)
+        .or_else(usual_path)
+}
+
+/// Where the record is kept when nothing says otherwise.
+fn usual_path() -> Option<PathBuf> {
     if cfg!(windows) {
         let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
         return Some(local.join("gasho").join("senju.jsonl"));
@@ -47,6 +55,18 @@ pub fn default_path() -> Option<PathBuf> {
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("state")))?;
     Some(state.join("gasho").join("senju.jsonl"))
+}
+
+/// Every place a start of gasho-senju rewrites a record in: where it is kept now (`log`: the arguments' `--log`), and
+/// where it was before the person said another place.
+pub fn places(log: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut places: Vec<PathBuf> = Vec::new();
+    for p in [log, default_path(), usual_path()].into_iter().flatten() {
+        if !places.contains(&p) {
+            places.push(p);
+        }
+    }
+    places
 }
 
 fn now_ms() -> u64 {
@@ -74,24 +94,36 @@ fn open(o: &mut OpenOptions, path: &Path) -> io::Result<File> {
 struct Turn(#[allow(dead_code)] Option<File>);
 
 impl Turn {
-    /// Waits for the turn: the others hold it while they write a line, or rewrite the file once. Where there is no lock
-    /// to take (a file system without them, a record that is no file), it goes on without.
-    fn take(path: &Path) -> Turn {
+    /// Waits for the turn: the others hold it while they write a line, or rewrite the file once. A record that is no
+    /// file (/dev/null) has no turns. An error: the lock cannot be taken (its file cannot be made or written, or the file
+    /// system has none).
+    fn take(path: &Path) -> io::Result<Turn> {
         if fs::metadata(path).is_ok_and(|m| !m.is_file()) {
-            return Turn(None);
+            return Ok(Turn(None));
         }
         // Open to write, not only to append: Windows locks no file else.
         let lock = open(
             OpenOptions::new().create(true).read(true).write(true).truncate(false),
             &beside(path, ".lock"),
-        )
-        .ok()
-        .filter(|f| f.lock().is_ok());
-        Turn(lock)
+        )?;
+        lock.lock()?;
+        Ok(Turn(Some(lock)))
     }
 }
 
-fn append(path: &Path, line: &str) -> io::Result<()> {
+/// Whether the file at `path` ends within a line: gasho-senju was ended while it wrote one.
+fn ends_within_a_line(path: &Path) -> bool {
+    let last = || -> io::Result<u8> {
+        let mut f = File::open(path)?;
+        f.seek(SeekFrom::End(-1))?;
+        let mut last = [0u8];
+        f.read_exact(&mut last).map(|()| last[0])
+    };
+    last().is_ok_and(|b| b != b'\n')
+}
+
+/// Adds `line` to the record at `path`. Gives why the lock could not be taken, if it was added without.
+fn append(path: &Path, line: &str) -> io::Result<Option<io::Error>> {
     if let Some(dir) = path.parent() {
         let mut d = fs::DirBuilder::new();
         d.recursive(true);
@@ -99,11 +131,24 @@ fn append(path: &Path, line: &str) -> io::Result<()> {
         d.mode(0o700);
         d.create(dir)?;
     }
-    let _turn = Turn::take(path);
-    if fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > MAX_BYTES) {
+    let turn = Turn::take(path);
+    let is_file = |m: &fs::Metadata| m.is_file();
+    if turn.is_ok()
+        && fs::metadata(path)
+            .ok()
+            .filter(is_file)
+            .is_some_and(|m| m.len() > MAX_BYTES)
+    {
         let _ = fs::rename(path, beside(path, ".1"));
     }
-    open(OpenOptions::new().create(true).append(true), path)?.write_all(line.as_bytes())
+    let torn = fs::metadata(path).ok().filter(is_file).is_some() && ends_within_a_line(path);
+    let text = if torn {
+        Cow::Owned(format!("\n{line}"))
+    } else {
+        Cow::Borrowed(line)
+    };
+    open(OpenOptions::new().create(true).append(true), path)?.write_all(text.as_bytes())?;
+    Ok(turn.err())
 }
 
 /// Has a command that types be recorded by how many characters it types: whether it was one with its text.
@@ -122,35 +167,120 @@ fn without_typed(command: &mut Value) -> bool {
     true
 }
 
-/// A line of a record without the text typed, when it has one.
-fn scrubbed(line: &[u8]) -> Option<String> {
-    let line = std::str::from_utf8(line).ok().filter(|l| l.contains("\"type_text\""))?;
-    let mut v: Value = serde_json::from_str(line).ok()?;
-    if v["kind"] != "command" || !without_typed(v.get_mut("command")?) {
+fn find(line: &[u8], what: &[u8]) -> Option<usize> {
+    line.windows(what.len()).position(|w| w == what)
+}
+
+/// Where the JSON string that starts at `at` ends (after its closing quote), or the line does.
+fn string_end(line: &[u8], at: usize) -> usize {
+    let mut i = at + 1;
+    while i < line.len() {
+        match line[i] {
+            b'\\' => i += 2,
+            b'"' => return i + 1,
+            _ => i += 1,
+        }
+    }
+    line.len()
+}
+
+/// Where the JSON value that starts at `at` ends, or the line does.
+fn value_end(line: &[u8], at: usize) -> usize {
+    let (mut i, mut depth) = (at, 0usize);
+    while i < line.len() {
+        match line[i] {
+            b'"' => {
+                i = string_end(line, i);
+                continue;
+            }
+            b'{' | b'[' => depth += 1,
+            b',' | b'}' | b']' if depth == 0 => return i,
+            b'}' | b']' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    line.len()
+}
+
+/// Where what was typed starts in a line, as gasho-senju writes them, that may be cut anywhere: the `text` of its
+/// `command`. Only a command that types has one, so that its type need not be there: on Linux and macOS, it comes after
+/// the text. (A `"` within a text has a `\` before it: no text looks like a key.)
+fn typed_at(line: &[u8]) -> Option<usize> {
+    const COMMAND: &[u8] = b"\"command\":{";
+    let mut from = 0;
+    while let Some(i) = find(&line[from..], COMMAND) {
+        let mut at = from + i + COMMAND.len();
+        from = at;
+        while line.get(at) == Some(&b'"') {
+            let key = at;
+            at = string_end(line, at);
+            if line.get(at) != Some(&b':') {
+                break;
+            }
+            if &line[key..at] == b"\"text\"" {
+                return Some(at + 1);
+            }
+            at = value_end(line, at + 1);
+            if line.get(at) == Some(&b',') {
+                at += 1;
+            }
+        }
+    }
+    None
+}
+
+/// A line of a record without the text typed, when it has one. One that does not read (gasho-senju was ended while it
+/// wrote it) ends where the text started.
+fn scrubbed(line: &[u8]) -> Option<Vec<u8>> {
+    let end = line.iter().rposition(|b| !b"\r\n".contains(b)).map_or(0, |i| i + 1);
+    let (line, end) = line.split_at(end);
+    let types = find(line, b"\"type_text\"").is_some();
+    let typed = typed_at(line);
+    if !types && typed.is_none() {
         return None;
     }
-    Some(v.to_string() + &line[line.trim_end().len()..])
+    if let Ok(mut v) = serde_json::from_slice::<Value>(line) {
+        if v["kind"] != "command" || !without_typed(v.get_mut("command")?) {
+            return None;
+        }
+        return Some([v.to_string().as_bytes(), end].concat());
+    }
+    // One that types, however it is written.
+    const TEXT: &[u8] = b"\"text\":";
+    let at = typed.or_else(|| find(line, TEXT).map(|i| i + TEXT.len()))?;
+    (at < line.len()).then(|| [&line[..at], end].concat())
 }
+
+/// The steps of rewriting a file, for the tests to stop it at: the new one is written; it is on the disk, and not in
+/// its place yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Written,
+    Synced,
+}
+
+type At<'a> = &'a mut dyn FnMut(Step, &Path) -> io::Result<()>;
 
 /// Has the record at `path` and the one before it (`<name>.1`), as the versions before kept them, hold how many
 /// characters were typed in place of what was typed: how many lines changed. Every other line stays as it is. Done
-/// again on a record that has none, it writes nothing; stopped half way, the record is as it was.
+/// again on a record that has none, it writes nothing; stopped half way, or without the lock, the record is as it was.
 pub fn scrub_typed(path: &Path) -> io::Result<usize> {
-    scrub_typed_with(path, &mut |_| {})
+    scrub_typed_with(path, &mut |_, _| Ok(()))
 }
 
-/// [`scrub_typed`], which calls `written` when a file's new one is written, and not in its place yet.
-fn scrub_typed_with(path: &Path, written: &mut dyn FnMut(&Path)) -> io::Result<usize> {
+/// [`scrub_typed`], which calls `step` at each step of a file.
+fn scrub_typed_with(path: &Path, step: At) -> io::Result<usize> {
     let kept = [path.to_path_buf(), beside(path, ".1")];
     let is_file = |p: &PathBuf| fs::metadata(p).is_ok_and(|m| m.is_file());
     if !kept.iter().any(is_file) {
         return Ok(0);
     }
-    let _turn = Turn::take(path);
+    let _turn = Turn::take(path)?;
     let mut changed = Ok(0);
     for p in kept.iter().filter(|p| is_file(p)) {
         // Where a link leads: the link stays one.
-        let done = fs::canonicalize(p).and_then(|p| scrub_file(&p, written));
+        let done = fs::canonicalize(p).and_then(|p| scrub_file(&p, step));
         changed = match (changed, done) {
             (Ok(a), Ok(b)) => Ok(a + b),
             (Err(e), _) | (_, Err(e)) => Err(e),
@@ -159,22 +289,40 @@ fn scrub_typed_with(path: &Path, written: &mut dyn FnMut(&Path)) -> io::Result<u
     changed
 }
 
-/// The new files of `path` that a gasho-senju left when it was stopped half way.
-fn take_away_left(path: &Path) {
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
-        return;
-    };
-    let start = format!("{name}.scrub.");
+/// The name of the `n`th new file of the record `name`.
+fn new_name(name: &str, n: usize) -> String {
+    format!("{name}.scrub.{}-{}-{n}.tmp", std::process::id(), now_ms())
+}
+
+/// Whether `file` is a name that [`new_name`] gives for `name`.
+fn is_new_name(file: &str, name: &str) -> bool {
+    let numbers = file
+        .strip_prefix(name)
+        .and_then(|f| f.strip_prefix(".scrub."))
+        .and_then(|f| f.strip_suffix(".tmp"));
+    numbers.is_some_and(|f| {
+        let parts: Vec<&str> = f.split('-').collect();
+        let number = |p: &&str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+        parts.len() == 3 && parts.iter().all(number)
+    })
+}
+
+/// The new files of the record `name` in `dir` that a gasho-senju left when it was stopped half way. Only in turn: none
+/// is being written then.
+fn take_away_left(dir: &Path, name: &str) {
     for e in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let n = e.file_name();
-        if n.to_str().is_some_and(|n| n.starts_with(&start) && n.ends_with(".tmp")) {
+        if e.file_name().to_str().is_some_and(|n| is_new_name(n, name)) {
             let _ = fs::remove_file(e.path());
         }
     }
 }
 
-fn scrub_file(path: &Path, written: &mut dyn FnMut(&Path)) -> io::Result<usize> {
-    take_away_left(path);
+/// Rewrites the record at `path`, in turn.
+fn scrub_file(path: &Path, step: At) -> io::Result<usize> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return Err(io::ErrorKind::InvalidFilename.into());
+    };
+    take_away_left(dir, name);
     for n in 0..SCRUB_TRIES {
         let old = fs::read(path)?;
         let mut changed = 0;
@@ -183,7 +331,7 @@ fn scrub_file(path: &Path, written: &mut dyn FnMut(&Path)) -> io::Result<usize> 
             let line = match scrubbed(line) {
                 Some(l) => {
                     changed += 1;
-                    Cow::Owned(l.into_bytes())
+                    Cow::Owned(l)
                 }
                 None => Cow::Borrowed(line),
             };
@@ -192,31 +340,32 @@ fn scrub_file(path: &Path, written: &mut dyn FnMut(&Path)) -> io::Result<usize> 
         if changed == 0 {
             return Ok(0);
         }
-        let to = beside(path, &format!(".scrub.{}-{}-{n}.tmp", std::process::id(), now_ms()));
-        let put = (|| {
-            let mut f = open(OpenOptions::new().create_new(true).write(true), &to)?;
-            f.write_all(&new)?;
-            f.sync_all()?;
-            drop(f);
-            written(path);
-            if fs::metadata(path)?.len() != old.len() as u64 {
-                return Ok(false);
-            }
-            fs::rename(&to, path)?;
-            Ok(true)
-        })();
-        match put {
-            Ok(true) => return Ok(changed),
-            Ok(false) => {
-                let _ = fs::remove_file(&to);
-            }
-            Err(e) => {
-                let _ = fs::remove_file(&to);
-                return Err(e);
-            }
+        let to = dir.join(new_name(name, n));
+        // Made here, or left alone.
+        let file = open(OpenOptions::new().create_new(true).write(true), &to)?;
+        let put = put_in_place(file, &new, &to, path, old.len() as u64, step);
+        if !matches!(put, Ok(true)) {
+            let _ = fs::remove_file(&to);
+        }
+        if put? {
+            return Ok(changed);
         }
     }
     Err(io::Error::other("another gasho-senju has written to it all the while"))
+}
+
+/// Writes `new` to `file`, which is at `to`, and puts it in the place of `path`: not when that is no longer `len` long.
+fn put_in_place(mut file: File, new: &[u8], to: &Path, path: &Path, len: u64, step: At) -> io::Result<bool> {
+    file.write_all(new)?;
+    step(Step::Written, path)?;
+    file.sync_all()?;
+    drop(file);
+    step(Step::Synced, path)?;
+    if fs::metadata(path)?.len() != len {
+        return Ok(false);
+    }
+    fs::rename(to, path)?;
+    Ok(true)
 }
 
 /// `result` as recorded: its image by its size, not its data.
@@ -234,12 +383,16 @@ pub fn without_image(result: &ScreenResult) -> Value {
 impl Record {
     /// Keeps nothing.
     pub fn none() -> Record {
-        Record { path: Mutex::new(None) }
+        Record {
+            path: Mutex::new(None),
+            unlocked: AtomicBool::new(false),
+        }
     }
 
     pub fn at(path: PathBuf) -> Record {
         Record {
             path: Mutex::new(Some(path)),
+            unlocked: AtomicBool::new(false),
         }
     }
 
@@ -260,8 +413,17 @@ impl Record {
         let kept = self.kept();
         let Some(path) = &*kept else { return };
         line["at"] = json!(now_ms());
-        if let Err(e) = append(path, &format!("{line}\n")) {
-            crate::log_warn!("cannot keep the record in {}: {e}", path.display());
+        match append(path, &format!("{line}\n")) {
+            Ok(None) => {}
+            Ok(Some(e)) => {
+                if !self.unlocked.swap(true, Ordering::SeqCst) {
+                    crate::log_warn!(
+                        "the lock of the record {} cannot be taken ({e}): lines are added to it, and it is not started again when it grows",
+                        path.display()
+                    );
+                }
+            }
+            Err(e) => crate::log_warn!("cannot keep the record in {}: {e}", path.display()),
         }
     }
 

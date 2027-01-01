@@ -321,19 +321,79 @@ fn start(_: &RunArgs, _: Record) -> Result<Arc<Senju>, String> {
 /// What every start of gasho-senju does first, on each machine: it keeps the log of this run from here on. `log` is
 /// what the arguments say of the record. The records that the versions before kept lose the texts typed, whether or not
 /// the record is kept now.
+///
+/// A gasho-senju of a version before keeps its record's file open, and would write on to the one that was replaced. It
+/// has ended by now where install.sh or a person starts this one in its place, on Linux after an update (this one is the
+/// same process), and on Windows (one runs for a registration). On macOS, an update opens this one first: the records
+/// wait for that one's end.
 fn begin(log: &Option<Option<std::path::PathBuf>>) {
     gasho_senju_core::runlog::start();
-    let Some(path) = log.clone().flatten().or_else(record::default_path) else {
-        return;
-    };
-    match record::scrub_typed(&path) {
-        Ok(0) => {}
-        Ok(n) => gasho_senju_core::log_info!("took the typed texts out of {n} lines of the record {}", path.display()),
-        Err(e) => gasho_senju_core::log_warn!(
-            "the typed texts are still in the record {}, until the next start: {e}",
-            path.display()
-        ),
+    let records = record::places(log.clone().flatten());
+    #[cfg(target_os = "macos")]
+    {
+        let before = others();
+        if !before.is_empty() {
+            std::thread::spawn(move || {
+                if ended(&before, others, BEFORE_ENDS_WITHIN) {
+                    rewrite(&records);
+                } else {
+                    gasho_senju_core::log_warn!(
+                        "another gasho-senju runs: the records of the versions before are rewritten at the next start"
+                    );
+                }
+            });
+            return;
+        }
     }
+    rewrite(&records);
+}
+
+fn rewrite(records: &[std::path::PathBuf]) {
+    for path in records {
+        match record::scrub_typed(path) {
+            Ok(0) => {}
+            Ok(n) => {
+                gasho_senju_core::log_info!("took the typed texts out of {n} lines of the record {}", path.display())
+            }
+            Err(e) => gasho_senju_core::log_warn!(
+                "the typed texts are still in the record {}, until the next start: {e}",
+                path.display()
+            ),
+        }
+    }
+}
+
+/// How long the records wait for the gasho-senju that ran before this one to end.
+#[cfg(target_os = "macos")]
+const BEFORE_ENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The other gasho-senju of this user that run, as install.sh finds them.
+#[cfg(target_os = "macos")]
+fn others() -> Vec<u32> {
+    let found = std::process::Command::new("/bin/sh")
+        .args(["-c", "/usr/bin/pgrep -U \"$(/usr/bin/id -u)\" -x gasho-senju"])
+        .env_remove(CODE_ENV)
+        .stdin(std::process::Stdio::null())
+        .output();
+    let found = found.map(|o| o.stdout).unwrap_or_default();
+    String::from_utf8_lossy(&found)
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .filter(|pid| *pid != std::process::id())
+        .collect()
+}
+
+/// Waits until none of `before` is among those that `run`: whether that was so `within`.
+#[cfg(any(target_os = "macos", test))]
+fn ended(before: &[u32], run: impl Fn() -> Vec<u32>, within: std::time::Duration) -> bool {
+    let end = std::time::Instant::now() + within;
+    while run().iter().any(|pid| before.contains(pid)) {
+        if std::time::Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    true
 }
 
 #[cfg(not(windows))]
@@ -465,6 +525,22 @@ fn stderr_is_nowhere() -> bool {
     }
 }
 
+/// Why gasho-senju ends with an error, for whoever started it.
+struct Failure {
+    said: String,
+    /// It has words that the log must not keep: why is in it already, without them.
+    shown_only: bool,
+}
+
+impl From<String> for Failure {
+    fn from(said: String) -> Failure {
+        Failure {
+            said,
+            shown_only: false,
+        }
+    }
+}
+
 fn main() -> ExitCode {
     // The window to register, which gasho-senju opens as a process of its own: what it writes goes to that gasho-senju.
     #[cfg(windows)]
@@ -489,8 +565,8 @@ fn main() -> ExitCode {
         Some(c @ ("register" | "run" | "version" | "--version" | "help" | "--help" | "-h")) => (c, &args[1..]),
         _ => ("run", &args[..]),
     };
-    let result = match command {
-        "register" => register_with(rest).map(|_| ExitCode::SUCCESS),
+    let result: Result<ExitCode, Failure> = match command {
+        "register" => register_with(rest).map(|_| ExitCode::SUCCESS).map_err(Into::into),
         "version" | "--version" => {
             println!("gasho-senju {}", gasho_senju_core::VERSION);
             Ok(ExitCode::SUCCESS)
@@ -502,10 +578,15 @@ fn main() -> ExitCode {
         #[cfg(windows)]
         _ => tray::run(rest, resident, console).map(|_| ExitCode::SUCCESS),
         #[cfg(not(windows))]
-        _ => run(rest),
+        _ => run(rest).map_err(Into::into),
     };
-    result.unwrap_or_else(|e| {
-        gasho_senju_core::log_error!("{e}");
+    result.unwrap_or_else(|failure| {
+        let e = failure.said;
+        if failure.shown_only {
+            gasho_senju_core::runlog::show(gasho_senju_core::runlog::Level::Error, &e);
+        } else {
+            gasho_senju_core::log_error!("{e}");
+        }
         // Without a console, nobody would see it.
         #[cfg(windows)]
         if !console {
@@ -526,6 +607,21 @@ mod tests {
 
     fn env<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         move |k| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+    }
+
+    #[test]
+    fn the_records_wait_for_the_gasho_senju_that_ran_before_and_not_for_ever() {
+        use std::cell::Cell;
+        use std::time::Duration;
+        let asked = Cell::new(0);
+        // 8 started later: it is not waited for.
+        let run = || {
+            asked.set(asked.get() + 1);
+            if asked.get() < 3 { vec![7, 8] } else { vec![8] }
+        };
+        assert!(ended(&[7], run, Duration::from_secs(60)));
+        assert_eq!(asked.get(), 3);
+        assert!(!ended(&[7], || vec![7], Duration::ZERO));
     }
 
     #[test]

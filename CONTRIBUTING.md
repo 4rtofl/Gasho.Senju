@@ -28,13 +28,30 @@ main のルールセットは、PR に次のチェックを求めます。すべ
 - `clippy (windows-x64)`
 - `test (windows-x64)`（Windows のランナーの画面で、Windows の試験も流す。下の「Windows の試験」）
 - `darwin-arm64`（macOS の lint と試験を 1 つの job で流す。macOS のランナーは少なく、組織のリポジトリで取り合うので、空きを 1 回だけ待つ。試験の step（`cargo test (on the screen)`。macOS のランナーの画面で、macOS の試験も流す。下の「macOS の試験」）のあとに、試験が落ちても `cargo clippy` と `the scripts' syntax` を流し、どれが落ちたかは step に出る。[4rtofl/Gasho.Epic#1165](https://github.com/4rtofl/Gasho.Epic/issues/1165)）
-- `scripts`（`ci.yml`。リリースのスクリプト `scripts/*.ts` と `scripts/install.sh` の試験と、egpui と gpui が Windows のものにだけ入ることの確かめ（`cargo tree`。組まない）。`node --test scripts/*.test.ts`）
+- `changes`（`ci.yml` と `build.yml`。重い手順を省けるかを決める。下の「重い手順を省く変更」）
+- `scripts`（`ci.yml`。リリースのスクリプト `scripts/*.ts` と `scripts/install.sh` の試験と、重い手順を省く決まりの試験（`scripts/light.test.ts`）と、egpui と gpui が Windows のものにだけ入ることの確かめ（`cargo tree`。組まない）。`node --test scripts/*.test.ts`）
 - `install-worker`（`ci.yml`。`gasho.4rtofl.org/senju/` を返す Worker `infra/install` の試験。`(cd infra/install && npm test)`）
 - `build (linux-x64)`（`build.yml`。すべての PR で、linux-x64 をリリースと同じ形で組む。下の「バイナリを受け取る」）
 - `run (linux-x64, <image>)`（`build.yml`。組んだものを、Ubuntu 22.04・24.04、Debian 12・13、Fedora、Arch Linux のコンテナーで、PipeWire のライブラリだけを入れて起動する）
 - `native (darwin-arm64)`・`native (linux-x64)`・`native (windows-x64)`・`pack`（`release.yml` の試し。`release.yml`・`scripts/`・`macos/scripts/` を変えた PR だけ。下の「リリース」）
 
 必須のチェックや、下の「手元で確かめる」のコマンドを変えたときは、このファイルを同じ PR で直します。[Gasho.Epic の CONTRIBUTING.md](https://github.com/4rtofl/Gasho.Epic/blob/main/CONTRIBUTING.md) の必須のチェックの表も、同じ親の Issue の中で直します（[この決まりを変えるとき](https://github.com/4rtofl/Gasho.Epic/blob/main/CONTRIBUTING.md#この決まりを変えるとき)）。
+
+### 重い手順を省く変更
+
+製品コードに触れない PR では、ビルド・clippy・`cargo test` を省きます（[4rtofl/Gasho.Epic#2221](https://github.com/4rtofl/Gasho.Epic/issues/2221)）。省くのは、PR で変えたファイルが、すべて次のどれかのときだけです。一覧は [`scripts/light.ts`](scripts/light.ts) にあります。
+
+- 根の `*.md`、`docs/`、`infra/`、`LICENSES/`、`REUSE.toml`
+- `.github/ISSUE_TEMPLATE/`、`.github/chusai.json`、`.github/workflows/chusai.yml`、`.github/workflows/sub-pr-auto-merge.yml`
+
+ほかのファイルを 1 つでも変えた・足した・消したとき、一覧の中と外のあいだで名前を変えたとき、変えたファイルを決められないとき、判定が落ちたときは、すべて流します。main への push と、手で流した `build.yml` でも、すべて流します。
+
+省いたときは、次のようになります。
+
+- `clippy`・`test`（linux-x64・Wayland・windows-x64）、`darwin-arm64`、`build (linux-x64)`、`run (linux-x64, <image>)` は、手順を流さずに、同じ名前で成功します。macOS と Windows のランナーは使いません。Artifact（`build-linux-x64`・`windows-exe` など）は作りません
+- `fmt`（`reuse lint` も）・`scripts`・`install-worker` は、いつもどおり流れます
+
+判定には、PR のものではなく、マージ先にある `scripts/light.ts` を使います。一覧にファイルを足すのは、製品のビルドにも、省く手順にも使われないこと（`include_str!`・試験やスクリプトの読み込み・workflow）を確かめてからにします。`scripts/` と、PR を確かめる workflow（`ci.yml`・`build.yml`・`release.yml`）は入れません。`ci.yml` と `build.yml` の重い job に手順を足すときは、`if: needs.changes.outputs.light != 'true'` を付けます（付け忘れると `scripts/light.test.ts` が落ちます）。
 
 ## 手元で確かめる
 
@@ -43,7 +60,7 @@ PR を出す前に、手元で流すのは次の軽い確かめだけです（[G
 ```sh
 cargo fmt --all --check
 pipx run reuse==6.3.0 lint
-node --test scripts/*.test.ts      # リリースのスクリプトか install.sh か Rust の依存を変えたとき（Node.js 24 と cargo）
+node --test scripts/*.test.ts      # scripts/ か Rust の依存か ci.yml・build.yml を変えたとき（Node.js 24 と cargo）
 (cd infra/install && npm test)     # infra/install の Worker を変えたとき（Node.js 24）
 ```
 

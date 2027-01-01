@@ -19,6 +19,13 @@
 # see the loader's error docs/usage.md quotes, then with the package it says.
 #
 # No Swatinem/rust-cache: a release's build is built from nothing, as here.
+#
+# A pull request that touches nothing of the program (documents, infra/: the list is in scripts/light.ts) leaves out the
+# heavy jobs' steps (4rtofl/Gasho.Epic#2221). The job `changes` judges. In a run by hand, and when the judgement fails,
+# its output is empty and every step runs: the heavy jobs have `if: ${{ !cancelled() }}`, as without it they would be
+# skipped when `changes` fails, and a skipped required check counts as passed. The jobs themselves are never skipped, so
+# that the checks keep their names (a skipped job's matrix is not written into its name). A step put into a heavy job
+# takes `if: needs.changes.outputs.light != 'true'`; scripts/light.test.ts checks all of this.
 name: Build
 
 on:
@@ -33,21 +40,54 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build:
-    name: build (linux-x64)
+  # Whether the pull request touches nothing of the program (scripts/light.ts): then light is "true", and the heavy
+  # jobs leave out their steps.
+  changes:
+    name: changes
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    container: ubuntu:22.04
+    timeout-minutes: 5
+    outputs:
+      light: ${{ steps.light.outputs.light }}
     steps:
-      # git in the container, for checkout to make a repository there.
-      - run: apt-get update && apt-get install -y --no-install-recommends ca-certificates git
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2 # the merge commit, and its first parent to compare it with
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: scripts/linux-deps.sh
+      # Main's script, so that a pull request does not judge itself.
+      - id: light
+        continue-on-error: true
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git show HEAD^1:scripts/light.ts > "$RUNNER_TEMP/light.mts"
+          node "$RUNNER_TEMP/light.mts"
+
+  build:
+    name: build (linux-x64)
+    needs: changes
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    container: ${{ needs.changes.outputs.light != 'true' && 'ubuntu:22.04' || '' }} # '' is none
+    steps:
+      # git in the container, for checkout to make a repository there.
+      - if: needs.changes.outputs.light != 'true'
+        run: apt-get update && apt-get install -y --no-install-recommends ca-certificates git
+      - if: needs.changes.outputs.light != 'true'
+        uses: actions/checkout@v4
+      - if: needs.changes.outputs.light != 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - if: needs.changes.outputs.light != 'true'
+        run: scripts/linux-deps.sh
       # Checks that it needs no newer glibc than Ubuntu 22.04's and no library but glibc's, libgcc's and PipeWire's.
-      - run: node scripts/native.ts linux-x64
-      - uses: actions/upload-artifact@v4
+      - if: needs.changes.outputs.light != 'true'
+        run: node scripts/native.ts linux-x64
+      - if: needs.changes.outputs.light != 'true'
+        uses: actions/upload-artifact@v4
         with:
           name: build-linux-x64
           path: native/linux-x64/gasho-senju
@@ -57,9 +97,10 @@ jobs:
 
   run:
     name: run (linux-x64, ${{ matrix.image }})
-    needs: build
+    needs: [changes, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
-    container: ${{ matrix.image }}
+    container: ${{ needs.changes.outputs.light != 'true' && matrix.image || '' }} # '' is none
     strategy:
       fail-fast: false
       matrix:
@@ -77,13 +118,16 @@ jobs:
           - image: archlinux:latest
             install: pacman -Sy --noconfirm libpipewire
     steps:
-      - uses: actions/download-artifact@v4
+      - if: needs.changes.outputs.light != 'true'
+        uses: actions/download-artifact@v4
         with:
           name: build-linux-x64
           path: bin
-      - run: chmod +x bin/gasho-senju
+      - if: needs.changes.outputs.light != 'true'
+        run: chmod +x bin/gasho-senju
       # Without PipeWire's library, the loader stops it before it starts (docs/usage.md「Linux」).
-      - name: without libpipewire
+      - if: needs.changes.outputs.light != 'true'
+        name: without libpipewire
         shell: bash
         run: |
           if out=$(bin/gasho-senju version 2>&1); then
@@ -92,8 +136,10 @@ jobs:
             echo "$out"
             grep -q 'libpipewire-0.3.so.0: cannot open shared object file' <<<"$out"
           fi
-      - run: ${{ matrix.install }}
-      - name: with libpipewire
+      - if: needs.changes.outputs.light != 'true'
+        run: ${{ matrix.install }}
+      - if: needs.changes.outputs.light != 'true'
+        name: with libpipewire
         shell: bash
         run: |
           out=$(bin/gasho-senju version)

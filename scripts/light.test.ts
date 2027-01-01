@@ -174,7 +174,7 @@ describe("the workflows", () => {
     for (const w of WORKFLOWS) {
       const step = jobs[w].changes.steps.find((s) => s.id === "light");
       assert.match(step?.text ?? "", /^        continue-on-error: true$/m, w);
-      assert.match(jobs[w].changes.steps[0].text, /^          fetch-depth: 2$/m, w);
+      assert.match(jobs[w].changes.steps[0].text, /^          fetch-depth: 2\b/m, w);
     }
     // Without `if`, a job whose `needs` failed is skipped, and a skipped required check counts as passed.
     for (const { where, id, job } of heavy) {

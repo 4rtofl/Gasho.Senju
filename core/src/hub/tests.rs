@@ -1324,3 +1324,74 @@ async fn the_commands_it_still_has_are_answered_before_it_starts_again() {
     assert_eq!(ended(run).await, End::Updated("9.9.9".into()));
     assert_eq!(std::fs::read(installed(dir.path())).unwrap(), ARCHIVE);
 }
+
+/// The log is one for a process: the test runs itself again as one of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn why_the_gasho_server_cannot_be_connected_to_is_in_the_log() {
+    const DIR: &str = "GASHO_SENJU_TEST_HUB_RUNLOG";
+    let Some(dir) = std::env::var_os(DIR).map(PathBuf::from) else {
+        let dir = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "hub::tests::why_the_gasho_server_cannot_be_connected_to_is_in_the_log",
+                "--exact",
+            ])
+            .env(DIR, dir.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        let lines = gasho_senju_testhub::runlog(dir.path());
+        let whys: Vec<&str> = lines
+            .iter()
+            .filter(|l| l["level"] == "warn" && l["from"] == "hub")
+            .map(|l| l["text"].as_str().unwrap())
+            .filter(|t| t.starts_with("cannot connect to ws://127.0.0.1:"))
+            .collect();
+        // Nothing listens there; then what listens is no Gasho server. Each is said once, not at each of the tries.
+        assert_eq!(whys.len(), 2, "{lines:?}");
+        assert!(whys[0].contains("/ws/senju: IO error: "), "{whys:?}");
+        assert!(whys[1].contains("HTTP error: 404"), "{whys:?}");
+        return;
+    };
+    crate::runlog::start_with(crate::runlog::options(dir.clone()));
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = l.local_addr().unwrap();
+    drop(l);
+    let s = senju();
+    let run = connect(&s, &format!("http://{at}"), None);
+    // The first try has failed (on Windows a refusal takes its time), and some after it.
+    let said = || {
+        let lines = gasho_senju_testhub::runlog(&dir);
+        lines
+            .iter()
+            .any(|l| l["text"].as_str().unwrap().starts_with("cannot connect"))
+    };
+    for _ in 0..400 {
+        if said() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let l = TcpListener::bind(at).await.unwrap();
+    for _ in 0..4 {
+        let (mut s, _) = l.accept().await.unwrap();
+        let mut asked = [0u8; 4096];
+        let _ = s.read(&mut asked).await;
+        let _ = s
+            .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+            .await;
+        let _ = s.shutdown().await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    run.abort();
+}
+
+#[test]
+fn a_reason_that_stays_is_said_the_first_time_and_every_tenth() {
+    let mut u = Unconnected::default();
+    let said: Vec<u32> = (0..25).filter_map(|_| u.again("refused")).collect();
+    assert_eq!(said, [1, 10, 20]);
+    assert_eq!(u.again("no answer"), Some(1));
+    assert_eq!(u.again("refused"), Some(1));
+}

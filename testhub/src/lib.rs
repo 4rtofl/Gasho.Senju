@@ -57,6 +57,49 @@ pub struct TestHub {
     conns: mpsc::UnboundedReceiver<Senju>,
 }
 
+/// The lines of a run's log in `dir`, the oldest first, those compressed already too.
+pub fn runlog(dir: &std::path::Path) -> Vec<Value> {
+    use std::io::Read;
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .map(|d| d.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    files.sort();
+    let mut text = String::new();
+    for f in files {
+        let name = f.file_name().unwrap().to_string_lossy().into_owned();
+        if name.ends_with(".jsonl") {
+            text += &std::fs::read_to_string(&f).unwrap();
+        } else if name.ends_with(".jsonl.gz") {
+            let gz = std::fs::File::open(&f).unwrap();
+            flate2::read::MultiGzDecoder::new(gz).read_to_string(&mut text).unwrap();
+        }
+    }
+    text.lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+        .collect()
+}
+
+/// Checks the run's log in `dir` of a gasho-senju that connected: it starts with the version, each line has its time
+/// and its level, and neither the registration's token nor any of `never` is in it.
+pub fn assert_runlog(dir: &std::path::Path, version: &str, never: &[&str]) {
+    let lines = runlog(dir);
+    let first = lines
+        .first()
+        .unwrap_or_else(|| panic!("no run's log in {}", dir.display()));
+    let said = first["text"].as_str().unwrap();
+    assert!(said.contains(&format!("gasho-senju {version} started")), "{first}");
+    for l in &lines {
+        let at = l["at"].as_str().unwrap();
+        assert!(at.len() == 24 && at.ends_with('Z'), "{l}");
+        assert!(["error", "warn", "info"].contains(&l["level"].as_str().unwrap()), "{l}");
+        for n in never.iter().chain(&[TOKEN]) {
+            assert!(!l.to_string().contains(n), "{l}");
+        }
+    }
+    let connected = |l: &Value| l["text"].as_str().unwrap().starts_with("connected to ws://");
+    assert!(lines.iter().any(connected), "{lines:?}");
+}
+
 /// A gasho-senju the fake Gasho server welcomed.
 pub struct Senju {
     pub hello: Value,

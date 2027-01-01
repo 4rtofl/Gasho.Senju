@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! What a start of gasho-senju does with its files, on every machine and without a desktop (it has no registration, so
-//! it ends before it opens one): the old record of commands keeps no typed text. The folders are the test's own.
+//! it ends before it opens one): it starts the log of the run, and the old record of commands keeps no typed text. The
+//! folders are the test's own.
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -16,12 +17,48 @@ fn start(dir: &Path, args: &[&str]) -> Output {
         .args(args)
         .env("GASHO_SENJU_CONFIG", dir.join("senju.json"))
         .env("GASHO_SENJU_LOG", dir.join("senju.jsonl"))
+        .env("GASHO_SENJU_RUNLOG", dir.join("runlog"))
         .stdin(Stdio::null())
         .output()
         .unwrap();
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && said.contains("not found"), "{said}");
     out
+}
+
+#[test]
+fn a_start_is_in_the_log_with_its_time_its_level_and_its_version_and_why_it_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    start(dir.path(), &[]);
+    start(dir.path(), &[]);
+    let lines = gasho_senju_testhub::runlog(&dir.path().join("runlog"));
+    let started = format!("gasho-senju {} started (pid ", gasho_senju_core::VERSION);
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    for run in lines.chunks(2) {
+        assert!(run[0]["text"].as_str().unwrap().starts_with(&started), "{run:?}");
+        assert_eq!(run[0]["level"], "info");
+        let at = run[0]["at"].as_str().unwrap();
+        assert!(at.len() == 24 && at.starts_with("20") && at.ends_with('Z'), "{at}");
+        assert_eq!(run[1]["level"], "error");
+        assert!(run[1]["text"].as_str().unwrap().contains("not found"), "{run:?}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir.path().join("runlog")), 0o700);
+        for f in std::fs::read_dir(dir.path().join("runlog")).unwrap() {
+            assert_eq!(mode(&f.unwrap().path()), 0o600);
+        }
+    }
+}
+
+#[test]
+fn a_log_that_cannot_be_written_changes_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("runlog"), "no folder").unwrap();
+    start(dir.path(), &[]);
+    assert_eq!(std::fs::read(dir.path().join("runlog")).unwrap(), b"no folder");
 }
 
 #[test]

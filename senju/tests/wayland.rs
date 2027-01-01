@@ -788,6 +788,7 @@ fn senju(bin: &str, display: &str, config: &Path, log: &Path, state: &Path) -> R
             .args(["run", "--log"])
             .arg(log)
             .env("GASHO_SENJU_CONFIG", config)
+            .env("GASHO_SENJU_RUNLOG", config.with_file_name("runlog"))
             .env("XDG_STATE_HOME", state)
             .env("WAYLAND_DISPLAY", display)
             .env("XDG_SESSION_TYPE", "wayland")
@@ -813,6 +814,7 @@ async fn on_a_wayland_desktop_it_waits_for_the_consent_captures_clicks_and_paste
     let out = Command::new(bin)
         .args(["register", "--server", &hub.url, "--code", CODE, "--name", "wayland"])
         .env("GASHO_SENJU_CONFIG", &config)
+        .env("GASHO_SENJU_RUNLOG", config.with_file_name("runlog"))
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -1160,6 +1162,7 @@ async fn started(display: &str, which: &str) -> Started {
     let out = Command::new(bin)
         .args(["register", "--server", &hub.url, "--code", CODE, "--name", "wayland"])
         .env("GASHO_SENJU_CONFIG", &config)
+        .env("GASHO_SENJU_RUNLOG", config.with_file_name("runlog"))
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));

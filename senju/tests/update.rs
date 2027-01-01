@@ -78,6 +78,7 @@ fn register(program: &Path, hub: &TestHub, config: &Path) -> String {
     let out = Command::new(program)
         .args(["register", "--server", &hub.url, "--code", CODE, "--name", "update"])
         .env("GASHO_SENJU_CONFIG", config)
+        .env("GASHO_SENJU_RUNLOG", config.with_file_name("runlog"))
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -151,6 +152,7 @@ fn start(program: &Path, args: &[String], config: &Path, releases: &Releases) ->
     let mut c = Command::new(program);
     c.args(args)
         .env("GASHO_SENJU_CONFIG", config)
+        .env("GASHO_SENJU_RUNLOG", config.with_file_name("runlog"))
         .env("GASHO_SENJU_RELEASES", &releases.url)
         .env_remove("GASHO_SENJU_UPDATED")
         .stdin(Stdio::null());
@@ -354,6 +356,11 @@ async fn an_update_from_gasho_puts_the_new_app_in_its_place_when_it_is_signed_as
         .arg("-n")
         .arg("--env")
         .arg(format!("GASHO_SENJU_CONFIG={}", config.display()))
+        .arg("--env")
+        .arg(format!(
+            "GASHO_SENJU_RUNLOG={}",
+            config.with_file_name("runlog").display()
+        ))
         .arg("--env")
         .arg(format!("GASHO_SENJU_RELEASES={}", releases.url))
         .arg(&installed)

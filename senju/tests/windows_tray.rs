@@ -94,6 +94,7 @@ fn it_is_a_program_of_the_gui_subsystem_whose_commands_write_to_their_console() 
     let out = Command::new(BIN)
         .arg("run")
         .env("GASHO_SENJU_CONFIG", &config)
+        .env("GASHO_SENJU_RUNLOG", config.with_file_name("runlog"))
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -559,6 +560,7 @@ async fn double_clicked_it_registers_stays_in_the_tray_and_its_menu_changes_the_
     let start = || {
         let mut c = Command::new(BIN);
         c.env("GASHO_SENJU_CONFIG", &config)
+            .env("GASHO_SENJU_RUNLOG", config.with_file_name("runlog"))
             .env("GASHO_SENJU_LOG", &log)
             .stdin(Stdio::null());
         c
@@ -722,6 +724,7 @@ async fn closed_or_ended_the_window_to_register_changes_nothing_and_gasho_senju_
     let mut senju = Running(
         Command::new(BIN)
             .env("GASHO_SENJU_CONFIG", &config)
+            .env("GASHO_SENJU_RUNLOG", config.with_file_name("runlog"))
             .env("GASHO_SENJU_LOG", dir.path().join("senju.jsonl"))
             .stdin(Stdio::null())
             .spawn()
@@ -821,6 +824,7 @@ async fn a_stop_key_it_cannot_change_stays_and_the_window_to_register_waits_for_
     let mut senju = Running(
         Command::new(BIN)
             .env("GASHO_SENJU_CONFIG", &config)
+            .env("GASHO_SENJU_RUNLOG", config.with_file_name("runlog"))
             .env("GASHO_SENJU_LOG", dir.path().join("senju.jsonl"))
             .stdin(Stdio::null())
             .spawn()
@@ -909,6 +913,7 @@ async fn closed_at_the_first_registration_gasho_senju_ends() {
     let mut senju = Running(
         Command::new(BIN)
             .env("GASHO_SENJU_CONFIG", &config)
+            .env("GASHO_SENJU_RUNLOG", config.with_file_name("runlog"))
             .stdin(Stdio::null())
             .spawn()
             .unwrap(),
@@ -945,6 +950,7 @@ async fn when_the_window_to_register_does_not_open_it_tells_why_and_the_command(
     let config = dir.path().join("senju.json");
     let child = Command::new(BIN)
         .env("GASHO_SENJU_CONFIG", &config)
+        .env("GASHO_SENJU_RUNLOG", config.with_file_name("runlog"))
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
         .creation_flags(CREATE_SUSPENDED.0)
@@ -962,6 +968,7 @@ async fn when_the_window_to_register_does_not_open_it_tells_why_and_the_command(
     let mut senju = Running(
         Command::new(BIN)
             .env("GASHO_SENJU_CONFIG", &config)
+            .env("GASHO_SENJU_RUNLOG", config.with_file_name("runlog"))
             .env("GASHO_SENJU_LOG", dir.path().join("senju.jsonl"))
             .stdin(Stdio::null())
             .spawn()

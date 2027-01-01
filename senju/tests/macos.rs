@@ -82,7 +82,12 @@ fn open_senju(app: &Path, config: &Path, log: &Path, stderr: Option<&Path>) -> O
     let mut c = Command::new("open");
     c.arg("-n")
         .arg("--env")
-        .arg(format!("GASHO_SENJU_CONFIG={}", config.display()));
+        .arg(format!("GASHO_SENJU_CONFIG={}", config.display()))
+        .arg("--env")
+        .arg(format!(
+            "GASHO_SENJU_RUNLOG={}",
+            config.with_file_name("runlog").display()
+        ));
     if let Some(f) = stderr {
         c.arg("--stderr").arg(f);
     }
@@ -254,6 +259,7 @@ async fn on_a_mac_it_captures_clicks_and_types_japanese_and_the_person_stops_it(
     let out = Command::new(&bin)
         .args(["register", "--server", &hub.url, "--code", CODE, "--name", "mac"])
         .env("GASHO_SENJU_CONFIG", &config)
+        .env("GASHO_SENJU_RUNLOG", config.with_file_name("runlog"))
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -266,6 +272,7 @@ async fn on_a_mac_it_captures_clicks_and_types_japanese_and_the_person_stops_it(
     let out = Command::new(&bin)
         .arg("run")
         .env("GASHO_SENJU_CONFIG", &config)
+        .env("GASHO_SENJU_RUNLOG", config.with_file_name("runlog"))
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -289,6 +296,7 @@ async fn on_a_mac_it_captures_clicks_and_types_japanese_and_the_person_stops_it(
     assert_eq!(conn.hello["platform"], "macos");
     assert_eq!(conn.hello["senjuVersion"], gasho_senju_core::VERSION);
     let status = conn.status().await;
+    gasho_senju_testhub::assert_runlog(&config.with_file_name("runlog"), gasho_senju_core::VERSION, &[]);
     assert_eq!(status["stopped"], false, "{status}");
     let screen = status["screens"]
         .as_array()
@@ -475,6 +483,7 @@ async fn on_a_mac_opened_from_the_finder_it_tells_in_a_window_why_it_ended_by_it
     let out = Command::new(app.join("Contents/MacOS/gasho-senju"))
         .args(["register", "--server", &hub.url, "--code", CODE, "--name", "mac"])
         .env("GASHO_SENJU_CONFIG", &config)
+        .env("GASHO_SENJU_RUNLOG", config.with_file_name("runlog"))
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));

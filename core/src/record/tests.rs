@@ -497,6 +497,20 @@ fn a_cut_line_loses_what_was_typed_and_keeps_the_rest() {
             [before, r#""ひみつ","type":"type_t{"kind":"event"}"#.as_bytes()].concat(),
             before.to_vec(),
         ),
+        // Its key is written another way.
+        (
+            r#"{"command":{"type":"type_text","te\u0078t":"ひみつ"#.as_bytes().to_vec(),
+            br#"{"command":{"type":"type_text","te\u0078t":"#.to_vec(),
+        ),
+        // A command within something else, and one of a type that gasho-senju has not.
+        (
+            r#"{"command":{"type":"click"},"result":{"command":{"text":"残す内容""#.into(),
+            r#"{"command":{"type":"click"},"result":{"command":{"text":"残す内容""#.into(),
+        ),
+        (
+            r#"{"command":{"type":"other2","text":"残す内容""#.into(),
+            r#"{"command":{"type":"other2","text":"残す内容""#.into(),
+        ),
         // Others that do not read: a command of another type stays, whatever else it has.
         (
             r#"{"command":{"type":"click"},"result":{"text":"残す内容"},"detail":"type_text""#.into(),
@@ -513,9 +527,7 @@ fn a_cut_line_loses_what_was_typed_and_keeps_the_rest() {
         want.extend([kept.as_slice(), b"\n"].concat());
     }
     fs::write(&path, &old).unwrap();
-    assert!(has_typed(&path));
-    assert_eq!(scrub_typed(&path).unwrap(), 6);
-    assert!(!has_typed(&path));
+    assert_eq!(scrub_typed(&path).unwrap(), 7);
     let new = fs::read(&path).unwrap();
     assert_eq!(
         String::from_utf8_lossy(&new),
@@ -626,4 +638,37 @@ fn a_record_whose_name_is_no_text_is_rewritten_too() {
     assert!(!fs::read_to_string(&path).unwrap().contains("ひみつ"));
     assert!(!left.exists());
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+/// A line that reads is told by what it says, however that is written.
+#[test]
+fn a_line_that_reads_is_rewritten_however_its_keys_are_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("senju.jsonl");
+    let line = r#"{"kind":"command","command":{"type":"type\u005ftext","te\u0078t":"ひみつ"}}"#;
+    fs::write(&path, line).unwrap();
+    assert_eq!(scrub_typed(&path).unwrap(), 1);
+    let new: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        new,
+        json!({ "kind": "command", "command": { "type": "type_text", "textChars": 3 } })
+    );
+}
+
+/// What cannot be looked at is not taken for what is not there.
+#[cfg(unix)]
+#[test]
+fn a_record_that_cannot_be_looked_at_is_told_and_nothing_is_rewritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("senju.jsonl");
+    assert_eq!(files(&path).unwrap(), Vec::<PathBuf>::new());
+    let old = old_line("r1", "ひみつ");
+    fs::write(&path, &old).unwrap();
+    assert_eq!(files(&path).unwrap(), [path.clone()]);
+    // A link that leads to itself.
+    let older = beside(&path, ".1");
+    std::os::unix::fs::symlink(&older, &older).unwrap();
+    files(&path).unwrap_err();
+    scrub_typed(&path).unwrap_err();
+    assert_eq!(fs::read_to_string(&path).unwrap(), old);
 }

@@ -79,3 +79,18 @@ fn a_command_that_fails_or_does_not_end_tells_nothing() {
     assert!(unknown(&ask(sh("sleep 20 & exit 1"), Duration::from_millis(200))));
     assert!(start.elapsed() < Duration::from_secs(10));
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn files_that_cannot_be_looked_at_are_not_taken_for_none() {
+    assert_eq!(by_others(Ok(Vec::new())), Held::No);
+    assert!(unknown(&by_others(Err(std::io::ErrorKind::PermissionDenied.into()))));
+    let files = || Err(std::io::ErrorKind::TimedOut.into());
+    let asked = Cell::new(0);
+    let look = || {
+        asked.set(asked.get() + 1);
+        if asked.get() < 3 { Held::Yes } else { by_others(files()) }
+    };
+    assert!(unknown(&wait(look, Duration::from_secs(60), Duration::ZERO)));
+    assert_eq!(asked.get(), 3);
+}

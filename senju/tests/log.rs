@@ -134,7 +134,7 @@ fn a_record_that_another_program_has_open_waits_and_the_others_do_not() {
     let lines = gasho_senju_testhub::runlog(&dir.path().join("runlog"));
     let told = lines
         .iter()
-        .filter(|l| l["level"] == "warn" && l["text"].as_str().unwrap().contains("typed texts"));
+        .filter(|l| l["level"] == "warn" && l["text"].as_str().unwrap().contains("could not be confirmed"));
     assert_eq!(told.count(), 1, "{lines:?}");
 
     old.write_all(typed("あとの文").as_bytes()).unwrap();
@@ -143,4 +143,24 @@ fn a_record_that_another_program_has_open_waits_and_the_others_do_not() {
     let text = std::fs::read_to_string(&held).unwrap();
     assert!(!text.contains("ひみつ") && !text.contains("あとの文"), "{text}");
     assert_eq!(text.matches("textChars").count(), 2, "{text}");
+}
+
+/// Whether anyone has the record open cannot be told without all of its files: it waits for the next start.
+#[cfg(unix)]
+#[test]
+fn a_record_that_cannot_be_looked_at_stays_and_is_told_of() {
+    let dir = tempfile::tempdir().unwrap();
+    let record = dir.path().join("senju.jsonl");
+    let typed = json!({ "kind": "command", "command": { "type": "type_text", "text": "ひみつ" } }).to_string() + "\n";
+    std::fs::write(&record, &typed).unwrap();
+    // A link that leads to itself.
+    let older = dir.path().join("senju.jsonl.1");
+    std::os::unix::fs::symlink(&older, &older).unwrap();
+    start(dir.path(), &[]);
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), typed);
+    let lines = gasho_senju_testhub::runlog(&dir.path().join("runlog"));
+    let told = lines
+        .iter()
+        .filter(|l| l["level"] == "warn" && l["text"].as_str().unwrap().contains("until the next start"));
+    assert_eq!(told.count(), 1, "{lines:?}");
 }

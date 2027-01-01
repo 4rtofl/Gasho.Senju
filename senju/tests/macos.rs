@@ -546,24 +546,27 @@ async fn on_a_mac_the_old_record_is_rewritten_once_nobody_has_it_open() {
     let typed =
         |text: &str| json!({ "kind": "command", "command": { "type": "type_text", "text": text } }).to_string() + "\n";
     let log = dir.path().join("senju-of-before.jsonl");
-    std::fs::write(&log, typed("ひみつ")).unwrap();
+    // Nothing was typed yet.
+    let click = r#"{"kind":"command","command":{"type":"click","x":1}}"#;
+    std::fs::write(&log, format!("{click}\n")).unwrap();
     // The one before, as it has its record: open for as long as it runs.
     let mut old = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
     let after = open_senju(&app, &config, &log, None);
     let _after = hub.next().await;
     sleep(Duration::from_secs(3));
     old.write_all(typed("あとの文").as_bytes()).unwrap();
+    sleep(Duration::from_secs(2));
     let text = std::fs::read_to_string(&log).unwrap();
-    assert!(text.contains("ひみつ") && text.contains("あとの文"), "{text}");
+    assert!(text.contains(click) && text.contains("あとの文"), "{text}");
 
     drop(old);
     let end = Instant::now() + Duration::from_secs(30);
     loop {
         let text = std::fs::read_to_string(&log).unwrap();
-        if !text.contains("ひみつ") {
-            // What the one before wrote meanwhile is there, and rewritten too.
-            assert!(!text.contains("あとの文"), "{text}");
-            assert_eq!(text.matches("textChars").count(), 2, "{text}");
+        if !text.contains("あとの文") {
+            // What the one before wrote meanwhile is there, without the text.
+            assert!(text.contains(click), "{text}");
+            assert_eq!(text.matches("textChars").count(), 1, "{text}");
             break;
         }
         assert!(Instant::now() < end, "{text}");

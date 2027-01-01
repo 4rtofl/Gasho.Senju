@@ -515,6 +515,7 @@ async fn on_xvfb_it_captures_clicks_and_types_japanese_and_the_person_stops_it()
             .args(["run", "--display", &display, "--log"])
             .arg(&log)
             .env("GASHO_SENJU_CONFIG", &config)
+            .env("HOME", dir.path())
             .env_remove("DISPLAY")
             .stdin(Stdio::null())
             .spawn()
@@ -524,6 +525,10 @@ async fn on_xvfb_it_captures_clicks_and_types_japanese_and_the_person_stops_it()
     assert_eq!(conn.hello["deviceId"], DEVICE_ID);
     assert_eq!(conn.hello["platform"], "x11");
     assert_eq!(conn.hello["senjuVersion"], gasho_senju_core::VERSION);
+    // The mark a gasho-daemon with the same home folder reads (4rtofl/Gasho.Senju#109).
+    let mark = gasho_senju_core::machine::mark(&dir.path().join(".local/share/gasho/machine-mark")).unwrap();
+    assert_eq!(conn.hello["host"]["mark"], mark.as_str());
+    assert_eq!(conn.hello["host"]["os"], "linux");
     let status = conn.status().await;
     assert_eq!(status["stopped"], false);
     let screen = &status["screens"][0];

@@ -59,11 +59,12 @@ pub struct TestHub {
 
 /// The environment of a gasho-senju that a test starts with the registration at `config`: whatever it writes, it writes
 /// beside that. The places it uses when nothing says otherwise are there too (it rewrites an old record in them at each
-/// start): a test never touches the files of the person whose machine it runs on.
+/// start, and makes the machine's mark as it connects): a test never touches the files of the person whose machine it
+/// runs on.
 pub fn files_of(config: &std::path::Path) -> Vec<(&'static str, std::path::PathBuf)> {
     let state = config.with_file_name("state");
     std::fs::create_dir_all(&state).unwrap();
-    vec![
+    let mut files = vec![
         ("GASHO_SENJU_CONFIG", config.to_path_buf()),
         ("GASHO_SENJU_LOG", config.with_file_name("senju.jsonl")),
         ("GASHO_SENJU_RUNLOG", config.with_file_name("runlog")),
@@ -75,7 +76,11 @@ pub fn files_of(config: &std::path::Path) -> Vec<(&'static str, std::path::PathB
             },
             state,
         ),
-    ]
+    ];
+    if !cfg!(windows) {
+        files.push(("HOME", config.parent().unwrap().to_path_buf()));
+    }
+    files
 }
 
 /// The gasho-senju at `program`, with the files of [`files_of`]: every test starts it by this, or gives macOS' `open`
@@ -86,7 +91,8 @@ pub fn senju(program: impl AsRef<std::ffi::OsStr>, config: &std::path::Path) -> 
     c
 }
 
-/// The lines of a run's log in `dir`, the oldest first, those compressed already too.
+/// The lines of a run's log in `dir`, the oldest first, those compressed already too. An empty line is none: a panic's
+/// line starts with a line break, so that it is a line of its own after one that was cut.
 pub fn runlog(dir: &std::path::Path) -> Vec<Value> {
     use std::io::Read;
     let mut files: Vec<_> = std::fs::read_dir(dir)
@@ -104,6 +110,7 @@ pub fn runlog(dir: &std::path::Path) -> Vec<Value> {
         }
     }
     text.lines()
+        .filter(|l| !l.is_empty())
         .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
         .collect()
 }

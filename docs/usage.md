@@ -351,3 +351,5 @@ gasho-senju は、システム設定の「プライバシーとセキュリテ�
 画面収録の定期的な確かめは、Apple の `com.apple.developer.persistent-content-capture`（申請して許されたアプリだけが使える）で止められますが、gasho-senju はまだ使っていません。確かめが出たら、人が「許可」を押すまで、gasho-senju は止まります。
 
 版を上げても、許可はそのまま残ります。macOS は、許可を、アプリの識別子と署名の designated requirement で覚えるからです。Developer ID の署名の designated requirement は、識別子と Apple の開発者のチーム（Team ID）で決まり、証明書を作り直しても変わりません（`macos/scripts/sign.sh`）。
+
+<!-- 重い手順が省かれることの確かめ用の行（マージしない） -->

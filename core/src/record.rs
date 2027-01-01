@@ -168,10 +168,6 @@ fn without_typed(command: &mut Value) -> bool {
     true
 }
 
-fn find(line: &[u8], what: &[u8]) -> Option<usize> {
-    line.windows(what.len()).position(|w| w == what)
-}
-
 /// Where the JSON string that starts at `at` ends (after its closing quote), or the line does.
 fn string_end(line: &[u8], at: usize) -> usize {
     let mut i = at + 1;
@@ -210,41 +206,46 @@ fn blank_end(line: &[u8], at: usize) -> usize {
     at + line[at.min(line.len())..].iter().take_while(blank).count()
 }
 
-/// Whether `kind`, the type of a command in a line that may be cut, is surely another one than `type_text`.
-fn types_nothing(kind: &[u8]) -> bool {
-    let name = kind.strip_prefix(b"\"").and_then(|k| k.strip_suffix(b"\""));
-    name.is_some_and(|n| n != b"type_text" && n.iter().all(|b| b.is_ascii_lowercase() || *b == b'_'))
+/// The members right in the JSON object that starts at `at`, as far as the line goes: each key, and where its value starts
+/// and ends.
+fn members(line: &[u8], at: usize) -> Vec<(String, usize, usize)> {
+    let after = |at: usize, what: u8| (line.get(at) == Some(&what)).then(|| blank_end(line, at + 1));
+    let mut members = Vec::new();
+    let mut next = after(at, b'{');
+    while let Some(key) = next.filter(|at| line.get(*at) == Some(&b'"')) {
+        let key_end = string_end(line, key);
+        let Some(value) = after(blank_end(line, key_end), b':') else {
+            break;
+        };
+        let end = value_end(line, value);
+        members.push((
+            serde_json::from_slice(&line[key..key_end]).unwrap_or_default(),
+            value,
+            end,
+        ));
+        next = after(end, b',');
+    }
+    members
 }
 
-/// Where what was typed starts in a line that may be cut anywhere: the `text` right in its `command`, unless that is
-/// surely of another type. Its type need not be there: on Linux and macOS, it comes after the text. (A `"` within a
-/// string has a `\` before it: none looks like a key.)
+/// Where what was typed starts in a line that does not read, as it may be cut anywhere: the `text` of its `command`,
+/// unless that says another type. Its type need not be there: on Linux and macOS, it comes after the text. A line may
+/// have run into one that was cut: each starts as gasho-senju writes them (a `"` within a string has a `\` before it).
 fn typed_at(line: &[u8]) -> Option<usize> {
-    const COMMAND: &[u8] = b"\"command\"";
-    let after = |at: usize, what: u8| (line.get(at) == Some(&what)).then(|| blank_end(line, at + 1));
-    let mut from = 0;
-    while let Some(i) = find(&line[from..], COMMAND) {
-        from += i + COMMAND.len();
-        let object = after(blank_end(line, from), b':').and_then(|at| after(at, b'{'));
-        let (mut next, mut text, mut kind) = (object, None, None);
-        while let Some(key) = next.take().filter(|at| line.get(*at) == Some(&b'"')) {
-            let end = string_end(line, key);
-            let Some(value) = after(blank_end(line, end), b':') else {
-                break;
-            };
-            let value_end = value_end(line, value);
-            match &line[key..end] {
-                b"\"text\"" => text = Some(value),
-                b"\"type\"" => kind = Some(line[value..value_end].trim_ascii_end()),
-                _ => {}
-            }
-            next = after(value_end, b',');
-        }
-        if text.is_some() && !kind.is_some_and(types_nothing) {
-            return text;
-        }
-    }
-    None
+    let starts = (0..line.len()).filter(|i| {
+        let rest = &line[*i..];
+        *i == 0 || rest.starts_with(b"{\"at\":") || rest.starts_with(b"{\"kind\":")
+    });
+    starts
+        .flat_map(|at| members(line, at))
+        .filter(|(key, ..)| key == "command")
+        .find_map(|(_, at, _)| {
+            let command = members(line, at);
+            let of = |name: &str| command.iter().find(|(key, ..)| key == name);
+            let (_, text, _) = of("text")?;
+            let kind = of("type").and_then(|(_, at, end)| serde_json::from_slice::<String>(&line[*at..*end]).ok());
+            kind.is_none_or(|k| k == "type_text").then_some(*text)
+        })
 }
 
 /// A line of a record without the text typed, when it has one. One that does not read (gasho-senju was ended while it
@@ -252,13 +253,13 @@ fn typed_at(line: &[u8]) -> Option<usize> {
 fn scrubbed(line: &[u8]) -> Option<Vec<u8>> {
     let end = line.iter().rposition(|b| !b"\r\n".contains(b)).map_or(0, |i| i + 1);
     let (line, end) = line.split_at(end);
-    let typed = typed_at(line)?;
     if let Ok(mut v) = serde_json::from_slice::<Value>(line) {
         if v["kind"] != "command" || !without_typed(v.get_mut("command")?) {
             return None;
         }
         return Some([v.to_string().as_bytes(), end].concat());
     }
+    let typed = typed_at(line)?;
     (typed < line.len()).then(|| [&line[..typed], end].concat())
 }
 
@@ -272,17 +273,19 @@ enum Step {
 
 type At<'a> = &'a mut dyn FnMut(Step, &Path) -> io::Result<()>;
 
-/// The files of the record at `path`: it and the one before it (`<name>.1`), as far as they are there.
-pub fn files(path: &Path) -> Vec<PathBuf> {
-    let mut files = vec![path.to_path_buf(), beside(path, ".1")];
-    files.retain(|p| fs::metadata(p).is_ok_and(|m| m.is_file()));
-    files
-}
-
-/// Whether [`scrub_typed`] would change the record at `path` (or cannot read it).
-pub fn has_typed(path: &Path) -> bool {
-    let typed = |text: Vec<u8>| text.split_inclusive(|b| *b == b'\n').any(|l| scrubbed(l).is_some());
-    files(path).iter().any(|p| fs::read(p).map_or(true, typed))
+/// The files of the record at `path`: it and the one before it (`<name>.1`), without those that are not there. An error:
+/// one cannot be looked at.
+pub fn files(path: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for p in [path.to_path_buf(), beside(path, ".1")] {
+        match fs::metadata(&p) {
+            Ok(m) if m.is_file() => files.push(p),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", p.display()))),
+        }
+    }
+    Ok(files)
 }
 
 /// Has the record at `path` and the one before it (`<name>.1`), as the versions before kept them, hold how many
@@ -294,12 +297,12 @@ pub fn scrub_typed(path: &Path) -> io::Result<usize> {
 
 /// [`scrub_typed`], which calls `step` at each step of a file.
 fn scrub_typed_with(path: &Path, step: At) -> io::Result<usize> {
-    if files(path).is_empty() {
+    if files(path)?.is_empty() {
         return Ok(0);
     }
     let _turn = Turn::take(path)?;
     let mut changed = Ok(0);
-    for p in files(path) {
+    for p in files(path)? {
         // Where a link leads: the link stays one.
         let done = fs::canonicalize(p).and_then(|p| scrub_file(&p, step));
         changed = match (changed, done) {

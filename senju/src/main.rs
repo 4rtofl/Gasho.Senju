@@ -355,17 +355,15 @@ const REWRITTEN_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 #[cfg(target_os = "macos")]
 fn rewrite_when_free(path: std::path::PathBuf) {
     use held::Held;
-    if !record::has_typed(&path) {
-        return;
-    }
-    let look = || held::by_others(&record::files(&path));
+    // First this, and then whether it has typed texts: the one that has it open may still add some.
+    let look = || held::by_others(record::files(&path));
     let why = match held::wait(look, FREE_WITHIN, std::time::Duration::from_secs(1)) {
         Held::No => return rewrite(&[path]),
         Held::Yes => "another program keeps it open".to_string(),
         Held::Unknown(why) => format!("it cannot be told whether another program has it open ({why})"),
     };
     gasho_senju_core::log_warn!(
-        "the typed texts are still in the record {}, until the next start: {why}",
+        "the record {} is not rewritten, until the next start: {why}",
         path.display()
     );
 }
@@ -377,9 +375,7 @@ fn finish_rewriting() {
     let rewriting = REWRITING.lock().unwrap_or_else(|e| e.into_inner());
     while !rewriting.iter().all(|r| r.is_finished()) {
         if std::time::Instant::now() >= end {
-            gasho_senju_core::log_warn!(
-                "typed texts are still in a record, until the next start: another program keeps it open"
-            );
+            gasho_senju_core::log_warn!("gasho-senju ends: that its records were rewritten could not be confirmed");
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));

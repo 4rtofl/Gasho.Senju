@@ -22,9 +22,13 @@ pub enum Held {
 #[cfg(target_os = "macos")]
 const ANSWERS_WITHIN: Duration = Duration::from_secs(5);
 
-/// Whether another process than this one has one of `files` open.
+/// Whether another process than this one has one of `files` open (an error: they could not be listed).
 #[cfg(target_os = "macos")]
-pub fn by_others(files: &[std::path::PathBuf]) -> Held {
+pub fn by_others(files: std::io::Result<Vec<std::path::PathBuf>>) -> Held {
+    let files = match files {
+        Ok(files) => files,
+        Err(e) => return Held::Unknown(e.to_string()),
+    };
     if files.is_empty() {
         return Held::No;
     }
@@ -32,7 +36,7 @@ pub fn by_others(files: &[std::path::PathBuf]) -> Held {
     lsof.args(["-t", "--"]);
     for f in files {
         // Where a link leads: that file is replaced.
-        match std::fs::canonicalize(f) {
+        match std::fs::canonicalize(&f) {
             Ok(f) => lsof.arg(f),
             Err(e) => return Held::Unknown(format!("{}: {e}", f.display())),
         };
@@ -69,7 +73,8 @@ fn ask(mut lsof: Command, within: Duration) -> Held {
             Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
             waited => {
                 let _ = child.kill();
-                let _ = child.wait();
+                // Not here: one that the system does not let end would be waited for.
+                std::thread::spawn(move || child.wait());
                 return Held::Unknown(waited.map_or_else(|e| e.to_string(), |_| "lsof did not answer in time".into()));
             }
         }

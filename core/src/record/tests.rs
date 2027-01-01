@@ -664,7 +664,7 @@ fn a_record_that_cannot_be_looked_at_is_told_and_nothing_is_rewritten() {
     assert_eq!(files(&path).unwrap(), Vec::<PathBuf>::new());
     let old = old_line("r1", "ひみつ");
     fs::write(&path, &old).unwrap();
-    assert_eq!(files(&path).unwrap(), [path.clone()]);
+    assert_eq!(files(&path).unwrap(), std::slice::from_ref(&path));
     // A link that leads to itself.
     let older = beside(&path, ".1");
     std::os::unix::fs::symlink(&older, &older).unwrap();

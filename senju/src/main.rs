@@ -65,8 +65,8 @@ folder it is in.
 
 Files: GASHO_SENJU_CONFIG (~/.config/gasho/senju.json; %APPDATA%\\gasho\\senju.json on Windows) keeps the
 registration, GASHO_SENJU_LOG ($XDG_STATE_HOME/gasho/senju.jsonl; %LOCALAPPDATA%\\gasho\\senju.jsonl on Windows) the
-record of commands and answers (without images, and with how many characters were typed for the text), and on Wayland $XDG_STATE_HOME/gasho/senju-wayland.token the
-desktop's restore token (its consent, kept).";
+record of commands and answers (without images, and with the number of its characters for a text that was typed), and
+on Wayland $XDG_STATE_HOME/gasho/senju-wayland.token the desktop's restore token (its consent, kept).";
 
 /// The environment variable `register` takes the code from when it has no `--code`.
 const CODE_ENV: &str = "GASHO_SENJU_CODE";

@@ -66,7 +66,10 @@ folder it is in.
 Files: GASHO_SENJU_CONFIG (~/.config/gasho/senju.json; %APPDATA%\\gasho\\senju.json on Windows) keeps the
 registration, GASHO_SENJU_LOG ($XDG_STATE_HOME/gasho/senju.jsonl; %LOCALAPPDATA%\\gasho\\senju.jsonl on Windows) the
 record of commands and answers (without images, and with the number of its characters for a text that was typed), and
-on Wayland $XDG_STATE_HOME/gasho/senju-wayland.token the desktop's restore token (its consent, kept).";
+on Wayland $XDG_STATE_HOME/gasho/senju-wayland.token the desktop's restore token (its consent, kept).
+GASHO_SENJU_RUNLOG (a folder; off: none) keeps the log of each run, for 30 days
+($XDG_STATE_HOME/gasho/logs/gasho-senju; ~/Library/Logs/gasho/gasho-senju on macOS;
+%LOCALAPPDATA%\\gasho\\logs\\gasho-senju on Windows).";
 
 /// The environment variable `register` takes the code from when it has no `--code`.
 const CODE_ENV: &str = "GASHO_SENJU_CODE";
@@ -134,7 +137,7 @@ fn register_with(args: &[String]) -> Result<(), String> {
     println!("registered \"{}\" ({}) with {}", c.name, c.device_id, c.server);
     println!("saved to {}", file.display());
     if let Some(warning) = http_warning(&c.server) {
-        eprintln!("gasho-senju: {warning}");
+        gasho_senju_core::log_warn!("{warning}");
     }
     Ok(())
 }
@@ -315,20 +318,19 @@ fn start(_: &RunArgs, _: Record) -> Result<Arc<Senju>, String> {
     Err("gasho-senju runs on Linux (X11 and Wayland), Windows and macOS only, for now".into())
 }
 
-/// What every start of gasho-senju does first, on each machine: `log` is what the arguments say of the record. The
-/// records that the versions before kept lose the texts typed, whether or not the record is kept now.
+/// What every start of gasho-senju does first, on each machine: it keeps the log of this run from here on. `log` is
+/// what the arguments say of the record. The records that the versions before kept lose the texts typed, whether or not
+/// the record is kept now.
 fn begin(log: &Option<Option<std::path::PathBuf>>) {
+    gasho_senju_core::runlog::start();
     let Some(path) = log.clone().flatten().or_else(record::default_path) else {
         return;
     };
     match record::scrub_typed(&path) {
         Ok(0) => {}
-        Ok(n) => eprintln!(
-            "gasho-senju: took the typed texts out of {n} lines of the record {}",
-            path.display()
-        ),
-        Err(e) => eprintln!(
-            "gasho-senju: the typed texts are still in the record {}, until the next start: {e}",
+        Ok(n) => gasho_senju_core::log_info!("took the typed texts out of {n} lines of the record {}", path.display()),
+        Err(e) => gasho_senju_core::log_warn!(
+            "the typed texts are still in the record {}, until the next start: {e}",
             path.display()
         ),
     }
@@ -348,9 +350,8 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     // Whether Gasho can update it where it is installed, and the arguments it starts again with.
     let update = Updater::here();
     let again: Vec<String> = std::env::args().skip(1).collect();
-    eprintln!(
-        "gasho-senju {} for \"{}\" ({}), the Gasho server at {}",
-        gasho_senju_core::VERSION,
+    gasho_senju_core::log_info!(
+        "for \"{}\" ({}), the Gasho server at {}",
         credentials.name,
         credentials.device_id,
         credentials.server
@@ -437,7 +438,10 @@ fn serve(
             };
             let end = tokio::select! {
                 end = hub::run(senju.clone(), connect) => end,
-                _ = tokio::signal::ctrl_c() => return Ok(()),
+                _ = tokio::signal::ctrl_c() => {
+                    gasho_senju_core::log_info!("ended by Ctrl+C");
+                    return Ok(());
+                }
             };
             match end {
                 End::Updated(version) => match update.restart(&again) {
@@ -469,7 +473,7 @@ fn main() -> ExitCode {
         return match tray::register_window(&args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("gasho-senju: {e}");
+                gasho_senju_core::log_error!("{e}");
                 ExitCode::FAILURE
             }
         };
@@ -501,7 +505,7 @@ fn main() -> ExitCode {
         _ => run(rest),
     };
     result.unwrap_or_else(|e| {
-        eprintln!("gasho-senju: {e}");
+        gasho_senju_core::log_error!("{e}");
         // Without a console, nobody would see it.
         #[cfg(windows)]
         if !console {

@@ -183,6 +183,22 @@ gasho-senju run
 - 前のバージョンが残した `senju.jsonl` と `senju.jsonl.1` に打った文があれば、起動したときに文字数に書き換えます。ほかの行は変えません。`--no-log` で起動したときも書き換えます。途中で止まったら元の記録のままで、次の起動でやり直します。JSON として読めない行（書きかけで切れた行）は、そのまま残ります
 - `senju.jsonl.lock` は、書き換えと追記が重ならないようにするための空のファイルです
 
+### 実行ログ
+
+`gasho-senju run`（macOS の `open`、Windows のダブルクリックも）は、標準エラー出力に書くことを、時刻とレベルを付けて、ファイルにも残します。つながらない理由、切れた理由、更新の失敗、異常終了（panic）の場所と理由を、あとから調べるためのものです。上の「操作の記録」とは別のもので、`--log`・`--no-log`・「ログを書く」では変わりません。
+
+| OS | フォルダー |
+|---|---|
+| Linux | `~/.local/state/gasho/logs/gasho-senju/`（`$XDG_STATE_HOME`） |
+| macOS | `~/Library/Logs/gasho/gasho-senju/` |
+| Windows | `%LOCALAPPDATA%\gasho\logs\gasho-senju\` |
+
+- 環境変数 `GASHO_SENJU_RUNLOG` にフォルダーを渡すと、そこに残します。`off` を渡すと残しません
+- 1 行に 1 つの JSON で、`at`（UTC の時刻）・`level`（`error`・`warn`・`info`）・`from`（出どころ）・`text` を持ちます
+- 日（UTC）が替わるか 10 MB に達すると新しいファイルに替え、前のものを gzip で圧縮します。30 日を過ぎたものと、合わせて 50 MB を超えた分は、古い順に消します
+- エージェントが打った文と、セッションの名前は書きません。登録のトークンなどの秘密は、`…` に替えてから書きます
+- フォルダーとファイルは、その人だけが読み書きできます。書けないとき（ディスクがいっぱい、権限が無い）は、書かずに動き続けます
+
 ## 使い方（Linux・Wayland）
 
 GNOME 45 以降（mutter と xdg-desktop-portal-gnome）と、KDE Plasma 6.1 以降（kwin と xdg-desktop-portal-kde）で動きます。画面は xdg-desktop-portal の ScreenCast と PipeWire で撮り、入力は RemoteDesktop のポータルで送ります。wlroots の系統（Sway など）は、RemoteDesktop のポータルが無いので対象外です（起動すると、理由を出して終わります）。

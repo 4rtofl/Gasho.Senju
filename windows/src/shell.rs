@@ -546,7 +546,7 @@ fn menu(w: HWND, s: &Shared) {
     let pick = match (picked, &state) {
         (QUIT, _) => {
             remove_icon(s);
-            eprintln!("gasho-senju: ended from its icon");
+            gasho_senju_core::log_info!("ended from its icon");
             std::process::exit(0);
         }
         (_, None) => return,

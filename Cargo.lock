@@ -1552,6 +1552,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gasho-log"
+version = "0.1.0"
+source = "git+https://github.com/4rtofl/Gasho.Daemon?rev=e74a8033f0313166153c007d42f60496127f37de#e74a8033f0313166153c007d42f60496127f37de"
+dependencies = [
+ "flate2",
+ "serde_json",
+]
+
+[[package]]
 name = "gasho-protocol"
 version = "0.1.0"
 source = "git+https://github.com/4rtofl/Gasho.Daemon?rev=4456548225322a76b32146490d0ec29c8e23f585#4456548225322a76b32146490d0ec29c8e23f585"
@@ -1590,6 +1599,7 @@ dependencies = [
  "base64 0.22.1",
  "flate2",
  "futures-util",
+ "gasho-log",
  "gasho-protocol",
  "gasho-senju-testhub",
  "png 0.17.16",

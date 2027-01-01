@@ -74,7 +74,7 @@ impl Tray {
     /// Writes what the menu changed into the settings' file.
     fn keep(&self, f: impl FnOnce(&mut Settings)) {
         if let Err(e) = settings::update(&self.settings, f) {
-            eprintln!("gasho-senju: the settings were not kept: {e}");
+            gasho_senju_core::log_warn!("the settings were not kept: {e}");
             self.tell(
                 "設定を残せませんでした",
                 &format!("今は変えましたが、次の起動では元に戻ります（{e}）。"),
@@ -271,7 +271,7 @@ pub(crate) fn run(args: &[String], resident: bool, console: bool) -> Result<(), 
                     file.display()
                 ));
             }
-            eprintln!("gasho-senju: another one runs already");
+            gasho_senju_core::log_info!("another one runs already");
             if !told && !console {
                 app::message_box(
                     "gasho-senju はもう動いています。登録のウィンドウが開いていれば、そちらで登録してください。",
@@ -288,7 +288,7 @@ pub(crate) fn run(args: &[String], resident: bool, console: bool) -> Result<(), 
     let (kept, unread) = match settings::load(&settings_file) {
         Ok(s) => (s, None),
         Err(e) => {
-            eprintln!("gasho-senju: the settings do not read, the defaults are used: {e}");
+            gasho_senju_core::log_warn!("the settings do not read, the defaults are used: {e}");
             (Settings::default(), Some(e))
         }
     };
@@ -368,9 +368,8 @@ pub(crate) fn run(args: &[String], resident: bool, console: bool) -> Result<(), 
             true,
         );
     }
-    eprintln!(
-        "gasho-senju {} for \"{}\" ({}), the Gasho server at {}",
-        gasho_senju_core::VERSION,
+    gasho_senju_core::log_info!(
+        "for \"{}\" ({}), the Gasho server at {}",
         credentials.name,
         credentials.device_id,
         credentials.server

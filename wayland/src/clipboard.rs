@@ -236,7 +236,7 @@ impl Client {
                     r => r.map_err(wayland_client::DispatchError::Backend),
                 })
             {
-                eprintln!("gasho-senju: the Wayland display's connection ended: {e}");
+                gasho_senju_core::log_warn!("the Wayland display's connection ended: {e}");
                 return;
             }
             let Some(guard) = self.queue.prepare_read() else {
@@ -255,7 +255,7 @@ impl Client {
                 if let Err(e) = guard.read()
                     && !would_block(&e)
                 {
-                    eprintln!("gasho-senju: the Wayland display's connection ended: {e}");
+                    gasho_senju_core::log_warn!("the Wayland display's connection ended: {e}");
                     return;
                 }
             } else {

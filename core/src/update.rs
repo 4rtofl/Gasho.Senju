@@ -136,7 +136,7 @@ impl Updater {
             .unwrap_or_else(|| RELEASES.to_string());
         let place = Installed::find().map(|p| Box::new(p) as Box<dyn Place>);
         if let Err(why) = &place {
-            eprintln!("gasho-senju: it cannot be updated from Gasho here: {why}");
+            crate::log_warn!("it cannot be updated from Gasho here: {why}");
         }
         Updater::new(place, &releases, crate::VERSION)
     }
@@ -192,7 +192,7 @@ impl Updater {
 
     /// The update under way did not end: nothing was changed. Told in `status` (`failed`) until the next one.
     pub fn fail(&self, version: &str, error: &str) {
-        eprintln!("gasho-senju: the update to {version} failed: {error}");
+        crate::log_warn!("the update to {version} failed: {error}");
         let mut s = self.state();
         s.progress = None;
         s.failed = Some(SenjuUpdateInfoFailed {
@@ -513,7 +513,7 @@ fn swap(new: &Path, target: &Path, work: &Path) -> std::io::Result<()> {
     fs::rename(target, &before)?;
     fs::rename(new, target).inspect_err(|_| {
         if let Err(e) = fs::rename(&before, target) {
-            eprintln!("gasho-senju: the version before is left in {}: {e}", before.display());
+            crate::log_warn!("the version before is left in {}: {e}", before.display());
         }
     })
 }

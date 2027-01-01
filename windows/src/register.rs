@@ -107,7 +107,9 @@ fn watch(mut command: Command) -> Ended {
     let said = errors.and_then(|e| e.join().ok()).unwrap_or_default();
     let said = said.trim();
     if !said.is_empty() {
-        eprintln!("{said}");
+        for line in said.lines() {
+            gasho_senju_core::log_warn!("{}", line.trim_start_matches("gasho-senju: "));
+        }
     }
     let ended_well = status.as_ref().is_ok_and(|s| s.success());
     match (registered, opened) {

@@ -261,7 +261,7 @@ impl Record {
         let Some(path) = &*kept else { return };
         line["at"] = json!(now_ms());
         if let Err(e) = append(path, &format!("{line}\n")) {
-            eprintln!("gasho-senju: cannot keep the record in {}: {e}", path.display());
+            crate::log_warn!("cannot keep the record in {}: {e}", path.display());
         }
     }
 

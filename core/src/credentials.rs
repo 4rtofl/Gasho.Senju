@@ -55,6 +55,7 @@ pub fn load_credentials(file: &Path) -> Result<Credentials, String> {
     if c.server.is_empty() || c.device_id.is_empty() || c.token.is_empty() {
         return Err(format!("{} is incomplete; register gasho-senju again", file.display()));
     }
+    crate::runlog::secret(&c.token);
     Ok(c)
 }
 

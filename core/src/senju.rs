@@ -316,7 +316,7 @@ impl Senju {
             });
         }
         self.record.event("stopped", Some(why));
-        eprintln!("gasho-senju: stopped ({why})");
+        crate::log_info!("stopped ({why})");
         self.bump();
     }
 
@@ -326,7 +326,7 @@ impl Senju {
             return;
         }
         self.record.event("resumed", None);
-        eprintln!("gasho-senju: started again");
+        crate::log_info!("started again");
         self.bump();
     }
 

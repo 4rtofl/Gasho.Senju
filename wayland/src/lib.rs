@@ -399,8 +399,8 @@ impl Wayland {
         if options.desktop_file
             && let Err(e) = put_desktop_file()
         {
-            eprintln!(
-                "gasho-senju: cannot put the .desktop file of {APP_ID} ({e}); the desktop may not name gasho-senju"
+            gasho_senju_core::log_warn!(
+                "cannot put the .desktop file of {APP_ID} ({e}); the desktop may not name gasho-senju"
             );
         }
         trigger_of(&options.stop_key).map_err(|e| format!("--stop-key: {e}"))?;
@@ -491,7 +491,7 @@ impl Inner {
             }
             match end {
                 End::Changed(why) => {
-                    eprintln!("gasho-senju: {why}: opening the session again");
+                    gasho_senju_core::log_info!("{why}: opening the session again");
                     failed = 0;
                     // Screens that keep changing are not asked for one time after another.
                     short = if began.elapsed() < Duration::from_secs(10) {
@@ -509,13 +509,13 @@ impl Inner {
                         failed = 0;
                         continue;
                     }
-                    eprintln!("gasho-senju: the desktop ended the sharing");
+                    gasho_senju_core::log_info!("the desktop ended the sharing");
                     self.set_phase(Phase::Ended);
                     (self.events)(Event::Stop("人がデスクトップで画面の共有を止めました".into()));
                     return;
                 }
                 End::Denied => {
-                    eprintln!("gasho-senju: the desktop did not let gasho-senju see and use the screen");
+                    gasho_senju_core::log_warn!("the desktop did not let gasho-senju see and use the screen");
                     self.set_phase(Phase::Denied);
                     (self.events)(Event::NeedsHuman(Some(DENIED.into())));
                     return;
@@ -524,7 +524,7 @@ impl Inner {
                     return self.fail(e);
                 }
                 End::Failed(e) => {
-                    eprintln!("gasho-senju: the desktop's session did not start again: {e}");
+                    gasho_senju_core::log_warn!("the desktop's session did not start again: {e}");
                     failed += 1;
                     // GNOME starts none while it is locked.
                     if self.locked_within(LOCK_SEEN).await {
@@ -545,7 +545,9 @@ impl Inner {
     ) -> End {
         // The session starts with the screens as they are now.
         if let Err(e) = outputs.watch().await {
-            eprintln!("gasho-senju: cannot see the desktop's outputs change ({e}): only the ends of their streams");
+            gasho_senju_core::log_warn!(
+                "cannot see the desktop's outputs change ({e}): only the ends of their streams"
+            );
         }
         let asking = self.say_asking();
         let (remote, session) = match portal::create(conn).await {
@@ -583,13 +585,13 @@ impl Inner {
         match new_token {
             Some(t) => {
                 if let Err(e) = portal::save_token(&token_path, &t) {
-                    eprintln!(
-                        "gasho-senju: cannot keep the restore token in {} ({e}): the desktop will ask again next time",
+                    gasho_senju_core::log_warn!(
+                        "cannot keep the restore token in {} ({e}): the desktop will ask again next time",
                         token_path.display()
                     );
                 }
             }
-            None => eprintln!("gasho-senju: the desktop gave no restore token: it will ask again next time"),
+            None => gasho_senju_core::log_warn!("the desktop gave no restore token: it will ask again next time"),
         }
         // The stop key: the desktop may ask the person too.
         if !self.stop_key_asked.swap(true, Ordering::SeqCst) {
@@ -614,10 +616,7 @@ impl Inner {
                 return End::Failed(e);
             }
         };
-        eprintln!(
-            "gasho-senju: the desktop shares {} screen(s) with gasho-senju",
-            displays.len()
-        );
+        gasho_senju_core::log_info!("the desktop shares {} screen(s) with gasho-senju", displays.len());
         *self.displays.lock().unwrap_or_else(|e| e.into_inner()) = displays.iter().map(|(d, _)| d.clone()).collect();
         self.set_phase(Phase::Ready(Arc::new(Sharing {
             live,
@@ -687,7 +686,7 @@ impl Inner {
 
     /// Waits for the person to unlock the desktop.
     async fn until_unlocked(&self) {
-        eprintln!("gasho-senju: the desktop is locked: the session opens again once it is unlocked");
+        gasho_senju_core::log_info!("the desktop is locked: the session opens again once it is unlocked");
         self.set_phase(Phase::Locked);
         (self.events)(Event::NeedsHuman(Some(LOCKED.into())));
         while portal::locked(self.portals.bus(), self.kde).await {
@@ -708,7 +707,7 @@ impl Inner {
             let mut tell = Some(tell);
             let given = |got: std::result::Result<String, String>| {
                 let (combo, said) = stop_key_given(asked, &trigger, got.as_deref().map_err(String::as_str));
-                eprintln!("gasho-senju: {said}");
+                gasho_senju_core::log_info!("{said}");
                 (me.events)(Event::Note(said));
                 *me.stop_key.lock().unwrap_or_else(|e| e.into_inner()) = combo;
                 if let Some(tell) = tell.take() {
@@ -731,7 +730,7 @@ impl Inner {
     }
 
     fn fail(&self, e: String) {
-        eprintln!("gasho-senju: the desktop's session did not start: {e}");
+        gasho_senju_core::log_warn!("the desktop's session did not start: {e}");
         let failed = Phase::Failed(e);
         let why = failed.waits_for();
         self.set_phase(failed);
@@ -814,7 +813,7 @@ impl Inner {
             out
         })();
         if let Err(e) = clip.put_back() {
-            eprintln!("gasho-senju: could not put back what was on the clipboard: {e}");
+            gasho_senju_core::log_warn!("could not put back what was on the clipboard: {e}");
         }
         pasted
     }

@@ -19,6 +19,8 @@ base64 = "0.22"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 # flate2, sha2, tar and zip check and unpack gasho-senju's own updates (core/src/update.rs), as Gasho.GPUI does.
 flate2 = "1.1"
+# The files of a run's log, from Gasho.Daemon's log/ (the head of 4rtofl/Gasho.Daemon#646 at e74a803; its main once that is merged).
+gasho-log = { git = "https://github.com/4rtofl/Gasho.Daemon", rev = "e74a8033f0313166153c007d42f60496127f37de" }
 # The protocol's types, from Gasho.Daemon's protocol/ until 4rtofl/Gasho.Hub#2 moves them (the head of
 # 4rtofl/Gasho.Daemon#560 at 4456548: the Senju's update, 4rtofl/Gasho.Epic#1979; its main once that is merged).
 gasho-protocol = { git = "https://github.com/4rtofl/Gasho.Daemon", rev = "4456548225322a76b32146490d0ec29c8e23f585" }

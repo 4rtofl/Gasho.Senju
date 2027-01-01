@@ -590,7 +590,7 @@ impl Shared {
             let e = match self.conn.wait_for_event() {
                 Ok(e) => e,
                 Err(e) => {
-                    eprintln!("gasho-senju: the X server's connection ended: {e}");
+                    gasho_senju_core::log_warn!("the X server's connection ended: {e}");
                     (self.events)(Event::NeedsHuman(Some(
                         "X サーバーとのつながりが切れました。gasho-senju を起動し直してください。".into(),
                     )));

@@ -54,7 +54,7 @@ pub async fn register(conn: &Connection, app_id: &str) {
         return;
     };
     if let Err(e) = ashpd::register_host_app_with_connection(conn.clone(), id).await {
-        eprintln!("gasho-senju: the portals do not take the app ID {app_id} ({e}); they may not name gasho-senju");
+        gasho_senju_core::log_warn!("the portals do not take the app ID {app_id} ({e}); they may not name gasho-senju");
     }
 }
 

@@ -37,10 +37,12 @@ concurrency:
 
 jobs:
   # Whether the pull request touches nothing of the program (scripts/light.ts): then light is "true", and the heavy
-  # jobs leave out their steps.
+  # jobs leave out their steps. Only for a pull request into main: one on another's branch is compared with that branch,
+  # and were its base changed to main later, the checks it passed light would stay (no new run starts), with the other's
+  # commits in it that no check has seen.
   changes:
     name: changes
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && github.base_ref == 'main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:

@@ -5,10 +5,10 @@
 // Whether a pull request touches nothing of the program, so that CI can leave out the heavy steps: the builds, the
 // lints and the tests of ci.yml and build.yml (4rtofl/Gasho.Epic#2221; CONTRIBUTING.md「重い手順を省く変更」).
 //
-// The job `changes` of both workflows runs it on a pull request, at the merge commit actions/checkout leaves, with the
-// merge commit's parents there (fetch-depth: 2). It compares the merge commit with its first parent, main's side,
-// which is what the merge changes. It writes `light=true` to GITHUB_OUTPUT only when every changed file is in the list
-// below; anything else, a failure too, leaves the output empty, and every step runs.
+// The job `changes` of both workflows runs it on a pull request into main, at the merge commit actions/checkout leaves,
+// with the merge commit's parents there (fetch-depth: 2). It compares the merge commit with its first parent, main's
+// side, which is what the merge changes. It writes `light=true` to GITHUB_OUTPUT only when every changed file is in the
+// list below; anything else, a failure too, leaves the output empty, and every step runs.
 //
 // The workflows run main's copy of this file (`git show HEAD^1:scripts/light.ts`), so that a pull request that
 // rewrites it is judged by the one before. So it stays in one file, and imports nothing but Node's own modules.

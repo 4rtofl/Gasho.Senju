@@ -80,9 +80,13 @@ impl Turn {
         if fs::metadata(path).is_ok_and(|m| !m.is_file()) {
             return Turn(None);
         }
-        let lock = open(OpenOptions::new().create(true).append(true), &beside(path, ".lock"))
-            .ok()
-            .filter(|f| f.lock().is_ok());
+        // Open to write, not only to append: Windows locks no file else.
+        let lock = open(
+            OpenOptions::new().create(true).read(true).write(true).truncate(false),
+            &beside(path, ".lock"),
+        )
+        .ok()
+        .filter(|f| f.lock().is_ok());
         Turn(lock)
     }
 }

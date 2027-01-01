@@ -16,8 +16,9 @@ use gasho_senju_core::credentials::{Credentials, load_credentials};
 use gasho_senju_core::credentials::{credentials_path, http_warning, register, save_credentials};
 #[cfg(not(windows))]
 use gasho_senju_core::hub::{self, Backoff, Connect, End};
+use gasho_senju_core::record;
 #[cfg(not(windows))]
-use gasho_senju_core::record::{self, Record};
+use gasho_senju_core::record::Record;
 use gasho_senju_core::senju::Options;
 #[cfg(not(windows))]
 use gasho_senju_core::senju::Senju;
@@ -64,7 +65,7 @@ folder it is in.
 
 Files: GASHO_SENJU_CONFIG (~/.config/gasho/senju.json; %APPDATA%\\gasho\\senju.json on Windows) keeps the
 registration, GASHO_SENJU_LOG ($XDG_STATE_HOME/gasho/senju.jsonl; %LOCALAPPDATA%\\gasho\\senju.jsonl on Windows) the
-record of commands and answers (without images), and on Wayland $XDG_STATE_HOME/gasho/senju-wayland.token the
+record of commands and answers (without images, and with how many characters were typed for the text), and on Wayland $XDG_STATE_HOME/gasho/senju-wayland.token the
 desktop's restore token (its consent, kept).";
 
 /// The environment variable `register` takes the code from when it has no `--code`.
@@ -314,9 +315,29 @@ fn start(_: &RunArgs, _: Record) -> Result<Arc<Senju>, String> {
     Err("gasho-senju runs on Linux (X11 and Wayland), Windows and macOS only, for now".into())
 }
 
+/// What every start of gasho-senju does first, on each machine: `log` is what the arguments say of the record. The
+/// records that the versions before kept lose the texts typed, whether or not the record is kept now.
+fn begin(log: &Option<Option<std::path::PathBuf>>) {
+    let Some(path) = log.clone().flatten().or_else(record::default_path) else {
+        return;
+    };
+    match record::scrub_typed(&path) {
+        Ok(0) => {}
+        Ok(n) => eprintln!(
+            "gasho-senju: took the typed texts out of {n} lines of the record {}",
+            path.display()
+        ),
+        Err(e) => eprintln!(
+            "gasho-senju: the typed texts are still in the record {}, until the next start: {e}",
+            path.display()
+        ),
+    }
+}
+
 #[cfg(not(windows))]
 fn run(args: &[String]) -> Result<ExitCode, String> {
     let a = run_args(args)?;
+    begin(&a.log);
     let file = credentials_path();
     let credentials = load_credentials(&file)?;
     let record = match a.log.clone().unwrap_or_else(record::default_path) {

@@ -25,7 +25,7 @@ use gasho_senju_windows::settings::{self, Settings};
 use gasho_senju_windows::{Handle, Menu, MenuState, Options as WindowsOptions, Pick, Windows};
 use tokio::sync::mpsc;
 
-use super::{hostname, run_args, stop_key};
+use super::{begin, hostname, run_args, stop_key};
 
 /// How long after the menu's "再開する" the person's touch does not stop gasho-senju: their hand is still on the mouse.
 const QUIET_AFTER_RESUME: Duration = Duration::from_secs(3);
@@ -282,6 +282,7 @@ pub(crate) fn run(args: &[String], resident: bool, console: bool) -> Result<(), 
         }
         Single::Unknown(why) => return Err(why),
     }
+    begin(&a.log);
 
     let settings_file = settings::path(&file);
     let (kept, unread) = match settings::load(&settings_file) {

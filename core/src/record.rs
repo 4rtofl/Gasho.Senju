@@ -10,6 +10,7 @@
 //! Whoever writes to a record, starts it again or rewrites it holds the lock of `<name>.lock` beside it meanwhile. Where
 //! that lock cannot be taken, lines are added all the same, and nothing else is done: another one's line could be lost.
 use std::borrow::Cow;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
@@ -203,28 +204,44 @@ fn value_end(line: &[u8], at: usize) -> usize {
     line.len()
 }
 
-/// Where what was typed starts in a line, as gasho-senju writes them, that may be cut anywhere: the `text` of its
-/// `command`. Only a command that types has one, so that its type need not be there: on Linux and macOS, it comes after
-/// the text. (A `"` within a text has a `\` before it: no text looks like a key.)
+/// Where the blanks of JSON that start at `at` end.
+fn blank_end(line: &[u8], at: usize) -> usize {
+    let blank = |b: &&u8| b" \t\r\n".contains(b);
+    at + line[at.min(line.len())..].iter().take_while(blank).count()
+}
+
+/// Whether `kind`, the type of a command in a line that may be cut, is surely another one than `type_text`.
+fn types_nothing(kind: &[u8]) -> bool {
+    let name = kind.strip_prefix(b"\"").and_then(|k| k.strip_suffix(b"\""));
+    name.is_some_and(|n| n != b"type_text" && n.iter().all(|b| b.is_ascii_lowercase() || *b == b'_'))
+}
+
+/// Where what was typed starts in a line that may be cut anywhere: the `text` right in its `command`, unless that is
+/// surely of another type. Its type need not be there: on Linux and macOS, it comes after the text. (A `"` within a
+/// string has a `\` before it: none looks like a key.)
 fn typed_at(line: &[u8]) -> Option<usize> {
-    const COMMAND: &[u8] = b"\"command\":{";
+    const COMMAND: &[u8] = b"\"command\"";
+    let after = |at: usize, what: u8| (line.get(at) == Some(&what)).then(|| blank_end(line, at + 1));
     let mut from = 0;
     while let Some(i) = find(&line[from..], COMMAND) {
-        let mut at = from + i + COMMAND.len();
-        from = at;
-        while line.get(at) == Some(&b'"') {
-            let key = at;
-            at = string_end(line, at);
-            if line.get(at) != Some(&b':') {
+        from += i + COMMAND.len();
+        let object = after(blank_end(line, from), b':').and_then(|at| after(at, b'{'));
+        let (mut next, mut text, mut kind) = (object, None, None);
+        while let Some(key) = next.take().filter(|at| line.get(*at) == Some(&b'"')) {
+            let end = string_end(line, key);
+            let Some(value) = after(blank_end(line, end), b':') else {
                 break;
+            };
+            let value_end = value_end(line, value);
+            match &line[key..end] {
+                b"\"text\"" => text = Some(value),
+                b"\"type\"" => kind = Some(line[value..value_end].trim_ascii_end()),
+                _ => {}
             }
-            if &line[key..at] == b"\"text\"" {
-                return Some(at + 1);
-            }
-            at = value_end(line, at + 1);
-            if line.get(at) == Some(&b',') {
-                at += 1;
-            }
+            next = after(value_end, b',');
+        }
+        if text.is_some() && !kind.is_some_and(types_nothing) {
+            return text;
         }
     }
     None
@@ -235,21 +252,14 @@ fn typed_at(line: &[u8]) -> Option<usize> {
 fn scrubbed(line: &[u8]) -> Option<Vec<u8>> {
     let end = line.iter().rposition(|b| !b"\r\n".contains(b)).map_or(0, |i| i + 1);
     let (line, end) = line.split_at(end);
-    let types = find(line, b"\"type_text\"").is_some();
-    let typed = typed_at(line);
-    if !types && typed.is_none() {
-        return None;
-    }
+    let typed = typed_at(line)?;
     if let Ok(mut v) = serde_json::from_slice::<Value>(line) {
         if v["kind"] != "command" || !without_typed(v.get_mut("command")?) {
             return None;
         }
         return Some([v.to_string().as_bytes(), end].concat());
     }
-    // One that types, however it is written.
-    const TEXT: &[u8] = b"\"text\":";
-    let at = typed.or_else(|| find(line, TEXT).map(|i| i + TEXT.len()))?;
-    (at < line.len()).then(|| [&line[..at], end].concat())
+    (typed < line.len()).then(|| [&line[..typed], end].concat())
 }
 
 /// The steps of rewriting a file, for the tests to stop it at: the new one is written; it is on the disk, and not in
@@ -262,6 +272,19 @@ enum Step {
 
 type At<'a> = &'a mut dyn FnMut(Step, &Path) -> io::Result<()>;
 
+/// The files of the record at `path`: it and the one before it (`<name>.1`), as far as they are there.
+pub fn files(path: &Path) -> Vec<PathBuf> {
+    let mut files = vec![path.to_path_buf(), beside(path, ".1")];
+    files.retain(|p| fs::metadata(p).is_ok_and(|m| m.is_file()));
+    files
+}
+
+/// Whether [`scrub_typed`] would change the record at `path` (or cannot read it).
+pub fn has_typed(path: &Path) -> bool {
+    let typed = |text: Vec<u8>| text.split_inclusive(|b| *b == b'\n').any(|l| scrubbed(l).is_some());
+    files(path).iter().any(|p| fs::read(p).map_or(true, typed))
+}
+
 /// Has the record at `path` and the one before it (`<name>.1`), as the versions before kept them, hold how many
 /// characters were typed in place of what was typed: how many lines changed. Every other line stays as it is. Done
 /// again on a record that has none, it writes nothing; stopped half way, or without the lock, the record is as it was.
@@ -271,14 +294,12 @@ pub fn scrub_typed(path: &Path) -> io::Result<usize> {
 
 /// [`scrub_typed`], which calls `step` at each step of a file.
 fn scrub_typed_with(path: &Path, step: At) -> io::Result<usize> {
-    let kept = [path.to_path_buf(), beside(path, ".1")];
-    let is_file = |p: &PathBuf| fs::metadata(p).is_ok_and(|m| m.is_file());
-    if !kept.iter().any(is_file) {
+    if files(path).is_empty() {
         return Ok(0);
     }
     let _turn = Turn::take(path)?;
     let mut changed = Ok(0);
-    for p in kept.iter().filter(|p| is_file(p)) {
+    for p in files(path) {
         // Where a link leads: the link stays one.
         let done = fs::canonicalize(p).and_then(|p| scrub_file(&p, step));
         changed = match (changed, done) {
@@ -290,28 +311,30 @@ fn scrub_typed_with(path: &Path, step: At) -> io::Result<usize> {
 }
 
 /// The name of the `n`th new file of the record `name`.
-fn new_name(name: &str, n: usize) -> String {
-    format!("{name}.scrub.{}-{}-{n}.tmp", std::process::id(), now_ms())
+fn new_name(name: &OsStr, n: usize) -> OsString {
+    let mut new = name.to_owned();
+    new.push(format!(".scrub.{}-{}-{n}.tmp", std::process::id(), now_ms()));
+    new
 }
 
 /// Whether `file` is a name that [`new_name`] gives for `name`.
-fn is_new_name(file: &str, name: &str) -> bool {
+fn is_new_name(file: &OsStr, name: &OsStr) -> bool {
     let numbers = file
-        .strip_prefix(name)
-        .and_then(|f| f.strip_prefix(".scrub."))
-        .and_then(|f| f.strip_suffix(".tmp"));
+        .as_encoded_bytes()
+        .strip_prefix(name.as_encoded_bytes())
+        .and_then(|f| f.strip_prefix(b".scrub."))
+        .and_then(|f| f.strip_suffix(b".tmp"));
     numbers.is_some_and(|f| {
-        let parts: Vec<&str> = f.split('-').collect();
-        let number = |p: &&str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
-        parts.len() == 3 && parts.iter().all(number)
+        let parts: Vec<&[u8]> = f.split(|b| *b == b'-').collect();
+        parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.iter().all(u8::is_ascii_digit))
     })
 }
 
 /// The new files of the record `name` in `dir` that a gasho-senju left when it was stopped half way. Only in turn: none
 /// is being written then.
-fn take_away_left(dir: &Path, name: &str) {
+fn take_away_left(dir: &Path, name: &OsStr) {
     for e in fs::read_dir(dir).into_iter().flatten().flatten() {
-        if e.file_name().to_str().is_some_and(|n| is_new_name(n, name)) {
+        if is_new_name(&e.file_name(), name) {
             let _ = fs::remove_file(e.path());
         }
     }
@@ -319,7 +342,7 @@ fn take_away_left(dir: &Path, name: &str) {
 
 /// Rewrites the record at `path`, in turn.
 fn scrub_file(path: &Path, step: At) -> io::Result<usize> {
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(io::ErrorKind::InvalidFilename.into());
     };
     take_away_left(dir, name);

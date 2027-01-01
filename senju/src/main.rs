@@ -25,6 +25,8 @@ use gasho_senju_core::senju::Senju;
 #[cfg(not(windows))]
 use gasho_senju_core::update::Updater;
 
+#[cfg(any(target_os = "macos", test))]
+mod held;
 #[cfg(windows)]
 mod tray;
 
@@ -324,28 +326,64 @@ fn start(_: &RunArgs, _: Record) -> Result<Arc<Senju>, String> {
 ///
 /// A gasho-senju of a version before keeps its record's file open, and would write on to the one that was replaced. It
 /// has ended by now where install.sh or a person starts this one in its place, on Linux after an update (this one is the
-/// same process), and on Windows (one runs for a registration). On macOS, an update opens this one first: the records
-/// wait for that one's end.
+/// same process), and on Windows (one runs for a registration). On macOS, an update opens this one first: each record
+/// waits there until nobody else has it open.
 fn begin(log: &Option<Option<std::path::PathBuf>>) {
     gasho_senju_core::runlog::start();
     let records = record::places(log.clone().flatten());
+    #[cfg(not(target_os = "macos"))]
+    rewrite(&records);
     #[cfg(target_os = "macos")]
-    {
-        let before = others();
-        if !before.is_empty() {
-            std::thread::spawn(move || {
-                if ended(&before, others, BEFORE_ENDS_WITHIN) {
-                    rewrite(&records);
-                } else {
-                    gasho_senju_core::log_warn!(
-                        "another gasho-senju runs: the records of the versions before are rewritten at the next start"
-                    );
-                }
-            });
+    for path in records {
+        let rewriting = std::thread::spawn(move || rewrite_when_free(path));
+        REWRITING.lock().unwrap_or_else(|e| e.into_inner()).push(rewriting);
+    }
+}
+
+/// The records being rewritten, each by a thread of its own: gasho-senju starts meanwhile.
+#[cfg(target_os = "macos")]
+static REWRITING: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(Vec::new());
+
+/// How long a record waits for whoever has it open.
+#[cfg(target_os = "macos")]
+const FREE_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long a gasho-senju that could not start stays for its records, once it told why it ends.
+#[cfg(target_os = "macos")]
+const REWRITTEN_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(target_os = "macos")]
+fn rewrite_when_free(path: std::path::PathBuf) {
+    use held::Held;
+    if !record::has_typed(&path) {
+        return;
+    }
+    let look = || held::by_others(&record::files(&path));
+    let why = match held::wait(look, FREE_WITHIN, std::time::Duration::from_secs(1)) {
+        Held::No => return rewrite(&[path]),
+        Held::Yes => "another program keeps it open".to_string(),
+        Held::Unknown(why) => format!("it cannot be told whether another program has it open ({why})"),
+    };
+    gasho_senju_core::log_warn!(
+        "the typed texts are still in the record {}, until the next start: {why}",
+        path.display()
+    );
+}
+
+/// Lets the records be rewritten before gasho-senju ends at its start.
+#[cfg(target_os = "macos")]
+fn finish_rewriting() {
+    let end = std::time::Instant::now() + REWRITTEN_WITHIN;
+    let rewriting = REWRITING.lock().unwrap_or_else(|e| e.into_inner());
+    while !rewriting.iter().all(|r| r.is_finished()) {
+        if std::time::Instant::now() >= end {
+            gasho_senju_core::log_warn!(
+                "typed texts are still in a record, until the next start: another program keeps it open"
+            );
             return;
         }
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    rewrite(&records);
 }
 
 fn rewrite(records: &[std::path::PathBuf]) {
@@ -361,39 +399,6 @@ fn rewrite(records: &[std::path::PathBuf]) {
             ),
         }
     }
-}
-
-/// How long the records wait for the gasho-senju that ran before this one to end.
-#[cfg(target_os = "macos")]
-const BEFORE_ENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// The other gasho-senju of this user that run, as install.sh finds them.
-#[cfg(target_os = "macos")]
-fn others() -> Vec<u32> {
-    let found = std::process::Command::new("/bin/sh")
-        .args(["-c", "/usr/bin/pgrep -U \"$(/usr/bin/id -u)\" -x gasho-senju"])
-        .env_remove(CODE_ENV)
-        .stdin(std::process::Stdio::null())
-        .output();
-    let found = found.map(|o| o.stdout).unwrap_or_default();
-    String::from_utf8_lossy(&found)
-        .lines()
-        .filter_map(|l| l.trim().parse().ok())
-        .filter(|pid| *pid != std::process::id())
-        .collect()
-}
-
-/// Waits until none of `before` is among those that `run`: whether that was so `within`.
-#[cfg(any(target_os = "macos", test))]
-fn ended(before: &[u32], run: impl Fn() -> Vec<u32>, within: std::time::Duration) -> bool {
-    let end = std::time::Instant::now() + within;
-    while run().iter().any(|pid| before.contains(pid)) {
-        if std::time::Instant::now() >= end {
-            return false;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    }
-    true
 }
 
 #[cfg(not(windows))]
@@ -597,6 +602,8 @@ fn main() -> ExitCode {
         if command == "run" && stderr_is_nowhere() {
             gasho_senju_macos::app::alert("gasho-senju を起動できません", &e);
         }
+        #[cfg(target_os = "macos")]
+        finish_rewriting();
         ExitCode::FAILURE
     })
 }
@@ -607,21 +614,6 @@ mod tests {
 
     fn env<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         move |k| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
-    }
-
-    #[test]
-    fn the_records_wait_for_the_gasho_senju_that_ran_before_and_not_for_ever() {
-        use std::cell::Cell;
-        use std::time::Duration;
-        let asked = Cell::new(0);
-        // 8 started later: it is not waited for.
-        let run = || {
-            asked.set(asked.get() + 1);
-            if asked.get() < 3 { vec![7, 8] } else { vec![8] }
-        };
-        assert!(ended(&[7], run, Duration::from_secs(60)));
-        assert_eq!(asked.get(), 3);
-        assert!(!ended(&[7], || vec![7], Duration::ZERO));
     }
 
     #[test]

@@ -80,14 +80,10 @@ impl Drop for Opened {
 /// Gasho Senju.app, opened by LaunchServices. Without `stderr`, its standard error goes nowhere, as from the Finder.
 fn open_senju(app: &Path, config: &Path, log: &Path, stderr: Option<&Path>) -> Opened {
     let mut c = Command::new("open");
-    c.arg("-n")
-        .arg("--env")
-        .arg(format!("GASHO_SENJU_CONFIG={}", config.display()))
-        .arg("--env")
-        .arg(format!(
-            "GASHO_SENJU_RUNLOG={}",
-            config.with_file_name("runlog").display()
-        ));
+    c.arg("-n");
+    for (name, value) in gasho_senju_testhub::files_of(config) {
+        c.arg("--env").arg(format!("{name}={}", value.display()));
+    }
     if let Some(f) = stderr {
         c.arg("--stderr").arg(f);
     }
@@ -256,10 +252,8 @@ async fn on_a_mac_it_captures_clicks_and_types_japanese_and_the_person_stops_it(
     let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
 
     // Registered with a code from the Gasho server, from a shell (it needs no permission).
-    let out = Command::new(&bin)
+    let out = gasho_senju_testhub::senju(&bin, &config)
         .args(["register", "--server", &hub.url, "--code", CODE, "--name", "mac"])
-        .env("GASHO_SENJU_CONFIG", &config)
-        .env("GASHO_SENJU_RUNLOG", config.with_file_name("runlog"))
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -269,12 +263,7 @@ async fn on_a_mac_it_captures_clicks_and_types_japanese_and_the_person_stops_it(
     );
 
     // Run from a shell, it does not start: macOS would give its permissions to the shell.
-    let out = Command::new(&bin)
-        .arg("run")
-        .env("GASHO_SENJU_CONFIG", &config)
-        .env("GASHO_SENJU_RUNLOG", config.with_file_name("runlog"))
-        .output()
-        .unwrap();
+    let out = gasho_senju_testhub::senju(&bin, &config).arg("run").output().unwrap();
     assert!(!out.status.success());
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("open gasho-senju as an app"),
@@ -480,10 +469,8 @@ async fn on_a_mac_opened_from_the_finder_it_tells_in_a_window_why_it_ended_by_it
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("senju.json");
     let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
-    let out = Command::new(app.join("Contents/MacOS/gasho-senju"))
+    let out = gasho_senju_testhub::senju(app.join("Contents/MacOS/gasho-senju"), &config)
         .args(["register", "--server", &hub.url, "--code", CODE, "--name", "mac"])
-        .env("GASHO_SENJU_CONFIG", &config)
-        .env("GASHO_SENJU_RUNLOG", config.with_file_name("runlog"))
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -536,4 +523,44 @@ async fn on_a_mac_opened_from_the_finder_it_tells_in_a_window_why_it_ended_by_it
     let status = Command::new("kill").args(["-INT", &pid.to_string()]).status().unwrap();
     assert!(status.success());
     assert!(interrupted.ends(), "it ends without a window");
+}
+
+/// An update opens the new app before the old one has ended, and the old one may keep the record's file open until
+/// then: the record is rewritten once it has.
+#[tokio::test(flavor = "multi_thread")]
+async fn on_a_mac_the_old_record_is_rewritten_once_the_gasho_senju_before_has_ended() {
+    let Some((app, _)) = apps() else { return };
+    let _screen = SCREEN.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("senju.json");
+    let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
+    let out = gasho_senju_testhub::senju(app.join("Contents/MacOS/gasho-senju"), &config)
+        .args(["register", "--server", &hub.url, "--code", CODE, "--name", "mac"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let before = open_senju(&app, &config, &dir.path().join("before.jsonl"), None);
+    let _old = hub.next().await;
+
+    let log = dir.path().join("after.jsonl");
+    let typed = json!({ "kind": "command", "command": { "type": "type_text", "text": "ひみつ" } });
+    std::fs::write(&log, format!("{typed}\n")).unwrap();
+    let after = open_senju(&app, &config, &log, None);
+    let _new = hub.next().await;
+    sleep(Duration::from_secs(2));
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(text.starts_with(&typed.to_string()), "{text}");
+
+    drop(before);
+    let end = Instant::now() + Duration::from_secs(15);
+    loop {
+        let text = std::fs::read_to_string(&log).unwrap();
+        if !text.contains("ひみつ") {
+            assert!(text.contains(r#""textChars":3"#), "{text}");
+            break;
+        }
+        assert!(Instant::now() < end, "{text}");
+        sleep(Duration::from_millis(100));
+    }
+    assert!(after.pid().is_some(), "it goes on");
 }

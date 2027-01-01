@@ -499,10 +499,8 @@ async fn on_xvfb_it_captures_clicks_and_types_japanese_and_the_person_stops_it()
     let bin = env!("CARGO_BIN_EXE_gasho-senju");
 
     // Registered with a code from the Gasho server.
-    let out = Command::new(bin)
+    let out = gasho_senju_testhub::senju(bin, &config)
         .args(["register", "--server", &hub.url, "--code", CODE, "--name", "xvfb"])
-        .env("GASHO_SENJU_CONFIG", &config)
-        .env("GASHO_SENJU_RUNLOG", config.with_file_name("runlog"))
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -512,11 +510,9 @@ async fn on_xvfb_it_captures_clicks_and_types_japanese_and_the_person_stops_it()
     );
 
     let _senju = Running(
-        Command::new(bin)
+        gasho_senju_testhub::senju(bin, &config)
             .args(["run", "--display", &display, "--log"])
             .arg(&log)
-            .env("GASHO_SENJU_CONFIG", &config)
-            .env("GASHO_SENJU_RUNLOG", config.with_file_name("runlog"))
             .env_remove("DISPLAY")
             .stdin(Stdio::null())
             .spawn()

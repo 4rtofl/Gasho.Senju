@@ -57,6 +57,35 @@ pub struct TestHub {
     conns: mpsc::UnboundedReceiver<Senju>,
 }
 
+/// The environment of a gasho-senju that a test starts with the registration at `config`: whatever it writes, it writes
+/// beside that. The places it uses when nothing says otherwise are there too (it rewrites an old record in them at each
+/// start): a test never touches the files of the person whose machine it runs on.
+pub fn files_of(config: &std::path::Path) -> Vec<(&'static str, std::path::PathBuf)> {
+    let state = config.with_file_name("state");
+    std::fs::create_dir_all(&state).unwrap();
+    vec![
+        ("GASHO_SENJU_CONFIG", config.to_path_buf()),
+        ("GASHO_SENJU_LOG", config.with_file_name("senju.jsonl")),
+        ("GASHO_SENJU_RUNLOG", config.with_file_name("runlog")),
+        (
+            if cfg!(windows) {
+                "LOCALAPPDATA"
+            } else {
+                "XDG_STATE_HOME"
+            },
+            state,
+        ),
+    ]
+}
+
+/// The gasho-senju at `program`, with the files of [`files_of`]: every test starts it by this, or gives macOS' `open`
+/// the same.
+pub fn senju(program: impl AsRef<std::ffi::OsStr>, config: &std::path::Path) -> std::process::Command {
+    let mut c = std::process::Command::new(program);
+    c.envs(files_of(config));
+    c
+}
+
 /// The lines of a run's log in `dir`, the oldest first, those compressed already too.
 pub fn runlog(dir: &std::path::Path) -> Vec<Value> {
     use std::io::Read;

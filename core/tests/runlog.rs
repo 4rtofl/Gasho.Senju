@@ -111,7 +111,12 @@ fn past_the_limit_of_them_all_the_oldest_go_first_and_the_one_written_to_stays()
     }
     log.sweep_now().unwrap();
     let kept = texts(dir.path());
-    assert!(kept.len() < 40, "{kept:?}");
+    assert!(!kept.is_empty() && kept.len() < 40, "{kept:?}");
+    // The one being written is there, as it is, with the last line.
+    let now = names(dir.path()).pop().unwrap();
+    assert!(now.ends_with(".jsonl"), "{now}");
+    let now = std::fs::read_to_string(dir.path().join(now)).unwrap();
+    assert!(now.contains("\"line 39\""), "{now}");
     // The newest ones, in a row, up to the last.
     let all: Vec<String> = (0..40).map(|i| format!("line {i}")).collect();
     assert_eq!(kept, all[40 - kept.len()..]);
@@ -137,6 +142,68 @@ fn where_the_log_cannot_be_written_gasho_senju_goes_on() {
     assert!(out.status.success(), "{said}");
     assert!(said.contains("gasho-senju: it goes on in"), "{said}");
     assert_eq!(std::fs::read(dir.path().join("log")).unwrap(), b"no folder");
+}
+
+/// As when the disk fills up: from some size on, a file that was opened and written to takes no more.
+#[cfg(unix)]
+#[test]
+fn once_the_log_takes_no_more_gasho_senju_goes_on() {
+    if let Some(dir) = again() {
+        runlog::start();
+        for i in 0..2000 {
+            log_warn!("line {i}");
+        }
+        std::fs::write(dir.join("went-on"), "").unwrap();
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    // 16 blocks are 8 or 16 KiB; without the signal, a write past them fails.
+    let out = Command::new("sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 16; exec \"$@\"", "sh"])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "once_the_log_takes_no_more_gasho_senju_goes_on",
+            "--exact",
+            "--nocapture",
+        ])
+        .env(DIR, dir.path())
+        .env(runlog::ENV, dir.path().join("log"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    assert!(dir.path().join("went-on").exists());
+    assert!(said.contains("line 1999"), "the standard error has every line");
+    // What was written before is there, and not all of it.
+    let log = dir.path().join("log");
+    let kept: String = names(&log)
+        .iter()
+        .filter(|n| n.ends_with(".jsonl"))
+        .map(|n| std::fs::read_to_string(log.join(n)).unwrap())
+        .collect();
+    assert!(kept.contains("\"line 0\"") && !kept.contains("\"line 1999\""), "{kept}");
+}
+
+/// Where the record's lock cannot be taken, its lines are kept all the same: said once, not at every line.
+#[test]
+fn a_record_without_its_lock_is_told_of_once() {
+    if let Some(dir) = again() {
+        runlog::start();
+        let r = gasho_senju_core::record::Record::at(dir.join("senju.jsonl"));
+        for i in 0..5 {
+            r.event(&format!("e{i}"), None);
+        }
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("senju.jsonl.lock")).unwrap();
+    let out = run_again("a_record_without_its_lock_is_told_of_once", dir.path());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let record = std::fs::read_to_string(dir.path().join("senju.jsonl")).unwrap();
+    assert_eq!(record.lines().count(), 5, "{record}");
+    let told = texts(&dir.path().join("log"));
+    assert_eq!(told.iter().filter(|t| t.contains("senju.jsonl")).count(), 1, "{told:?}");
 }
 
 #[test]

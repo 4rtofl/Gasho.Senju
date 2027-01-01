@@ -6,18 +6,15 @@
 //! it ends before it opens one): it starts the log of the run, and the old record of commands keeps no typed text. The
 //! folders are the test's own.
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 
 use serde_json::{Value, json};
 
 /// `gasho-senju run`, which ends as it has no registration.
 fn start(dir: &Path, args: &[&str]) -> Output {
-    let out = Command::new(env!("CARGO_BIN_EXE_gasho-senju"))
+    let out = gasho_senju_testhub::senju(env!("CARGO_BIN_EXE_gasho-senju"), &dir.join("senju.json"))
         .arg("run")
         .args(args)
-        .env("GASHO_SENJU_CONFIG", dir.join("senju.json"))
-        .env("GASHO_SENJU_LOG", dir.join("senju.jsonl"))
-        .env("GASHO_SENJU_RUNLOG", dir.join("runlog"))
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -82,5 +79,35 @@ fn a_start_takes_the_typed_texts_out_of_the_old_records_even_with_the_record_off
             );
             assert_eq!(lines[1..], [other], "{args:?}");
         }
+    }
+}
+
+/// What gasho-senju kept where nothing else was said, before the person had it keep the record elsewhere.
+#[test]
+fn a_start_with_the_record_elsewhere_rewrites_the_one_in_the_usual_place_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let typed = json!({ "kind": "command", "command": { "type": "type_text", "text": "ひみつ" } });
+    let usual = dir.path().join("state").join("gasho");
+    std::fs::create_dir_all(&usual).unwrap();
+    let elsewhere = dir.path().join("elsewhere.jsonl");
+    let records = [
+        usual.join("senju.jsonl"),
+        usual.join("senju.jsonl.1"),
+        dir.path().join("senju.jsonl"),
+        elsewhere.clone(),
+    ];
+    for r in &records {
+        std::fs::write(r, format!("{typed}\n")).unwrap();
+    }
+    start(dir.path(), &["--log", elsewhere.to_str().unwrap()]);
+    for r in &records {
+        let text = std::fs::read_to_string(r).unwrap();
+        let line: Value = serde_json::from_str(text.trim_end()).unwrap();
+        assert_eq!(
+            line["command"],
+            json!({ "type": "type_text", "textChars": 3 }),
+            "{}",
+            r.display()
+        );
     }
 }

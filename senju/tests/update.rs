@@ -17,6 +17,7 @@
 #![cfg(any(target_os = "linux", windows, target_os = "macos"))]
 
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::Command;
 #[cfg(not(target_os = "macos"))]
 use std::process::{Child, Stdio};
@@ -75,10 +76,8 @@ async fn updated(hub: &mut TestHub, conn: &mut gasho_senju_testhub::Senju, id: &
 
 /// Registers the gasho-senju at `program` with the fake Gasho server: its registration, as it is kept.
 fn register(program: &Path, hub: &TestHub, config: &Path) -> String {
-    let out = Command::new(program)
+    let out = gasho_senju_testhub::senju(program, config)
         .args(["register", "--server", &hub.url, "--code", CODE, "--name", "update"])
-        .env("GASHO_SENJU_CONFIG", config)
-        .env("GASHO_SENJU_RUNLOG", config.with_file_name("runlog"))
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -149,10 +148,8 @@ mod machine {
 /// Starts the gasho-senju at `program` on the test's desktop, with the fake place of its releases.
 #[cfg(not(target_os = "macos"))]
 fn start(program: &Path, args: &[String], config: &Path, releases: &Releases) -> Running {
-    let mut c = Command::new(program);
+    let mut c = gasho_senju_testhub::senju(program, config);
     c.args(args)
-        .env("GASHO_SENJU_CONFIG", config)
-        .env("GASHO_SENJU_RUNLOG", config.with_file_name("runlog"))
         .env("GASHO_SENJU_RELEASES", &releases.url)
         .env_remove("GASHO_SENJU_UPDATED")
         .stdin(Stdio::null());
@@ -352,15 +349,12 @@ async fn an_update_from_gasho_puts_the_new_app_in_its_place_when_it_is_signed_as
     let registration = register(&program, &hub, &config);
     let args = vec!["run".to_string(), "--log".to_string(), log.display().to_string()];
     // Opened by LaunchServices, as install.sh opens it.
-    let opened = Command::new("open")
-        .arg("-n")
-        .arg("--env")
-        .arg(format!("GASHO_SENJU_CONFIG={}", config.display()))
-        .arg("--env")
-        .arg(format!(
-            "GASHO_SENJU_RUNLOG={}",
-            config.with_file_name("runlog").display()
-        ))
+    let mut open = Command::new("open");
+    open.arg("-n");
+    for (name, value) in gasho_senju_testhub::files_of(&config) {
+        open.arg("--env").arg(format!("{name}={}", value.display()));
+    }
+    let opened = open
         .arg("--env")
         .arg(format!("GASHO_SENJU_RELEASES={}", releases.url))
         .arg(&installed)

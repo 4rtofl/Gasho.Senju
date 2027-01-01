@@ -449,9 +449,54 @@ mod tests {
     use super::*;
 
     fn ended(script: &str) -> Ended {
+        ended_and_kept(script).0
+    }
+
+    /// How the window's process `script` ends, and what the run's log keeps of it.
+    fn ended_and_kept(script: &str) -> (Ended, Vec<String>) {
         let mut command = Command::new("cmd");
         command.args(["/d", "/c", script]);
-        watch(command)
+        let mut kept = Vec::new();
+        let ended = watch_with(command, &mut |said| kept.push(said));
+        (ended, kept)
+    }
+
+    /// What a library writes may have what was typed in the window: the log has only how it ended, where it panicked
+    /// and the numbers of errors.
+    #[test]
+    fn the_log_keeps_how_the_window_ended_and_not_what_it_wrote() {
+        let (ended, kept) = ended_and_kept(
+            "echo WXYZ-9876& echo panicked WXYZ-9876 was typed& echo error WXYZ-9876& echo opened& \
+             echo panicked src\\window.rs:12& echo error 0x887A0005& >&2 echo the code is WXYZ-9876& exit 101",
+        );
+        assert_eq!(ended, Ended::Broken);
+        assert_eq!(
+            kept,
+            ["the window to register broke off (exit code: 101, panicked at src\\window.rs:12, error 0x887A0005)"]
+        );
+        // The person is told the words; the log is not.
+        let (ended, kept) = ended_and_kept(">&2 echo WXYZ-9876 is wrong& exit 1");
+        assert_eq!(ended, Ended::NotOpened("WXYZ-9876 is wrong".into()));
+        assert_eq!(kept, ["the window to register did not open (exit code: 1)"]);
+        // Closed, or registered: what it wrote is no matter.
+        for script in [
+            "echo opened& >&2 echo WXYZ-9876",
+            "echo opened& echo registered& >&2 echo WXYZ-9876",
+        ] {
+            assert_eq!(ended_and_kept(script).1, Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn the_numbers_of_errors_are_taken_from_the_words() {
+        assert_eq!(number("device lost (0x887A0005) again").as_deref(), Some("0x887A0005"));
+        assert_eq!(
+            number("not enough quota (os error 1816)").as_deref(),
+            Some("os error 1816")
+        );
+        for none in ["", "0x12", "0xABCDEFGH", "os error x", "WXYZ-9876"] {
+            assert_eq!(number(none), None, "{none}");
+        }
     }
 
     #[test]

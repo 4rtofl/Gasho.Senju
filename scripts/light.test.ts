@@ -160,12 +160,14 @@ describe("the workflows", () => {
   it("leave out no check by paths: a required check that does not come stops the pull request", () => {
     for (const w of WORKFLOWS) assert.doesNotMatch(yaml[w], /^\s+paths(-ignore)?:/m, w);
   });
-  it("judge on a pull request only: on main and by hand, nothing says light, and everything runs", () => {
+  // A pull request on another's branch is compared with that branch: were its base changed to main later, the checks it
+  // passed light would stay, with the other's commits in it that no check has seen.
+  it("judge on a pull request into main only: on main, by hand and into another branch, everything runs", () => {
     assert.match(yaml["ci.yml"], /^  push:\n    branches: \[main\]$/m);
     assert.match(yaml["build.yml"], /^  workflow_dispatch:$/m);
     for (const w of WORKFLOWS) {
       const { changes } = jobs[w];
-      assert.equal(changes.if, "github.event_name == 'pull_request'", w);
+      assert.equal(changes.if, "github.event_name == 'pull_request' && github.base_ref == 'main'", w);
       assert.match(changes.head, /^    outputs:\n      light: \$\{\{ steps\.light\.outputs\.light \}\}$/m, w);
       assert.match(changes.head, /^    runs-on: ubuntu-latest$/m, w);
     }

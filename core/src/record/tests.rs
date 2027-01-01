@@ -487,7 +487,25 @@ fn a_cut_line_loses_what_was_typed_and_keeps_the_rest() {
             [click.as_bytes(), before, typed].concat(),
             [click.as_bytes(), before].concat(),
         ),
-        // Others that do not read.
+        // With blanks, as no gasho-senju writes them.
+        (
+            r#"{"command": {"type":"type_text","text" : "ひみつ"#.as_bytes().to_vec(),
+            br#"{"command": {"type":"type_text","text" : "#.to_vec(),
+        ),
+        // Its type was being written when the next line ran into it.
+        (
+            [before, r#""ひみつ","type":"type_t{"kind":"event"}"#.as_bytes()].concat(),
+            before.to_vec(),
+        ),
+        // Others that do not read: a command of another type stays, whatever else it has.
+        (
+            r#"{"command":{"type":"click"},"result":{"text":"残す内容"},"detail":"type_text""#.into(),
+            r#"{"command":{"type":"click"},"result":{"text":"残す内容"},"detail":"type_text""#.into(),
+        ),
+        (
+            r#"{"command":{"text":"残す内容","type":"other"},"detail":"type_text""#.into(),
+            r#"{"command":{"text":"残す内容","type":"other"},"detail":"type_text""#.into(),
+        ),
         (click.as_bytes()[..60].to_vec(), click.as_bytes()[..60].to_vec()),
         (b"\xff\xfe no record".to_vec(), b"\xff\xfe no record".to_vec()),
     ] {
@@ -495,7 +513,9 @@ fn a_cut_line_loses_what_was_typed_and_keeps_the_rest() {
         want.extend([kept.as_slice(), b"\n"].concat());
     }
     fs::write(&path, &old).unwrap();
-    assert_eq!(scrub_typed(&path).unwrap(), 4);
+    assert!(has_typed(&path));
+    assert_eq!(scrub_typed(&path).unwrap(), 6);
+    assert!(!has_typed(&path));
     let new = fs::read(&path).unwrap();
     assert_eq!(
         String::from_utf8_lossy(&new),
@@ -590,4 +610,20 @@ fn processes_that_start_one_record_again_lose_no_line() {
     said.sort();
     said.dedup();
     assert_eq!(said.len(), PROCESSES * EACH);
+}
+
+/// Linux lets a name be any bytes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_record_whose_name_is_no_text_is_rewritten_too() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(std::ffi::OsStr::from_bytes(b"senju-\xff.jsonl"));
+    fs::write(&path, old_line("r1", "ひみつ")).unwrap();
+    let left = beside(&path, ".scrub.1-1-0.tmp");
+    fs::write(&left, "{").unwrap();
+    assert_eq!(scrub_typed(&path).unwrap(), 1);
+    assert!(!fs::read_to_string(&path).unwrap().contains("ひみつ"));
+    assert!(!left.exists());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
 }

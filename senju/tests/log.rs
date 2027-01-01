@@ -10,12 +10,8 @@ use std::process::{Output, Stdio};
 
 use serde_json::{Value, json};
 
-/// The starts take turns: on macOS, one that finds another running leaves the old records until that one has ended.
-static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// `gasho-senju run`, which ends as it has no registration.
 fn start(dir: &Path, args: &[&str]) -> Output {
-    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
     let out = gasho_senju_testhub::senju(env!("CARGO_BIN_EXE_gasho-senju"), &dir.join("senju.json"))
         .arg("run")
         .args(args)
@@ -114,4 +110,37 @@ fn a_start_with_the_record_elsewhere_rewrites_the_one_in_the_usual_place_too() {
             r.display()
         );
     }
+}
+
+/// On macOS, an update opens the new gasho-senju while the one before still runs, which keeps its record's file open
+/// and writes on to it: that file is not replaced until nobody has it. Another record kept open is no matter.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_record_that_another_program_has_open_waits_and_the_others_do_not() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let typed =
+        |text: &str| json!({ "kind": "command", "command": { "type": "type_text", "text": text } }).to_string() + "\n";
+    let held = dir.path().join("senju.jsonl");
+    let free = dir.path().join("free.jsonl");
+    for r in [&held, &free] {
+        std::fs::write(r, typed("ひみつ")).unwrap();
+    }
+    // As the versions before have it: open for as long as they run.
+    let mut old = std::fs::OpenOptions::new().append(true).open(&held).unwrap();
+    start(dir.path(), &["--log", free.to_str().unwrap()]);
+    assert!(!std::fs::read_to_string(&free).unwrap().contains("ひみつ"));
+    assert_eq!(std::fs::read_to_string(&held).unwrap(), typed("ひみつ"));
+    let lines = gasho_senju_testhub::runlog(&dir.path().join("runlog"));
+    let told = lines
+        .iter()
+        .filter(|l| l["level"] == "warn" && l["text"].as_str().unwrap().contains("typed texts"));
+    assert_eq!(told.count(), 1, "{lines:?}");
+
+    old.write_all(typed("あとの文").as_bytes()).unwrap();
+    drop(old);
+    start(dir.path(), &[]);
+    let text = std::fs::read_to_string(&held).unwrap();
+    assert!(!text.contains("ひみつ") && !text.contains("あとの文"), "{text}");
+    assert_eq!(text.matches("textChars").count(), 2, "{text}");
 }

@@ -525,10 +525,11 @@ async fn on_a_mac_opened_from_the_finder_it_tells_in_a_window_why_it_ended_by_it
     assert!(interrupted.ends(), "it ends without a window");
 }
 
-/// An update opens the new app before the old one has ended, and the old one may keep the record's file open until
-/// then: the record is rewritten once it has.
+/// An update opens the new app before the old one has ended, which keeps the record's file open and may write on to it:
+/// the record is rewritten once nobody has it open, and another gasho-senju, with a record of its own, that runs all
+/// the while does not keep it from that.
 #[tokio::test(flavor = "multi_thread")]
-async fn on_a_mac_the_old_record_is_rewritten_once_the_gasho_senju_before_has_ended() {
+async fn on_a_mac_the_old_record_is_rewritten_once_nobody_has_it_open() {
     let Some((app, _)) = apps() else { return };
     let _screen = SCREEN.lock().await;
     let dir = tempfile::tempdir().unwrap();
@@ -539,28 +540,34 @@ async fn on_a_mac_the_old_record_is_rewritten_once_the_gasho_senju_before_has_en
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let before = open_senju(&app, &config, &dir.path().join("before.jsonl"), None);
-    let _old = hub.next().await;
+    let resident = open_senju(&app, &config, &dir.path().join("resident.jsonl"), None);
+    let _resident = hub.next().await;
 
-    let log = dir.path().join("after.jsonl");
-    let typed = json!({ "kind": "command", "command": { "type": "type_text", "text": "ひみつ" } });
-    std::fs::write(&log, format!("{typed}\n")).unwrap();
+    let typed =
+        |text: &str| json!({ "kind": "command", "command": { "type": "type_text", "text": text } }).to_string() + "\n";
+    let log = dir.path().join("senju-of-before.jsonl");
+    std::fs::write(&log, typed("ひみつ")).unwrap();
+    // The one before, as it has its record: open for as long as it runs.
+    let mut old = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
     let after = open_senju(&app, &config, &log, None);
-    let _new = hub.next().await;
-    sleep(Duration::from_secs(2));
+    let _after = hub.next().await;
+    sleep(Duration::from_secs(3));
+    old.write_all(typed("あとの文").as_bytes()).unwrap();
     let text = std::fs::read_to_string(&log).unwrap();
-    assert!(text.starts_with(&typed.to_string()), "{text}");
+    assert!(text.contains("ひみつ") && text.contains("あとの文"), "{text}");
 
-    drop(before);
-    let end = Instant::now() + Duration::from_secs(15);
+    drop(old);
+    let end = Instant::now() + Duration::from_secs(30);
     loop {
         let text = std::fs::read_to_string(&log).unwrap();
         if !text.contains("ひみつ") {
-            assert!(text.contains(r#""textChars":3"#), "{text}");
+            // What the one before wrote meanwhile is there, and rewritten too.
+            assert!(!text.contains("あとの文"), "{text}");
+            assert_eq!(text.matches("textChars").count(), 2, "{text}");
             break;
         }
         assert!(Instant::now() < end, "{text}");
         sleep(Duration::from_millis(100));
     }
-    assert!(after.pid().is_some(), "it goes on");
+    assert!(after.pid().is_some() && resident.pid().is_some(), "both go on");
 }

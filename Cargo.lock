@@ -1554,7 +1554,7 @@ dependencies = [
 [[package]]
 name = "gasho-log"
 version = "0.1.0"
-source = "git+https://github.com/4rtofl/Gasho.Daemon?rev=72fdca7bd7275d113a0467c50978df1694cc99c1#72fdca7bd7275d113a0467c50978df1694cc99c1"
+source = "git+https://github.com/4rtofl/Gasho.Daemon?rev=e174a8ec2088133567f6b38f5e0be4fbe4fde8c7#e174a8ec2088133567f6b38f5e0be4fbe4fde8c7"
 dependencies = [
  "flate2",
  "serde_json",

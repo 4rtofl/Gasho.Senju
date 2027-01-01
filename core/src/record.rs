@@ -63,11 +63,11 @@ fn beside(path: &Path, end: &str) -> PathBuf {
     p.into()
 }
 
-fn options() -> OpenOptions {
-    let mut o = OpenOptions::new();
+/// Opens a file as `o` says; one it makes is its owner's only.
+fn open(o: &mut OpenOptions, path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     o.mode(0o600);
-    o
+    o.open(path)
 }
 
 /// The turn at a record, among the gasho-senju that keep it there: until it is dropped.
@@ -80,10 +80,7 @@ impl Turn {
         if fs::metadata(path).is_ok_and(|m| !m.is_file()) {
             return Turn(None);
         }
-        let lock = options()
-            .create(true)
-            .append(true)
-            .open(beside(path, ".lock"))
+        let lock = open(OpenOptions::new().create(true).append(true), &beside(path, ".lock"))
             .ok()
             .filter(|f| f.lock().is_ok());
         Turn(lock)
@@ -102,11 +99,7 @@ fn append(path: &Path, line: &str) -> io::Result<()> {
     if fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > MAX_BYTES) {
         let _ = fs::rename(path, beside(path, ".1"));
     }
-    options()
-        .create(true)
-        .append(true)
-        .open(path)?
-        .write_all(line.as_bytes())
+    open(OpenOptions::new().create(true).append(true), path)?.write_all(line.as_bytes())
 }
 
 /// Has a command that types be recorded by how many characters it types: whether it was one with its text.
@@ -197,7 +190,7 @@ fn scrub_file(path: &Path, written: &mut dyn FnMut(&Path)) -> io::Result<usize> 
         }
         let to = beside(path, &format!(".scrub.{}-{}-{n}.tmp", std::process::id(), now_ms()));
         let put = (|| {
-            let mut f = options().create_new(true).write(true).open(&to)?;
+            let mut f = open(OpenOptions::new().create_new(true).write(true), &to)?;
             f.write_all(&new)?;
             f.sync_all()?;
             drop(f);

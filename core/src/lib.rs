@@ -20,6 +20,8 @@ pub mod seen;
 pub mod senju;
 pub mod update;
 
+/// Which machine gasho-senju runs on: its mark is the one gasho-daemon and gasho-hub tell (4rtofl/Gasho.Epic#2165).
+pub use gasho_machine as machine;
 pub use gasho_protocol as protocol;
 
 /// The version gasho-senju tells the Gasho server (hello's `senjuVersion`): the Gasho server sends it only the fields

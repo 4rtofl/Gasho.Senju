@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime};
 
 use futures_util::{Sink, SinkExt, StreamExt};
 use gasho_protocol::{
-    HubToSenju, ScreenCommand, ScreenRefusal, ScreenRefusalKind, ScreenResult, ScreenSession, SenjuToHub,
+    HubToSenju, MachineHost, ScreenCommand, ScreenRefusal, ScreenRefusalKind, ScreenResult, ScreenSession, SenjuToHub,
 };
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout_at};
@@ -88,6 +88,9 @@ pub struct Connect {
     /// The updates from Gasho, where gasho-senju takes them: `status` tells of them (`update`). Without it, an
     /// `update` is refused.
     pub update: Option<Arc<Updater>>,
+    /// The machine gasho-senju runs on, for `hello` (machine::host), so that Gasho shows it as one with the
+    /// gasho-daemon there. A Gasho server that does not know it passes it by.
+    pub host: Option<MachineHost>,
 }
 
 /// When a command came, by two clocks: on Linux and macOS, `Instant` stands still while the machine sleeps.
@@ -241,6 +244,7 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
         file,
         backoff: wait,
         update,
+        host,
     } = c;
     let status = || text(&senju.status_with(update.as_ref().map(|u| u.info())));
     // The update that is ready, and by when gasho-senju starts again with it.
@@ -262,6 +266,7 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
         token: creds.token.clone(),
         senju_version: crate::VERSION.to_string(),
         platform: senju.platform().platform(),
+        host,
     });
     let mut backoff = wait.first;
     let mut disabled = wait.disabled_first;

@@ -1561,9 +1561,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "gasho-machine"
+version = "0.1.0"
+source = "git+https://github.com/4rtofl/Gasho.Daemon?rev=0f925cc667710f2ec6321e8a862257d753a13968#0f925cc667710f2ec6321e8a862257d753a13968"
+dependencies = [
+ "gasho-protocol",
+ "getrandom 0.3.4",
+]
+
+[[package]]
 name = "gasho-protocol"
 version = "0.1.0"
-source = "git+https://github.com/4rtofl/Gasho.Daemon?rev=4456548225322a76b32146490d0ec29c8e23f585#4456548225322a76b32146490d0ec29c8e23f585"
+source = "git+https://github.com/4rtofl/Gasho.Daemon?rev=0f925cc667710f2ec6321e8a862257d753a13968#0f925cc667710f2ec6321e8a862257d753a13968"
 dependencies = [
  "regress",
  "serde",
@@ -1600,6 +1609,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "gasho-log",
+ "gasho-machine",
  "gasho-protocol",
  "gasho-senju-testhub",
  "png 0.17.16",

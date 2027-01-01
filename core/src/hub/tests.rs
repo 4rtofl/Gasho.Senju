@@ -167,6 +167,7 @@ fn connect(s: &Arc<Senju>, server: &str, file: Option<PathBuf>) -> tokio::task::
             file,
             backoff: fast(),
             update: None,
+            host: None,
         },
     ))
 }
@@ -489,6 +490,7 @@ async fn a_registration_not_known_or_taken_by_another_stops_connecting() {
                 file: None,
                 backoff: fast(),
                 update: None,
+                host: None,
             },
         ),
     )
@@ -946,6 +948,7 @@ fn connect_updating(s: &Arc<Senju>, server: &str, update: Arc<Updater>) -> tokio
             file: None,
             backoff: fast(),
             update: Some(update),
+            host: None,
         },
     ))
 }
@@ -1483,4 +1486,56 @@ async fn a_connection_cut_after_it_opened_is_told_with_why() {
     let line: serde_json::Value = serde_json::from_str(line).unwrap();
     let detail = line["detail"].as_str().unwrap();
     assert!(detail.len() > "1006 ".len(), "{line}");
+}
+
+// ---- the machine it runs on (4rtofl/Gasho.Senju#109) ----
+
+fn connect_from(s: &Arc<Senju>, server: &str, mark_file: &Path) -> tokio::task::JoinHandle<End> {
+    tokio::spawn(run(
+        s.clone(),
+        Connect {
+            credentials: creds(server),
+            file: None,
+            backoff: fast(),
+            update: None,
+            host: Some(crate::machine::host_of(Some(mark_file))),
+        },
+    ))
+}
+
+// 1, 2: whichever is first on the machine, and without a gasho-daemon too.
+#[tokio::test(flavor = "multi_thread")]
+async fn it_tells_the_mark_gasho_daemon_tells_and_makes_one_where_there_is_no_gasho_daemon() {
+    for daemon_first in [true, false] {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join(".local/share/gasho/machine-mark");
+        // What gasho-daemon does as it starts: it reads the mark with the same crate.
+        let daemon = || crate::machine::mark(&file).unwrap();
+        let before = daemon_first.then(daemon);
+        let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
+        let s = senju();
+        let _run = connect_from(&s, &hub.url, &file);
+        let conn = hub.next().await;
+        let told = conn.hello["host"]["mark"].as_str().expect("a mark").to_string();
+        assert_eq!(told.len(), 32, "{told}");
+        assert_eq!(told, daemon());
+        assert!(before.is_none_or(|b| b == told));
+        assert!(conn.hello["host"]["os"].is_string(), "{}", conn.hello);
+    }
+}
+
+// 3: the Gasho server of before answers as it did (testhub's knows no host), and every connection tells the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_a_gasho_server_that_knows_no_mark_it_works_as_before() {
+    let home = tempfile::tempdir().unwrap();
+    let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
+    let s = senju();
+    let _run = connect_from(&s, &hub.url, &home.path().join("machine-mark"));
+    let mut conn = hub.next().await;
+    let status = conn.status().await;
+    assert_eq!(status["stopped"], false);
+    assert!(status.get("host").is_none(), "{status}");
+    let r = conn.request("r1", json!({ "type": "screenshot" })).await;
+    assert_eq!(r["image"]["width"], 64);
+    assert_eq!(hub.hellos().len(), 1);
 }

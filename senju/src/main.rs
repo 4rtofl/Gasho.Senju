@@ -67,8 +67,10 @@ folder it is in.
 
 Files: GASHO_SENJU_CONFIG (~/.config/gasho/senju.json; %APPDATA%\\gasho\\senju.json on Windows) keeps the
 registration, GASHO_SENJU_LOG ($XDG_STATE_HOME/gasho/senju.jsonl; %LOCALAPPDATA%\\gasho\\senju.jsonl on Windows) the
-record of commands and answers (without images, and with the number of its characters for a text that was typed), and
-on Wayland $XDG_STATE_HOME/gasho/senju-wayland.token the desktop's restore token (its consent, kept).
+record of commands and answers (without images, and with the number of its characters for a text that was typed),
+~/.local/share/gasho/machine-mark (%LOCALAPPDATA%\\gasho\\machine-mark on Windows) the mark of this machine, which
+gasho-daemon and gasho-hub read too, and on Wayland $XDG_STATE_HOME/gasho/senju-wayland.token the desktop's restore
+token (its consent, kept).
 GASHO_SENJU_RUNLOG (a folder; off: none) keeps the log of each run, for 30 days
 ($XDG_STATE_HOME/gasho/logs/gasho-senju; ~/Library/Logs/gasho/gasho-senju on macOS;
 %LOCALAPPDATA%\\gasho\\logs\\gasho-senju on Windows).";
@@ -496,6 +498,7 @@ fn serve(
                 file: Some(file.clone()),
                 backoff: Backoff::default(),
                 update: Some(update.clone()),
+                host: Some(gasho_senju_core::machine::host()),
             };
             let end = tokio::select! {
                 end = hub::run(senju.clone(), connect) => end,

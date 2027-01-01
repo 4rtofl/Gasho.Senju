@@ -10,8 +10,12 @@ use std::process::{Output, Stdio};
 
 use serde_json::{Value, json};
 
+/// The starts take turns: on macOS, one that finds another running leaves the old records until that one has ended.
+static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// `gasho-senju run`, which ends as it has no registration.
 fn start(dir: &Path, args: &[&str]) -> Output {
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
     let out = gasho_senju_testhub::senju(env!("CARGO_BIN_EXE_gasho-senju"), &dir.join("senju.json"))
         .arg("run")
         .args(args)

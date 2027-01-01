@@ -64,7 +64,9 @@ folder it is in.
 
 Files: GASHO_SENJU_CONFIG (~/.config/gasho/senju.json; %APPDATA%\\gasho\\senju.json on Windows) keeps the
 registration, GASHO_SENJU_LOG ($XDG_STATE_HOME/gasho/senju.jsonl; %LOCALAPPDATA%\\gasho\\senju.jsonl on Windows) the
-record of commands and answers (without images), and on Wayland $XDG_STATE_HOME/gasho/senju-wayland.token the
+record of commands and answers (without images), ~/.local/share/gasho/machine-mark
+(%LOCALAPPDATA%\\gasho\\machine-mark on Windows) the mark of this machine, which gasho-daemon and gasho-hub read too, and
+on Wayland $XDG_STATE_HOME/gasho/senju-wayland.token the
 desktop's restore token (its consent, kept).";
 
 /// The environment variable `register` takes the code from when it has no `--code`.
@@ -413,6 +415,7 @@ fn serve(
                 file: Some(file.clone()),
                 backoff: Backoff::default(),
                 update: Some(update.clone()),
+                host: Some(gasho_senju_core::machine::host()),
             };
             let end = tokio::select! {
                 end = hub::run(senju.clone(), connect) => end,

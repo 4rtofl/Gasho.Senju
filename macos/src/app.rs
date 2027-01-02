@@ -23,7 +23,7 @@ pub fn run(work: impl FnOnce() -> Result<(), String> + Send + 'static) -> ! {
             let code = match work() {
                 Ok(()) => 0,
                 Err(e) => {
-                    eprintln!("gasho-senju: {e}");
+                    gasho_senju_core::log_error!("{e}");
                     1
                 }
             };

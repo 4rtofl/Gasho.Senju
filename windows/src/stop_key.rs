@@ -227,7 +227,7 @@ pub fn stop_key_window(current: &Combo, apply: Apply) -> Option<String> {
         Box::new(handler),
     );
     if let Err(e) = built {
-        eprintln!("gasho-senju: the window to choose the stop key did not open: {e}");
+        gasho_senju_core::log_warn!("the window to choose the stop key did not open: {e}");
         return None;
     }
     done.lock().unwrap_or_else(|e| e.into_inner()).take()

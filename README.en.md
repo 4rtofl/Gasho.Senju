@@ -51,10 +51,10 @@ SPDX-License-Identifier: MPL-2.0
 - **You decide what agents may use.** Grant access per device and per session in the Gasho app. The Gasho server blocks anything you have not allowed, so it never reaches the controlled computer.
 - **Stop it from the controlled computer.** Press the stop key (`Ctrl+Alt+Shift+S` by default, `Control+Option+Shift+S` on macOS) and every agent action is refused until you press it again. On macOS, Windows, and X11, touching the mouse or keyboard also stops it.
 - **OS prompts are left to you.** At macOS screen recording prompts, Windows UAC, a locked screen, and similar points, it refuses actions and waits for a person. On GNOME and KDE Plasma under Wayland, the desktop asks on first launch whether you agree to share and control the screen.
-- **Actions are logged locally.** Received commands and their results are written to `senju.jsonl` on the controlled computer. Screenshot images are not kept there.
+- **Actions are logged locally.** Received commands and their results are written to `senju.jsonl` on the controlled computer. Screenshot images and typed text are not kept there.
 
 > [!IMPORTANT]
-> Screenshots cover the whole screen and are sent to the AI service. Typed text is kept in full in `senju.jsonl`. Close anything you do not want seen, and use test passwords when checking an app. The [screen control docs](https://gasho.app/docs/screen/) (ja) explain where data is kept and how to turn the log off.
+> Screenshots cover the whole screen and are sent to the AI service. Typed text is kept in `senju.jsonl` only as its number of characters, but keys pressed one at a time are kept as they are. Close anything you do not want seen, and use test passwords when checking an app. The [screen control docs](https://gasho.app/docs/screen/) (ja) explain where data is kept and how to turn the log off.
 
 On Wayland, whether the stop key is available depends on the desktop. Hyprland has no first-launch consent dialog, and its stop key must first be bound in the Hyprland config. See [differences by environment](./docs/usage.md#linux) (ja).
 

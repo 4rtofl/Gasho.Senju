@@ -111,7 +111,7 @@ impl Portals {
                 if !there || known.insert(name.clone()) {
                     continue;
                 }
-                eprintln!("gasho-senju: {name} was started again");
+                gasho_senju_core::log_info!("{name} was started again");
                 if name != PORTAL {
                     tell.send_modify(|now| now.parts += 1);
                     continue;
@@ -120,7 +120,7 @@ impl Portals {
                 tell.send_modify(|now| {
                     match conn {
                         Ok(conn) => now.conn = conn,
-                        Err(e) => eprintln!("gasho-senju: {}", no_bus(e)),
+                        Err(e) => gasho_senju_core::log_warn!("{}", no_bus(e)),
                     }
                     now.portal += 1;
                     now.down = None;
@@ -212,7 +212,7 @@ async fn names(bus: &Connection) -> Vec<String> {
 /// gasho-senju does not call it while it has the stop key. Returns only when it was not started: why.
 async fn start_portal(bus: Connection) -> String {
     tokio::time::sleep(COMES_BACK).await;
-    eprintln!("gasho-senju: {PORTAL} went down: starting it");
+    gasho_senju_core::log_info!("{PORTAL} went down: starting it");
     let started = tokio::time::timeout(
         STARTS_WITHIN,
         bus.call_method(Some(BUS), BUS_PATH, Some(BUS), "StartServiceByName", &(PORTAL, 0u32)),

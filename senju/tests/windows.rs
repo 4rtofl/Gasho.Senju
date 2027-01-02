@@ -306,9 +306,8 @@ async fn on_windows_it_captures_clicks_and_types_japanese_and_the_person_stops_i
     let bin = env!("CARGO_BIN_EXE_gasho-senju");
 
     // Registered with a code from the Gasho server.
-    let out = Command::new(bin)
+    let out = gasho_senju_testhub::senju(bin, &config)
         .args(["register", "--server", &hub.url, "--code", CODE, "--name", "windows"])
-        .env("GASHO_SENJU_CONFIG", &config)
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -318,10 +317,9 @@ async fn on_windows_it_captures_clicks_and_types_japanese_and_the_person_stops_i
     );
 
     let _senju = Running(
-        Command::new(bin)
+        gasho_senju_testhub::senju(bin, &config)
             .args(["run", "--log"])
             .arg(&log)
-            .env("GASHO_SENJU_CONFIG", &config)
             .stdin(Stdio::null())
             .spawn()
             .unwrap(),
@@ -331,6 +329,7 @@ async fn on_windows_it_captures_clicks_and_types_japanese_and_the_person_stops_i
     assert_eq!(conn.hello["platform"], "windows");
     assert_eq!(conn.hello["senjuVersion"], gasho_senju_core::VERSION);
     let status = conn.status().await;
+    gasho_senju_testhub::assert_runlog(&config.with_file_name("runlog"), gasho_senju_core::VERSION, &[]);
     assert_eq!(status["stopped"], false, "{status}");
     assert!(status.get("needsHuman").is_none(), "{status}");
     let screen = status["screens"]

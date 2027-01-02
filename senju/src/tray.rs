@@ -25,7 +25,7 @@ use gasho_senju_windows::settings::{self, Settings};
 use gasho_senju_windows::{Handle, Menu, MenuState, Options as WindowsOptions, Pick, Windows};
 use tokio::sync::mpsc;
 
-use super::{hostname, run_args, stop_key};
+use super::{Failure, begin, hostname, run_args, stop_key};
 
 /// How long after the menu's "再開する" the person's touch does not stop gasho-senju: their hand is still on the mouse.
 const QUIET_AFTER_RESUME: Duration = Duration::from_secs(3);
@@ -74,7 +74,7 @@ impl Tray {
     /// Writes what the menu changed into the settings' file.
     fn keep(&self, f: impl FnOnce(&mut Settings)) {
         if let Err(e) = settings::update(&self.settings, f) {
-            eprintln!("gasho-senju: the settings were not kept: {e}");
+            gasho_senju_core::log_warn!("the settings were not kept: {e}");
             self.tell(
                 "設定を残せませんでした",
                 &format!("今は変えましたが、次の起動では元に戻ります（{e}）。"),
@@ -244,14 +244,18 @@ impl Menu for TrayMenu {
 }
 
 /// Runs gasho-senju on Windows until it is ended (from its icon, or Ctrl+C in its console).
-pub(crate) fn run(args: &[String], resident: bool, console: bool) -> Result<(), String> {
+pub(crate) fn run(args: &[String], resident: bool, console: bool) -> Result<(), Failure> {
     let a = run_args(args)?;
     if a.display.is_some() {
-        return Err("--display is for X11: on Windows, gasho-senju shows every screen of the desktop".into());
+        return Err(
+            "--display is for X11: on Windows, gasho-senju shows every screen of the desktop"
+                .to_string()
+                .into(),
+        );
     }
     let _ = &a.desktop;
     if let Some(why) = app::elevated() {
-        return Err(why);
+        return Err(why.into());
     }
     let file = credentials_path();
     let instance = app::instance(&file);
@@ -269,9 +273,10 @@ pub(crate) fn run(args: &[String], resident: bool, console: bool) -> Result<(), 
                 return Err(format!(
                     "another gasho-senju runs with the registration in {}: run only one of them",
                     file.display()
-                ));
+                )
+                .into());
             }
-            eprintln!("gasho-senju: another one runs already");
+            gasho_senju_core::log_info!("another one runs already");
             if !told && !console {
                 app::message_box(
                     "gasho-senju はもう動いています。登録のウィンドウが開いていれば、そちらで登録してください。",
@@ -280,14 +285,15 @@ pub(crate) fn run(args: &[String], resident: bool, console: bool) -> Result<(), 
             }
             return Ok(());
         }
-        Single::Unknown(why) => return Err(why),
+        Single::Unknown(why) => return Err(why.into()),
     }
+    begin(&a.log);
 
     let settings_file = settings::path(&file);
     let (kept, unread) = match settings::load(&settings_file) {
         Ok(s) => (s, None),
         Err(e) => {
-            eprintln!("gasho-senju: the settings do not read, the defaults are used: {e}");
+            gasho_senju_core::log_warn!("the settings do not read, the defaults are used: {e}");
             (Settings::default(), Some(e))
         }
     };
@@ -312,12 +318,19 @@ pub(crate) fn run(args: &[String], resident: bool, console: bool) -> Result<(), 
             Ended::Broken => {
                 return Err(
                     "登録のウィンドウが途中で終わったので、登録できていません。gasho-senju をもう一度開いてください。"
+                        .to_string()
                         .into(),
                 );
             }
-            Ended::NotOpened(why) => return Err(app::register_by_command(&why, false)),
+            // The window's own words may be among them: the log has why without them.
+            Ended::NotOpened(why) => {
+                return Err(Failure {
+                    said: app::register_by_command(&why, false),
+                    shown_only: true,
+                });
+            }
         },
-        Err(e) => return Err(e),
+        Err(e) => return Err(e.into()),
     };
 
     // Whether Gasho can update it where it is installed, and the arguments it starts again with.
@@ -367,9 +380,8 @@ pub(crate) fn run(args: &[String], resident: bool, console: bool) -> Result<(), 
             true,
         );
     }
-    eprintln!(
-        "gasho-senju {} for \"{}\" ({}), the Gasho server at {}",
-        gasho_senju_core::VERSION,
+    gasho_senju_core::log_info!(
+        "for \"{}\" ({}), the Gasho server at {}",
         credentials.name,
         credentials.device_id,
         credentials.server
@@ -428,7 +440,8 @@ pub(crate) fn run(args: &[String], resident: bool, console: bool) -> Result<(), 
                     if !resident {
                         return Err(format!(
                             "the Gasho server does not know this registration ({why}): register gasho-senju again"
-                        ));
+                        )
+                        .into());
                     }
                     tray.tell(
                         "Gasho サーバーが、この登録を知りません",
@@ -442,7 +455,8 @@ pub(crate) fn run(args: &[String], resident: bool, console: bool) -> Result<(), 
                     if !resident {
                         return Err(format!(
                             "another gasho-senju with this registration connected ({why}): run only one of them"
-                        ));
+                        )
+                        .into());
                     }
                     tray.tell(
                         "ほかの gasho-senju に置き換えられました",

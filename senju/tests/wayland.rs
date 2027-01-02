@@ -784,10 +784,9 @@ fn take_back_consent(which: &str) {
 
 fn senju(bin: &str, display: &str, config: &Path, log: &Path, state: &Path) -> Running {
     Running(
-        Command::new(bin)
+        gasho_senju_testhub::senju(bin, config)
             .args(["run", "--log"])
             .arg(log)
-            .env("GASHO_SENJU_CONFIG", config)
             .env("XDG_STATE_HOME", state)
             .env("WAYLAND_DISPLAY", display)
             .env("XDG_SESSION_TYPE", "wayland")
@@ -810,9 +809,8 @@ async fn on_a_wayland_desktop_it_waits_for_the_consent_captures_clicks_and_paste
     let token = state.join("gasho/senju-wayland.token");
     let bin = env!("CARGO_BIN_EXE_gasho-senju");
 
-    let out = Command::new(bin)
+    let out = gasho_senju_testhub::senju(bin, &config)
         .args(["register", "--server", &hub.url, "--code", CODE, "--name", "wayland"])
-        .env("GASHO_SENJU_CONFIG", &config)
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -1157,9 +1155,8 @@ async fn started(display: &str, which: &str) -> Started {
     let state = dir.path().join("state");
     let token = state.join("gasho/senju-wayland.token");
     let bin = env!("CARGO_BIN_EXE_gasho-senju");
-    let out = Command::new(bin)
+    let out = gasho_senju_testhub::senju(bin, &config)
         .args(["register", "--server", &hub.url, "--code", CODE, "--name", "wayland"])
-        .env("GASHO_SENJU_CONFIG", &config)
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));

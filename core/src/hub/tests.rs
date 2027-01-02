@@ -1328,6 +1328,166 @@ async fn the_commands_it_still_has_are_answered_before_it_starts_again() {
     assert_eq!(std::fs::read(installed(dir.path())).unwrap(), ARCHIVE);
 }
 
+/// The log is one for a process: the test runs itself again as one of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn why_the_gasho_server_cannot_be_connected_to_is_in_the_log() {
+    const DIR: &str = "GASHO_SENJU_TEST_HUB_RUNLOG";
+    let Some(dir) = std::env::var_os(DIR).map(PathBuf::from) else {
+        let dir = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "hub::tests::why_the_gasho_server_cannot_be_connected_to_is_in_the_log",
+                "--exact",
+            ])
+            .env(DIR, dir.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        let lines = gasho_senju_testhub::runlog(dir.path());
+        let whys: Vec<&str> = lines
+            .iter()
+            .filter(|l| l["level"] == "warn" && l["from"] == "hub")
+            .map(|l| l["text"].as_str().unwrap())
+            .filter(|t| t.starts_with("cannot connect to ws://127.0.0.1:"))
+            .collect();
+        // Nothing listens there; then what listens is no Gasho server. Each is said once, not at each of the tries.
+        assert_eq!(whys.len(), 2, "{lines:?}");
+        assert!(whys[0].contains("/ws/senju: IO error: "), "{whys:?}");
+        assert!(whys[1].contains("HTTP error: 404"), "{whys:?}");
+        return;
+    };
+    crate::runlog::start_with(crate::runlog::options(dir.clone()));
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = l.local_addr().unwrap();
+    drop(l);
+    let s = senju();
+    let run = connect(&s, &format!("http://{at}"), None);
+    // The first try has failed (on Windows a refusal takes its time), and some after it.
+    let said = || {
+        let lines = gasho_senju_testhub::runlog(&dir);
+        lines
+            .iter()
+            .any(|l| l["text"].as_str().unwrap().starts_with("cannot connect"))
+    };
+    for _ in 0..400 {
+        if said() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let l = TcpListener::bind(at).await.unwrap();
+    for _ in 0..4 {
+        let (mut s, _) = l.accept().await.unwrap();
+        let mut asked = [0u8; 4096];
+        let _ = s.read(&mut asked).await;
+        let _ = s
+            .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+            .await;
+        let _ = s.shutdown().await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    run.abort();
+}
+
+#[test]
+fn a_reason_that_stays_is_said_the_first_time_and_every_tenth() {
+    let mut u = Unconnected::default();
+    let said: Vec<u32> = (0..25).filter_map(|_| u.again("refused")).collect();
+    assert_eq!(said, [1, 10, 20]);
+    assert_eq!(u.again("no answer"), Some(1));
+    assert_eq!(u.again("refused"), Some(1));
+}
+
+/// A connection that takes nothing: each message fails, or (`None`) is never taken.
+struct TakesNothing(Option<fn() -> WsError>);
+
+impl Sink<Message> for TakesNothing {
+    type Error = WsError;
+    fn poll_ready(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), WsError>> {
+        match self.0 {
+            Some(e) => std::task::Poll::Ready(Err(e())),
+            None => std::task::Poll::Pending,
+        }
+    }
+    fn start_send(self: std::pin::Pin<&mut Self>, _: Message) -> Result<(), WsError> {
+        unreachable!("it is never ready")
+    }
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), WsError>> {
+        std::task::Poll::Pending
+    }
+    fn poll_close(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), WsError>> {
+        std::task::Poll::Pending
+    }
+}
+
+#[tokio::test]
+async fn a_message_that_does_not_go_tells_why_and_not_what_it_said() {
+    let by = Instant::now() + Duration::from_millis(50);
+    let fails: [fn() -> WsError; 2] = [
+        || WsError::Io(std::io::ErrorKind::BrokenPipe.into()),
+        || WsError::WriteBufferFull(Box::new(Message::text(TOKEN))),
+    ];
+    for (fail, said) in fails.into_iter().zip(["IO error: broken pipe", "buffer is full"]) {
+        let mut broken = None;
+        let sent = send(&mut TakesNothing(Some(fail)), format!("hello {TOKEN}"), by).await;
+        assert!(lost(&mut broken, sent));
+        let why = broken.unwrap();
+        assert!(why.contains("could not send") && why.contains(said), "{why}");
+        assert!(!why.contains(TOKEN), "{why}");
+    }
+    let mut broken = None;
+    assert!(lost(
+        &mut broken,
+        send(&mut TakesNothing(None), format!("hello {TOKEN}"), by).await
+    ));
+    assert_eq!(broken.as_deref(), Some("could not send in time"));
+    let mut broken = None;
+    assert!(!lost(&mut broken, Ok(())));
+    assert_eq!(broken, None);
+}
+
+/// The connection is cut as soon as it is open, or once gasho-senju is welcomed: whichever of reading and sending meets
+/// it first, the record says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_cut_after_it_opened_is_told_with_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("senju.jsonl");
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let s = senju_with(Record::at(path.clone()));
+    let run = connect(&s, &url, None);
+    let (tcp, _) = l.accept().await.unwrap();
+    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+    let _hello = ws.next().await.unwrap().unwrap();
+    ws.send(Message::text(r#"{"type":"welcome"}"#)).await.unwrap();
+    let _status = ws.next().await.unwrap().unwrap();
+    // No goodbye: the socket is just closed.
+    drop(ws);
+    let mut said = String::new();
+    for _ in 0..200 {
+        said = std::fs::read_to_string(&path).unwrap_or_default();
+        if said.contains("\"disconnected\"") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    run.abort();
+    let line = said.lines().find(|l| l.contains("\"disconnected\"")).expect(&said);
+    let line: serde_json::Value = serde_json::from_str(line).unwrap();
+    let detail = line["detail"].as_str().unwrap();
+    assert!(detail.len() > "1006 ".len(), "{line}");
+}
+
 // ---- the machine it runs on (4rtofl/Gasho.Senju#109) ----
 
 fn connect_from(s: &Arc<Senju>, server: &str, mark_file: &Path) -> tokio::task::JoinHandle<End> {

@@ -13,10 +13,9 @@ use serde_json::json;
 
 /// `gasho-senju register --server <server> <args>`, without a code in the environment.
 fn register(server: &str, config: &Path, args: &[&str]) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_gasho-senju"));
+    let mut c = gasho_senju_testhub::senju(env!("CARGO_BIN_EXE_gasho-senju"), config);
     c.args(["register", "--server", server])
         .args(args)
-        .env("GASHO_SENJU_CONFIG", config)
         .env_remove("GASHO_SENJU_CODE")
         .stdin(Stdio::null());
     c

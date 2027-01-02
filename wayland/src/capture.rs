@@ -87,7 +87,7 @@ impl Shared {
             format!("この画面の映像が終わりました（{why}）。少し待って、今の画面を撮り直してください。"),
         );
         drop(f);
-        eprintln!("gasho-senju: the stream {node} of a screen is over: {why}");
+        gasho_senju_core::log_warn!("the stream {node} of a screen is over: {why}");
         self.changed.notify_all();
         let _ = self.over.send(());
     }

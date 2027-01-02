@@ -12,7 +12,9 @@
 //!   the window ends. It passes only whether the Gasho server turned the registration away: the window reads the rest
 //!   from the registration's file.
 //! - [`register_window`] is the window's side. It keeps the registration in its file itself, and tells what happened in
-//!   lines on its standard output ([`OPENED`], [`REGISTERED`]): never the code, which stays in its process.
+//!   lines on its standard output ([`OPENED`], [`REGISTERED`], [`PANICKED`], [`ERROR`]): never the code, which stays in
+//!   its process. What it or a library writes on its standard error may have what was typed: it is for the person, and
+//!   is not kept in the log.
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
@@ -46,6 +48,10 @@ const SIZE: (f32, f32) = (480., 500.);
 /// The window's lines on its standard output: it is on the screen; its registration is made and kept.
 const OPENED: &str = "opened";
 const REGISTERED: &str = "registered";
+/// Before the place in the source where the window panicked.
+const PANICKED: &str = "panicked ";
+/// Before the number of an error ([`number`]) that it did not open for.
+const ERROR: &str = "error ";
 
 /// How the window to register ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,14 +81,43 @@ pub fn open_register_window(rejected: bool) -> Ended {
 }
 
 /// Runs the window's process to its end.
-fn watch(mut command: Command) -> Ended {
+fn watch(command: Command) -> Ended {
+    watch_with(command, &mut |said| gasho_senju_core::log_warn!("{said}"))
+}
+
+/// The number of an error in `words`: Windows' `0x` and 8 digits, or Rust's `os error` and its number.
+fn number(words: &str) -> Option<String> {
+    let run = |from: &str, is: fn(&char) -> bool| from.chars().take_while(is).collect::<String>();
+    for (i, _) in words.match_indices("0x") {
+        let digits = run(&words[i + 2..], char::is_ascii_hexdigit);
+        if digits.len() == 8 {
+            return Some(format!("0x{digits}"));
+        }
+    }
+    let i = words.find("os error ")?;
+    let digits = run(&words[i + 9..], char::is_ascii_digit);
+    (!digits.is_empty()).then(|| format!("os error {digits}"))
+}
+
+/// Whether `place` is one in the source: `path\to\file.rs:12`.
+fn is_place(place: &str) -> bool {
+    place.rsplit_once(':').is_some_and(|(file, line)| {
+        file.ends_with(".rs") && !file.contains(' ') && !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// [`watch`]: `keep` keeps in the log how the window ended, when it did not end well.
+fn watch_with(mut command: Command, keep: &mut dyn FnMut(String)) -> Ended {
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(e) => return Ended::NotOpened(e.to_string()),
+        Err(e) => {
+            keep(format!("the window to register did not start: {e}"));
+            return Ended::NotOpened(e.to_string());
+        }
     };
     // Windows lets a window in front only for a process that is, or that one of those lets.
     let _ = unsafe { AllowSetForegroundWindow(child.id()) };
@@ -95,21 +130,34 @@ fn watch(mut command: Command) -> Ended {
             String::from_utf8_lossy(&said).into_owned()
         })
     });
-    let (mut opened, mut registered) = (false, false);
+    let (mut opened, mut registered, mut why) = (false, false, Vec::new());
     if let Some(out) = child.stdout.take() {
         for line in BufReader::new(out).lines().map_while(Result::ok) {
             opened |= line.trim() == OPENED;
             registered |= line.trim() == REGISTERED;
+            // Only what has the form of a place or a number: a library may write here too.
+            if let Some(place) = line.trim().strip_prefix(PANICKED).filter(|p| is_place(p)) {
+                why.push(format!("panicked at {place}"));
+            }
+            if let Some(n) = line
+                .trim()
+                .strip_prefix(ERROR)
+                .filter(|n| number(n).as_deref() == Some(*n))
+            {
+                why.push(format!("error {n}"));
+            }
         }
     }
     let status = child.wait();
     drop(stdin);
     let said = errors.and_then(|e| e.join().ok()).unwrap_or_default();
     let said = said.trim();
-    if !said.is_empty() {
-        eprintln!("{said}");
-    }
     let ended_well = status.as_ref().is_ok_and(|s| s.success());
+    if !registered && !(opened && ended_well) {
+        let how = if opened { "broke off" } else { "did not open" };
+        why.insert(0, status.as_ref().map_or_else(ToString::to_string, ToString::to_string));
+        keep(format!("the window to register {how} ({})", why.join(", ")));
+    }
     match (registered, opened) {
         (true, _) => Ended::Registered,
         (false, true) if ended_well => Ended::Closed,
@@ -170,8 +218,14 @@ pub fn register_window(start: Registering, register: Register, keep: Keep) -> Re
     std::panic::set_hook(Box::new(|panic| {
         let place = panic.location().map(|l| format!("{}:{}", l.file(), l.line()));
         let place = place.unwrap_or_default();
+        say(&format!("{PANICKED}{place}"));
         match panic.payload_as_str().filter(|_| !SHOWN.load(Ordering::SeqCst)) {
-            Some(words) => eprintln!("gasho-senju: {words}"),
+            Some(words) => {
+                if let Some(n) = number(words) {
+                    say(&format!("{ERROR}{n}"));
+                }
+                eprintln!("gasho-senju: {words}");
+            }
             None => eprintln!("gasho-senju: the window to register panicked at {place}"),
         }
     }));
@@ -226,7 +280,11 @@ pub fn register_window(start: Registering, register: Register, keep: Keep) -> Re
         })
         .detach();
     });
-    failed.take().map_or(Ok(()), Err)
+    let failed: Option<String> = failed.take();
+    if let Some(n) = failed.as_deref().and_then(number) {
+        say(&format!("{ERROR}{n}"));
+    }
+    failed.map_or(Ok(()), Err)
 }
 
 /// The screen the pointer is on.
@@ -447,9 +505,54 @@ mod tests {
     use super::*;
 
     fn ended(script: &str) -> Ended {
+        ended_and_kept(script).0
+    }
+
+    /// How the window's process `script` ends, and what the run's log keeps of it.
+    fn ended_and_kept(script: &str) -> (Ended, Vec<String>) {
         let mut command = Command::new("cmd");
         command.args(["/d", "/c", script]);
-        watch(command)
+        let mut kept = Vec::new();
+        let ended = watch_with(command, &mut |said| kept.push(said));
+        (ended, kept)
+    }
+
+    /// What a library writes may have what was typed in the window: the log has only how it ended, where it panicked
+    /// and the numbers of errors.
+    #[test]
+    fn the_log_keeps_how_the_window_ended_and_not_what_it_wrote() {
+        let (ended, kept) = ended_and_kept(
+            "echo WXYZ-9876& echo panicked WXYZ-9876 was typed& echo error WXYZ-9876& echo opened& \
+             echo panicked src\\window.rs:12& echo error 0x887A0005& >&2 echo the code is WXYZ-9876& exit 101",
+        );
+        assert_eq!(ended, Ended::Broken);
+        assert_eq!(
+            kept,
+            ["the window to register broke off (exit code: 101, panicked at src\\window.rs:12, error 0x887A0005)"]
+        );
+        // The person is told the words; the log is not.
+        let (ended, kept) = ended_and_kept(">&2 echo WXYZ-9876 is wrong& exit 1");
+        assert_eq!(ended, Ended::NotOpened("WXYZ-9876 is wrong".into()));
+        assert_eq!(kept, ["the window to register did not open (exit code: 1)"]);
+        // Closed, or registered: what it wrote is no matter.
+        for script in [
+            "echo opened& >&2 echo WXYZ-9876",
+            "echo opened& echo registered& >&2 echo WXYZ-9876",
+        ] {
+            assert_eq!(ended_and_kept(script).1, Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn the_numbers_of_errors_are_taken_from_the_words() {
+        assert_eq!(number("device lost (0x887A0005) again").as_deref(), Some("0x887A0005"));
+        assert_eq!(
+            number("not enough quota (os error 1816)").as_deref(),
+            Some("os error 1816")
+        );
+        for none in ["", "0x12", "0xABCDEFGH", "os error x", "WXYZ-9876"] {
+            assert_eq!(number(none), None, "{none}");
+        }
     }
 
     #[test]

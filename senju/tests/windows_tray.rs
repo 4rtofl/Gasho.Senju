@@ -82,25 +82,30 @@ fn it_is_a_program_of_the_gui_subsystem_whose_commands_write_to_their_console() 
     assert_eq!(subsystem(Path::new(BIN)), 2, "IMAGE_SUBSYSTEM_WINDOWS_GUI");
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("senju.json");
-    let out = Command::new(BIN).arg("version").output().unwrap();
+    let out = gasho_senju_testhub::senju(BIN, &config)
+        .arg("version")
+        .output()
+        .unwrap();
     assert!(out.status.success());
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
         format!("gasho-senju {}", gasho_senju_core::VERSION)
     );
-    let out = Command::new(BIN).arg("help").output().unwrap();
+    let out = gasho_senju_testhub::senju(BIN, &config).arg("help").output().unwrap();
     assert!(String::from_utf8_lossy(&out.stdout).contains("usage:"));
     // `run` without a registration ends with why, as it did (it opens no window: it has arguments).
-    let out = Command::new(BIN)
+    let out = gasho_senju_testhub::senju(BIN, &config)
         .arg("run")
-        .env("GASHO_SENJU_CONFIG", &config)
         .stdin(Stdio::null())
         .output()
         .unwrap();
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("not found") && err.contains("register"), "{err}");
-    let out = Command::new(BIN).args(["run", "--no-such-thing"]).output().unwrap();
+    let out = gasho_senju_testhub::senju(BIN, &config)
+        .args(["run", "--no-such-thing"])
+        .output()
+        .unwrap();
     assert!(String::from_utf8_lossy(&out.stderr).contains("unknown argument --no-such-thing"));
 }
 
@@ -557,10 +562,8 @@ async fn double_clicked_it_registers_stays_in_the_tray_and_its_menu_changes_the_
     let settings_file = dir.path().join("senju-settings.json");
     let log = dir.path().join("senju.jsonl");
     let start = || {
-        let mut c = Command::new(BIN);
-        c.env("GASHO_SENJU_CONFIG", &config)
-            .env("GASHO_SENJU_LOG", &log)
-            .stdin(Stdio::null());
+        let mut c = gasho_senju_testhub::senju(BIN, &config);
+        c.stdin(Stdio::null());
         c
     };
     let child = start().spawn().unwrap();
@@ -720,9 +723,7 @@ async fn closed_or_ended_the_window_to_register_changes_nothing_and_gasho_senju_
     // The person's touch does not stop it here: the commands below tell that it goes on.
     std::fs::write(dir.path().join("senju-settings.json"), r#"{"touchStop":false}"#).unwrap();
     let mut senju = Running(
-        Command::new(BIN)
-            .env("GASHO_SENJU_CONFIG", &config)
-            .env("GASHO_SENJU_LOG", dir.path().join("senju.jsonl"))
+        gasho_senju_testhub::senju(BIN, &config)
             .stdin(Stdio::null())
             .spawn()
             .unwrap(),
@@ -819,9 +820,7 @@ async fn a_stop_key_it_cannot_change_stays_and_the_window_to_register_waits_for_
     )
     .unwrap();
     let mut senju = Running(
-        Command::new(BIN)
-            .env("GASHO_SENJU_CONFIG", &config)
-            .env("GASHO_SENJU_LOG", dir.path().join("senju.jsonl"))
+        gasho_senju_testhub::senju(BIN, &config)
             .stdin(Stdio::null())
             .spawn()
             .unwrap(),
@@ -907,8 +906,7 @@ async fn closed_at_the_first_registration_gasho_senju_ends() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("senju.json");
     let mut senju = Running(
-        Command::new(BIN)
-            .env("GASHO_SENJU_CONFIG", &config)
+        gasho_senju_testhub::senju(BIN, &config)
             .stdin(Stdio::null())
             .spawn()
             .unwrap(),
@@ -943,8 +941,7 @@ async fn when_the_window_to_register_does_not_open_it_tells_why_and_the_command(
     // At the first registration, it ends, saying so (in a window when it has no console: main.rs).
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("senju.json");
-    let child = Command::new(BIN)
-        .env("GASHO_SENJU_CONFIG", &config)
+    let child = gasho_senju_testhub::senju(BIN, &config)
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
         .creation_flags(CREATE_SUSPENDED.0)
@@ -960,9 +957,7 @@ async fn when_the_window_to_register_does_not_open_it_tells_why_and_the_command(
     let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
     let kept = write_registration(&config, &hub.url);
     let mut senju = Running(
-        Command::new(BIN)
-            .env("GASHO_SENJU_CONFIG", &config)
-            .env("GASHO_SENJU_LOG", dir.path().join("senju.jsonl"))
+        gasho_senju_testhub::senju(BIN, &config)
             .stdin(Stdio::null())
             .spawn()
             .unwrap(),

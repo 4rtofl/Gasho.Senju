@@ -445,8 +445,8 @@ impl Hyprland {
         if options.desktop_file
             && let Err(e) = crate::put_desktop_file()
         {
-            eprintln!(
-                "gasho-senju: cannot put the .desktop file of {} ({e}); GlobalShortcuts may not name gasho-senju",
+            gasho_senju_core::log_warn!(
+                "cannot put the .desktop file of {} ({e}); GlobalShortcuts may not name gasho-senju",
                 crate::APP_ID
             );
         }
@@ -482,8 +482,8 @@ impl Hyprland {
             me.keep_stop_key().await;
         });
 
-        eprintln!(
-            "gasho-senju: running on Hyprland via native Wayland protocols (no RemoteDesktop consent dialog; \
+        gasho_senju_core::log_info!(
+            "running on Hyprland via native Wayland protocols (no RemoteDesktop consent dialog; \
              person-touch auto-stop is unavailable on wlroots)"
         );
         Ok(Hyprland { inner })
@@ -497,7 +497,7 @@ impl Inner {
         let trigger = crate::trigger_of(asked).expect("the stop key was validated at start");
         let given = |got: std::result::Result<String, String>| {
             let (combo, said) = stop_key_note(asked, &trigger, got.as_deref().map_err(String::as_str));
-            eprintln!("gasho-senju: {said}");
+            gasho_senju_core::log_info!("{said}");
             (self.events)(Event::Note(said));
             *self.stop_key.lock().unwrap_or_else(|e| e.into_inner()) = combo;
         };
@@ -558,7 +558,7 @@ impl Inner {
             let _ = self.send_key(k, false);
         }
         if let Err(e) = clip.put_back() {
-            eprintln!("gasho-senju: could not put back what was on the clipboard: {e}");
+            gasho_senju_core::log_warn!("could not put back what was on the clipboard: {e}");
         }
         pasted
     }

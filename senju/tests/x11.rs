@@ -499,9 +499,8 @@ async fn on_xvfb_it_captures_clicks_and_types_japanese_and_the_person_stops_it()
     let bin = env!("CARGO_BIN_EXE_gasho-senju");
 
     // Registered with a code from the Gasho server.
-    let out = Command::new(bin)
+    let out = gasho_senju_testhub::senju(bin, &config)
         .args(["register", "--server", &hub.url, "--code", CODE, "--name", "xvfb"])
-        .env("GASHO_SENJU_CONFIG", &config)
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -511,11 +510,9 @@ async fn on_xvfb_it_captures_clicks_and_types_japanese_and_the_person_stops_it()
     );
 
     let _senju = Running(
-        Command::new(bin)
+        gasho_senju_testhub::senju(bin, &config)
             .args(["run", "--display", &display, "--log"])
             .arg(&log)
-            .env("GASHO_SENJU_CONFIG", &config)
-            .env("HOME", dir.path())
             .env_remove("DISPLAY")
             .stdin(Stdio::null())
             .spawn()
@@ -530,6 +527,7 @@ async fn on_xvfb_it_captures_clicks_and_types_japanese_and_the_person_stops_it()
     assert_eq!(conn.hello["host"]["mark"], mark.as_str());
     assert_eq!(conn.hello["host"]["os"], "linux");
     let status = conn.status().await;
+    gasho_senju_testhub::assert_runlog(&config.with_file_name("runlog"), gasho_senju_core::VERSION, &[]);
     assert_eq!(status["stopped"], false);
     let screen = &status["screens"][0];
     assert_eq!(screen["primary"], true);
@@ -725,4 +723,16 @@ async fn on_xvfb_it_captures_clicks_and_types_japanese_and_the_person_stops_it()
             .any(|l| l["kind"] == "unreadable" && l["requestId"] == "unknown-field")
     );
     assert!(lines.iter().all(|l| l["result"]["image"].get("data").is_none()));
+    // Nor what was typed, but for how many characters it had; the log of the run has neither.
+    let typed = lines.iter().find(|l| l["requestId"] == "type").unwrap();
+    assert_eq!(
+        typed["command"],
+        json!({ "type": "type_text", "textChars": "Hello, 1+1=2! こんにちは、世界。ｶﾀｶﾅ と 漢字".chars().count(), "screenshot": false })
+    );
+    assert!(!text.contains("こんにちは") && !text.contains("Hello"), "{text}");
+    gasho_senju_testhub::assert_runlog(
+        &config.with_file_name("runlog"),
+        gasho_senju_core::VERSION,
+        &["こんにちは", "Hello"],
+    );
 }

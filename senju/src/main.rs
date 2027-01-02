@@ -16,14 +16,17 @@ use gasho_senju_core::credentials::{Credentials, load_credentials};
 use gasho_senju_core::credentials::{credentials_path, http_warning, register, save_credentials};
 #[cfg(not(windows))]
 use gasho_senju_core::hub::{self, Backoff, Connect, End};
+use gasho_senju_core::record;
 #[cfg(not(windows))]
-use gasho_senju_core::record::{self, Record};
+use gasho_senju_core::record::Record;
 use gasho_senju_core::senju::Options;
 #[cfg(not(windows))]
 use gasho_senju_core::senju::Senju;
 #[cfg(not(windows))]
 use gasho_senju_core::update::Updater;
 
+#[cfg(any(target_os = "macos", test))]
+mod held;
 #[cfg(windows)]
 mod tray;
 
@@ -64,10 +67,13 @@ folder it is in.
 
 Files: GASHO_SENJU_CONFIG (~/.config/gasho/senju.json; %APPDATA%\\gasho\\senju.json on Windows) keeps the
 registration, GASHO_SENJU_LOG ($XDG_STATE_HOME/gasho/senju.jsonl; %LOCALAPPDATA%\\gasho\\senju.jsonl on Windows) the
-record of commands and answers (without images), ~/.local/share/gasho/machine-mark
-(%LOCALAPPDATA%\\gasho\\machine-mark on Windows) the mark of this machine, which gasho-daemon and gasho-hub read too, and
-on Wayland $XDG_STATE_HOME/gasho/senju-wayland.token the
-desktop's restore token (its consent, kept).";
+record of commands and answers (without images, and with the number of its characters for a text that was typed),
+~/.local/share/gasho/machine-mark (%LOCALAPPDATA%\\gasho\\machine-mark on Windows) the mark of this machine, which
+gasho-daemon and gasho-hub read too, and on Wayland $XDG_STATE_HOME/gasho/senju-wayland.token the desktop's restore
+token (its consent, kept).
+GASHO_SENJU_RUNLOG (a folder; off: none) keeps the log of each run, for 30 days
+($XDG_STATE_HOME/gasho/logs/gasho-senju; ~/Library/Logs/gasho/gasho-senju on macOS;
+%LOCALAPPDATA%\\gasho\\logs\\gasho-senju on Windows).";
 
 /// The environment variable `register` takes the code from when it has no `--code`.
 const CODE_ENV: &str = "GASHO_SENJU_CODE";
@@ -135,7 +141,7 @@ fn register_with(args: &[String]) -> Result<(), String> {
     println!("registered \"{}\" ({}) with {}", c.name, c.device_id, c.server);
     println!("saved to {}", file.display());
     if let Some(warning) = http_warning(&c.server) {
-        eprintln!("gasho-senju: {warning}");
+        gasho_senju_core::log_warn!("{warning}");
     }
     Ok(())
 }
@@ -316,9 +322,87 @@ fn start(_: &RunArgs, _: Record) -> Result<Arc<Senju>, String> {
     Err("gasho-senju runs on Linux (X11 and Wayland), Windows and macOS only, for now".into())
 }
 
+/// What every start of gasho-senju does first, on each machine: it keeps the log of this run from here on. `log` is
+/// what the arguments say of the record. The records that the versions before kept lose the texts typed, whether or not
+/// the record is kept now.
+///
+/// A gasho-senju of a version before keeps its record's file open, and would write on to the one that was replaced. It
+/// has ended by now where install.sh or a person starts this one in its place, on Linux after an update (this one is the
+/// same process), and on Windows (one runs for a registration). On macOS, an update opens this one first: each record
+/// waits there until nobody else has it open.
+fn begin(log: &Option<Option<std::path::PathBuf>>) {
+    gasho_senju_core::runlog::start();
+    let records = record::places(log.clone().flatten());
+    #[cfg(not(target_os = "macos"))]
+    rewrite(&records);
+    #[cfg(target_os = "macos")]
+    for path in records {
+        let rewriting = std::thread::spawn(move || rewrite_when_free(path));
+        REWRITING.lock().unwrap_or_else(|e| e.into_inner()).push(rewriting);
+    }
+}
+
+/// The records being rewritten, each by a thread of its own: gasho-senju starts meanwhile.
+#[cfg(target_os = "macos")]
+static REWRITING: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(Vec::new());
+
+/// How long a record waits for whoever has it open.
+#[cfg(target_os = "macos")]
+const FREE_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long a gasho-senju that could not start stays for its records, once it told why it ends.
+#[cfg(target_os = "macos")]
+const REWRITTEN_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(target_os = "macos")]
+fn rewrite_when_free(path: std::path::PathBuf) {
+    use held::Held;
+    // First this, and then whether it has typed texts: the one that has it open may still add some.
+    let look = || held::by_others(record::files(&path));
+    let why = match held::wait(look, FREE_WITHIN, std::time::Duration::from_secs(1)) {
+        Held::No => return rewrite(&[path]),
+        Held::Yes => "another program keeps it open".to_string(),
+        Held::Unknown(why) => format!("it cannot be told whether another program has it open ({why})"),
+    };
+    gasho_senju_core::log_warn!(
+        "the record {} is not rewritten, until the next start: {why}",
+        path.display()
+    );
+}
+
+/// Lets the records be rewritten before gasho-senju ends at its start.
+#[cfg(target_os = "macos")]
+fn finish_rewriting() {
+    let end = std::time::Instant::now() + REWRITTEN_WITHIN;
+    let rewriting = REWRITING.lock().unwrap_or_else(|e| e.into_inner());
+    while !rewriting.iter().all(|r| r.is_finished()) {
+        if std::time::Instant::now() >= end {
+            gasho_senju_core::log_warn!("gasho-senju ends: that its records were rewritten could not be confirmed");
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn rewrite(records: &[std::path::PathBuf]) {
+    for path in records {
+        match record::scrub_typed(path) {
+            Ok(0) => {}
+            Ok(n) => {
+                gasho_senju_core::log_info!("took the typed texts out of {n} lines of the record {}", path.display())
+            }
+            Err(e) => gasho_senju_core::log_warn!(
+                "the typed texts are still in the record {}, until the next start: {e}",
+                path.display()
+            ),
+        }
+    }
+}
+
 #[cfg(not(windows))]
 fn run(args: &[String]) -> Result<ExitCode, String> {
     let a = run_args(args)?;
+    begin(&a.log);
     let file = credentials_path();
     let credentials = load_credentials(&file)?;
     let record = match a.log.clone().unwrap_or_else(record::default_path) {
@@ -329,9 +413,8 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     // Whether Gasho can update it where it is installed, and the arguments it starts again with.
     let update = Updater::here();
     let again: Vec<String> = std::env::args().skip(1).collect();
-    eprintln!(
-        "gasho-senju {} for \"{}\" ({}), the Gasho server at {}",
-        gasho_senju_core::VERSION,
+    gasho_senju_core::log_info!(
+        "for \"{}\" ({}), the Gasho server at {}",
         credentials.name,
         credentials.device_id,
         credentials.server
@@ -419,7 +502,10 @@ fn serve(
             };
             let end = tokio::select! {
                 end = hub::run(senju.clone(), connect) => end,
-                _ = tokio::signal::ctrl_c() => return Ok(()),
+                _ = tokio::signal::ctrl_c() => {
+                    gasho_senju_core::log_info!("ended by Ctrl+C");
+                    return Ok(());
+                }
             };
             match end {
                 End::Updated(version) => match update.restart(&again) {
@@ -443,6 +529,22 @@ fn stderr_is_nowhere() -> bool {
     }
 }
 
+/// Why gasho-senju ends with an error, for whoever started it.
+struct Failure {
+    said: String,
+    /// It has words that the log must not keep: why is in it already, without them.
+    shown_only: bool,
+}
+
+impl From<String> for Failure {
+    fn from(said: String) -> Failure {
+        Failure {
+            said,
+            shown_only: false,
+        }
+    }
+}
+
 fn main() -> ExitCode {
     // The window to register, which gasho-senju opens as a process of its own: what it writes goes to that gasho-senju.
     #[cfg(windows)]
@@ -451,7 +553,7 @@ fn main() -> ExitCode {
         return match tray::register_window(&args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("gasho-senju: {e}");
+                gasho_senju_core::log_error!("{e}");
                 ExitCode::FAILURE
             }
         };
@@ -467,8 +569,8 @@ fn main() -> ExitCode {
         Some(c @ ("register" | "run" | "version" | "--version" | "help" | "--help" | "-h")) => (c, &args[1..]),
         _ => ("run", &args[..]),
     };
-    let result = match command {
-        "register" => register_with(rest).map(|_| ExitCode::SUCCESS),
+    let result: Result<ExitCode, Failure> = match command {
+        "register" => register_with(rest).map(|_| ExitCode::SUCCESS).map_err(Into::into),
         "version" | "--version" => {
             println!("gasho-senju {}", gasho_senju_core::VERSION);
             Ok(ExitCode::SUCCESS)
@@ -480,10 +582,15 @@ fn main() -> ExitCode {
         #[cfg(windows)]
         _ => tray::run(rest, resident, console).map(|_| ExitCode::SUCCESS),
         #[cfg(not(windows))]
-        _ => run(rest),
+        _ => run(rest).map_err(Into::into),
     };
-    result.unwrap_or_else(|e| {
-        eprintln!("gasho-senju: {e}");
+    result.unwrap_or_else(|failure| {
+        let e = failure.said;
+        if failure.shown_only {
+            gasho_senju_core::runlog::show(gasho_senju_core::runlog::Level::Error, &e);
+        } else {
+            gasho_senju_core::log_error!("{e}");
+        }
         // Without a console, nobody would see it.
         #[cfg(windows)]
         if !console {
@@ -494,6 +601,8 @@ fn main() -> ExitCode {
         if command == "run" && stderr_is_nowhere() {
             gasho_senju_macos::app::alert("gasho-senju を起動できません", &e);
         }
+        #[cfg(target_os = "macos")]
+        finish_rewriting();
         ExitCode::FAILURE
     })
 }

@@ -912,18 +912,19 @@ fn what_it_cannot_read_or_do_is_refused_as_unsupported() {
 }
 
 #[test]
-fn commands_and_answers_are_recorded_without_images() {
+fn commands_and_answers_are_recorded_without_images_or_what_was_typed() {
     let (s, _, dir) = start();
     run(&s, json!({ "type": "screenshot" }));
     s.stop("試験");
-    run(&s, json!({ "type": "type_text", "text": "秘密ではない" }));
+    run(&s, json!({ "type": "type_text", "text": "秘密" }));
     let text = std::fs::read_to_string(dir.path().join("senju.jsonl")).unwrap();
     let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     let commands: Vec<_> = lines.iter().filter(|l| l["kind"] == "command").collect();
     assert_eq!(commands.len(), 2);
     assert_eq!(commands[0]["result"]["image"]["width"], 1440);
     assert!(commands[0]["result"]["image"].get("data").is_none());
-    assert_eq!(commands[1]["command"]["text"], "秘密ではない");
+    assert_eq!(commands[1]["command"], json!({ "type": "type_text", "textChars": 2 }));
+    assert!(!text.contains("秘密"), "{text}");
     assert_eq!(commands[1]["result"]["refused"]["kind"], "stopped");
     assert!(lines.iter().any(|l| l["event"] == "stopped"));
     assert!(text.len() < 4096, "no image in it");

@@ -643,3 +643,11 @@ pub fn release(version: &str, platform: &str, file: &str, archive: Vec<u8>) -> V
         (format!("/{version}/{file}"), archive),
     ]
 }
+
+/// `data`, compressed by gzip.
+pub fn gz(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(data).unwrap();
+    gz.finish().unwrap()
+}

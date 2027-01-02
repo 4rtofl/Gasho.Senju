@@ -46,6 +46,9 @@ usage:
       changes the stop key, the mark, the stop by the person's touch, the record and the start at logon: kept in
       senju-settings.json beside the registration (GASHO_SENJU_SETTINGS), and used at the next start, unless its
       arguments say otherwise. One gasho-senju runs for a registration on a machine.
+  gasho-senju logs [--since WHEN] [--until WHEN] [--level error|warn|info|debug] [--grep TEXT] [--limit LINES] [--json]
+      Prints the log of the runs, whether gasho-senju runs or not: the newest 200 lines (--limit 0: all), the oldest of
+      them first. WHEN is a day (2027-01-02), a time of today (12:04) or both (\"2027-01-02 12:04\").
   gasho-senju version
 
 On Linux, the desktop is Wayland in a Wayland session (XDG_SESSION_TYPE, else WAYLAND_DISPLAY), else X11 (DISPLAY).
@@ -499,6 +502,7 @@ fn serve(
                 backoff: Backoff::default(),
                 update: Some(update.clone()),
                 host: Some(gasho_senju_core::machine::host()),
+                logs: gasho_senju_core::logs::Logs::here(),
             };
             let end = tokio::select! {
                 end = hub::run(senju.clone(), connect) => end,
@@ -522,11 +526,23 @@ fn serve(
 /// Whether the standard error goes nowhere (/dev/null): the app was opened from the Finder or at login.
 #[cfg(target_os = "macos")]
 fn stderr_is_nowhere() -> bool {
+    is_nowhere("/dev/fd/2")
+}
+
+#[cfg(target_os = "macos")]
+fn is_nowhere(fd: &str) -> bool {
     use std::os::unix::fs::MetadataExt;
-    match (std::fs::metadata("/dev/fd/2"), std::fs::metadata("/dev/null")) {
+    match (std::fs::metadata(fd), std::fs::metadata("/dev/null")) {
         (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
         _ => false,
     }
+}
+
+/// Whether LaunchServices opened it (`open -a`), with its output going nowhere. A shell that sends it to /dev/null
+/// wants it so.
+#[cfg(target_os = "macos")]
+fn opened_as_an_app() -> bool {
+    std::os::unix::process::parent_id() == 1 && is_nowhere("/dev/fd/1") && stderr_is_nowhere()
 }
 
 /// Why gasho-senju ends with an error, for whoever started it.
@@ -566,11 +582,26 @@ fn main() -> ExitCode {
     #[cfg(windows)]
     let resident = args.is_empty();
     let (command, rest) = match args.first().map(String::as_str) {
-        Some(c @ ("register" | "run" | "version" | "--version" | "help" | "--help" | "-h")) => (c, &args[1..]),
+        Some(c @ ("register" | "run" | "logs" | "version" | "--version" | "help" | "--help" | "-h")) => (c, &args[1..]),
         _ => ("run", &args[..]),
     };
     let result: Result<ExitCode, Failure> = match command {
         "register" => register_with(rest).map(|_| ExitCode::SUCCESS).map_err(Into::into),
+        // The files of the log, which are read here: no gasho-senju need run.
+        "logs" => {
+            #[cfg(windows)]
+            let seen = gasho_senju_windows::app::stdout_is_somewhere();
+            #[cfg(target_os = "macos")]
+            let seen = !opened_as_an_app();
+            #[cfg(not(any(windows, target_os = "macos")))]
+            let seen = true;
+            let printed = if seen {
+                gasho_senju_core::logs::command(rest)
+            } else {
+                Err("gasho-senju logs はターミナルから実行してください（ここには、ログを出す先がありません）。".into())
+            };
+            printed.map(|()| ExitCode::SUCCESS).map_err(Into::into)
+        }
         "version" | "--version" => {
             println!("gasho-senju {}", gasho_senju_core::VERSION);
             Ok(ExitCode::SUCCESS)
@@ -600,6 +631,8 @@ fn main() -> ExitCode {
         #[cfg(target_os = "macos")]
         if command == "run" && stderr_is_nowhere() {
             gasho_senju_macos::app::alert("gasho-senju を起動できません", &e);
+        } else if command == "logs" && opened_as_an_app() {
+            gasho_senju_macos::app::alert("ログを出せません", &e);
         }
         #[cfg(target_os = "macos")]
         finish_rewriting();
@@ -643,6 +676,12 @@ mod tests {
         );
         assert!(desktop(None, false, env(&[])).is_err());
         assert!(desktop(Some("mir"), false, env(&wayland)).is_err());
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_usage_has_what_logs_takes() {
+        assert!(USAGE.contains(&format!("gasho-senju logs {}\n", gasho_senju_core::logs::LOGS_ARGS)));
     }
 
     #[cfg(not(windows))]

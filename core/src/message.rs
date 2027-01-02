@@ -20,6 +20,11 @@ pub enum Incoming {
         request_id: String,
         why: String,
     },
+    /// An ask for the log that did not read: answered with `reason: "unsupported"`, or dropped when it cannot be
+    /// answered. Apart from [`Incoming::Dropped`], as it is not to be told in the log.
+    UnreadableLogGet {
+        request_id: Option<String>,
+    },
     /// Anything else that did not read: dropped.
     Dropped(String),
 }
@@ -43,6 +48,9 @@ pub fn read(text: &str) -> Incoming {
         (Some("update"), Some(id)) if !id.is_empty() => Incoming::UnreadableUpdate {
             request_id: id.to_string(),
             why,
+        },
+        (Some("log.get"), id) => Incoming::UnreadableLogGet {
+            request_id: id.filter(|id| !id.is_empty()).map(str::to_string),
         },
         (t, _) => Incoming::Dropped(format!("{}: {why}", t.unwrap_or("a message without a type"))),
     }
@@ -105,6 +113,32 @@ mod tests {
         };
         assert_eq!(request_id, "u2");
         assert!(why.contains("url"), "{why}");
+    }
+
+    #[test]
+    fn an_ask_for_the_log_with_a_field_not_known_is_answered_by_its_request_id() {
+        assert!(matches!(
+            read(r#"{"type":"log.get","requestId":"l1","limit":10}"#),
+            Incoming::Message(HubToSenju::LogGet { .. })
+        ));
+        assert_eq!(
+            read(r#"{"type":"log.get","requestId":"l2","limit":10,"path":"/etc/passwd"}"#),
+            Incoming::UnreadableLogGet {
+                request_id: Some("l2".into())
+            }
+        );
+    }
+
+    /// Not [`Incoming::Dropped`], which is told in the log: whoever reads the log would fill it.
+    #[test]
+    fn an_ask_for_the_log_that_cannot_be_answered_is_known_as_one() {
+        for m in [
+            r#"{"type":"log.get","limit":10}"#,
+            r#"{"type":"log.get","requestId":7,"limit":10}"#,
+            r#"{"type":"log.get","requestId":"","path":"/etc/passwd"}"#,
+        ] {
+            assert_eq!(read(m), Incoming::UnreadableLogGet { request_id: None }, "{m}");
+        }
     }
 
     #[test]

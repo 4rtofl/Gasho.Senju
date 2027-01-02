@@ -22,6 +22,7 @@ use super::*;
 use crate::credentials::{load_credentials, register, save_credentials};
 use crate::image::Frame;
 use crate::keys::Key;
+use crate::logs::Logs;
 use crate::platform::{Button, Display, Events, Failure, Platform};
 use crate::record::Record;
 use crate::senju::{Options, Senju};
@@ -168,6 +169,7 @@ fn connect(s: &Arc<Senju>, server: &str, file: Option<PathBuf>) -> tokio::task::
             backoff: fast(),
             update: None,
             host: None,
+            logs: Logs::off(),
         },
     ))
 }
@@ -205,7 +207,7 @@ async fn it_says_hello_tells_its_state_and_answers_commands() {
     let status = conn.status().await;
     assert_eq!(
         status,
-        json!({ "type": "status", "stopped": false, "screens": [{ "id": "0", "primary": true, "width": 64, "height": 48 }] })
+        json!({ "type": "status", "stopped": false, "screens": [{ "id": "0", "primary": true, "width": 64, "height": 48 }], "canReadLogs": true })
     );
 
     let r = conn.request("r1", json!({ "type": "screenshot" })).await;
@@ -491,6 +493,7 @@ async fn a_registration_not_known_or_taken_by_another_stops_connecting() {
                 backoff: fast(),
                 update: None,
                 host: None,
+                logs: Logs::off(),
             },
         ),
     )
@@ -949,6 +952,7 @@ fn connect_updating(s: &Arc<Senju>, server: &str, update: Arc<Updater>) -> tokio
             backoff: fast(),
             update: Some(update),
             host: None,
+            logs: Logs::off(),
         },
     ))
 }
@@ -1499,6 +1503,7 @@ fn connect_from(s: &Arc<Senju>, server: &str, mark_file: &Path) -> tokio::task::
             backoff: fast(),
             update: None,
             host: Some(crate::machine::host_of(Some(mark_file))),
+            logs: Logs::off(),
         },
     ))
 }
@@ -1539,3 +1544,5 @@ async fn with_a_gasho_server_that_knows_no_mark_it_works_as_before() {
     assert_eq!(r["image"]["width"], 64);
     assert_eq!(hub.hellos().len(), 1);
 }
+
+mod logs;

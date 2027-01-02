@@ -1214,7 +1214,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1554,25 +1554,36 @@ dependencies = [
 [[package]]
 name = "gasho-log"
 version = "0.1.0"
-source = "git+https://github.com/4rtofl/Gasho.Daemon?rev=e174a8ec2088133567f6b38f5e0be4fbe4fde8c7#e174a8ec2088133567f6b38f5e0be4fbe4fde8c7"
+source = "git+https://github.com/4rtofl/Gasho.Daemon?rev=97b493601fd3f6c5a439c5b85e60ae323917e083#97b493601fd3f6c5a439c5b85e60ae323917e083"
 dependencies = [
  "flate2",
+ "gasho-os",
+ "libc",
  "serde_json",
 ]
 
 [[package]]
 name = "gasho-machine"
 version = "0.1.0"
-source = "git+https://github.com/4rtofl/Gasho.Daemon?rev=0f925cc667710f2ec6321e8a862257d753a13968#0f925cc667710f2ec6321e8a862257d753a13968"
+source = "git+https://github.com/4rtofl/Gasho.Daemon?rev=97b493601fd3f6c5a439c5b85e60ae323917e083#97b493601fd3f6c5a439c5b85e60ae323917e083"
 dependencies = [
  "gasho-protocol",
  "getrandom 0.3.4",
 ]
 
 [[package]]
+name = "gasho-os"
+version = "0.1.0"
+source = "git+https://github.com/4rtofl/Gasho.Daemon?rev=97b493601fd3f6c5a439c5b85e60ae323917e083#97b493601fd3f6c5a439c5b85e60ae323917e083"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "gasho-protocol"
 version = "0.1.0"
-source = "git+https://github.com/4rtofl/Gasho.Daemon?rev=0f925cc667710f2ec6321e8a862257d753a13968#0f925cc667710f2ec6321e8a862257d753a13968"
+source = "git+https://github.com/4rtofl/Gasho.Daemon?rev=97b493601fd3f6c5a439c5b85e60ae323917e083#97b493601fd3f6c5a439c5b85e60ae323917e083"
 dependencies = [
  "regress",
  "serde",
@@ -4390,7 +4401,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5004,7 +5015,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6011,7 +6022,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

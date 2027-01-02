@@ -39,6 +39,7 @@ macos/scripts/notarize.sh "dist/Gasho Senju.app" dist/gasho-senju-macos.zip   # 
 
 - `core/`：どの OS でも同じところ。Gasho サーバーとのつなぎ（登録・WebSocket・つなぎ直し）、命令、止めるスイッチ、「人の操作が要る」の状態、座標の換算、画像、記録
 - `core/src/runlog.rs`：実行ログの口。標準エラー出力に書くことは、どの crate でも `log_info!`・`log_warn!`・`log_error!` を通す（`eprintln!` は、登録のウィンドウの別のプロセスだけ）。ファイルに残すことは、Gasho.Daemon の `gasho-log`（`Cargo.toml` の `rev`）がする
+- `core/src/logs.rs`：実行ログを読んで、Gasho サーバーの頼み（`log.get`）に `log.page` で答える。読むのは別のスレッドで、フォルダーは `runlog.rs` が決めたものだけ。読むスレッドとコマンド `gasho-senju logs` の中身は `gasho-log` にある
 - `x11/`：X11 の部品。RandR で画面を、GetImage で撮り、XTest で送り、XInput2 で人の入力を見分ける
 - `wayland/`：Wayland の部品。xdg-desktop-portal の RemoteDesktop と ScreenCast（D-Bus。ashpd）で同意を得て入力を送り、PipeWire で撮り、日本語は wl_data_device のクリップボードから貼る。画面の構成が変わったことは、映像の終わりと wl_output・xdg_output で知る。止めるキーは GlobalShortcuts のポータルに頼み、ポータルが起動し直したこと（D-Bus の名前の持ち主が替わったこと）を知ると頼み直し、落ちたまま戻らなければ起動させる。`wayland/src/hyprland/` に Hyprland 向けのネイティブ Wayland プロトコル実装（screencopy・virtual pointer・virtual keyboard・data-control）を置く。`wayland/tests/` に、試験の画面（コンテナーの中の GNOME と KDE）と、仮のコンポジターや仮のポータルを相手にする、クリップボード・止めるキー・画面の構成の試験
 - `windows/`：Windows の部品。DXGI Desktop Duplication で撮り、SendInput で送り、低レベルのフックで人の入力を見分ける。止めるキーはホットキー、印は通知領域のアイコンで、そのメニューで設定を変える（`app.rs`・`settings.rs`・`stop_key.rs`）。登録のウィンドウ（`register.rs`・`theme.rs`）は、egpui と gpui で描く。この 2 つは Windows のものにだけ入り（`scripts/dependencies.test.ts` が確かめる）、exe のマニフェスト（Per-Monitor DPI v2・asInvoker・Common Controls 6）も gpui が埋め込む

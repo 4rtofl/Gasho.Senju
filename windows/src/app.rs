@@ -71,6 +71,11 @@ pub fn attach_console() -> bool {
     attached || err
 }
 
+/// Whether what is written to the standard output goes anywhere, once `attach_console` has been called.
+pub fn stdout_is_somewhere() -> bool {
+    reaches(unsafe { GetStdHandle(STD_OUTPUT_HANDLE) })
+}
+
 /// Tells the person in a window, and waits until they close it.
 pub fn message_box(text: &str, warning: bool) {
     let text = wide(text);

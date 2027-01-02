@@ -643,3 +643,60 @@ pub fn release(version: &str, platform: &str, file: &str, archive: Vec<u8>) -> V
         (format!("/{version}/{file}"), archive),
     ]
 }
+
+/// `data`, compressed by gzip.
+pub fn gz(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(data).unwrap();
+    gz.finish().unwrap()
+}
+
+/// Puts what is not of a run's log into its folder `dir`, each with `secret` in it: the record of the commands, files
+/// that are named almost as the log's own, and links to the record that are named as they are. The lines are such as the
+/// log has, so that a reader that takes the wrong file gives them: only its name tells that it is not the log's.
+pub fn strangers_in(dir: &std::path::Path, secret: &str) {
+    let line = json!({ "at": "2026-01-02T12:30:00.000Z", "level": "error", "from": "hub", "text": secret });
+    let lines = format!("{line}\n{line}\n");
+    for name in [
+        "senju.jsonl",
+        "senju.jsonl.1",
+        "senju.jsonl.lock",
+        "20260102-007",
+        "20260102-007.json",
+        "20260102-007.jsonl.1",
+        "20260102-007.jsonl.bak",
+        "20260102-07.jsonl",
+        "senju-20260102-007.jsonl",
+    ] {
+        std::fs::write(dir.join(name), &lines).unwrap();
+    }
+    for name in ["senju.jsonl.gz", "20260102-007.jsonl.gz.1"] {
+        std::fs::write(dir.join(name), gz(lines.as_bytes())).unwrap();
+    }
+    // A record as gasho-senju writes it, under a name of the log's own: the person says where the record is kept.
+    let record = json!({ "at": 1, "kind": "command", "level": "info", "from": "hub", "text": secret,
+        "command": { "type": "key", "key": secret } });
+    std::fs::write(dir.join("20260102-007.jsonl"), format!("{record}\n{record}\n")).unwrap();
+    for (to, name) in [
+        ("senju.jsonl", "20260102-008.jsonl"),
+        ("senju.jsonl.gz", "20260102-009.jsonl.gz"),
+    ] {
+        link(&dir.join(to), &dir.join(name));
+    }
+}
+
+#[cfg(unix)]
+fn link(to: &std::path::Path, at: &std::path::Path) {
+    std::os::unix::fs::symlink(to, at).unwrap();
+}
+
+/// Windows lets only some make one: who may not has the test without.
+#[cfg(windows)]
+fn link(to: &std::path::Path, at: &std::path::Path) {
+    const PRIVILEGE_NOT_HELD: i32 = 1314;
+    match std::os::windows::fs::symlink_file(to, at) {
+        Err(e) if e.raw_os_error() == Some(PRIVILEGE_NOT_HELD) => eprintln!("no link is made here: {e}"),
+        made => made.unwrap(),
+    }
+}

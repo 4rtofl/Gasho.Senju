@@ -62,18 +62,6 @@ fn time_of(line: usize) -> i64 {
     NOON - DAY + (line as i64 / 3) * DAY + (line as i64 % 3) * 3_600_000
 }
 
-/// What a gasho-senju did, in the files it keeps its record in, with [`SECRET`] in each.
-fn record_in(dir: &Path) {
-    let line = json!({
-        "at": 1, "kind": "command", "level": "info", "from": "hub", "text": SECRET,
-        "command": { "type": "key", "key": SECRET },
-    });
-    // One that is named as the log's own files are, too: the person says where the record is kept.
-    for name in ["senju.jsonl", "senju.jsonl.1", "senju.jsonl.lock", "20260102-007.jsonl"] {
-        std::fs::write(dir.join(name), format!("{line}\n{line}\n")).unwrap();
-    }
-}
-
 fn connect_logs(s: &Arc<Senju>, server: &str, logs: Logs) -> tokio::task::JoinHandle<End> {
     tokio::spawn(run(
         s.clone(),
@@ -208,18 +196,26 @@ async fn the_record_of_the_commands_is_not_given_however_it_is_asked_for() {
     let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
     let dir = tempfile::tempdir().unwrap();
     two_days(dir.path());
-    record_in(dir.path());
+    gasho_senju_testhub::strangers_in(dir.path(), SECRET);
     let s = senju_with(Record::at(dir.path().join("senju.jsonl")));
     let _run = connect_logs(&s, &hub.url, Logs::at(dir.path()));
     let mut conn = hub.next().await;
     let all = page(&mut conn, json!({})).await;
-    assert_eq!(texts(&all).len(), 6, "{all}");
+    assert_eq!(
+        texts(&all),
+        ["Line 5", "Line 4", "Line 3", "Line 2", "Line 1", "Line 0"],
+        "{all}"
+    );
     for query in [
         json!({ "text": SECRET }),
         json!({ "text": "command" }),
         json!({ "since": 0, "until": NOON * 2 }),
         json!({ "cursor": "20260102-007:100000" }),
         json!({ "cursor": "20260102-008:0" }),
+        // The links to it.
+        json!({ "cursor": "20260102-008:100000" }),
+        json!({ "cursor": "20260102-009:100000" }),
+        json!({ "level": "error" }),
     ] {
         let p = page(&mut conn, query.clone()).await;
         assert!(!p.to_string().contains(SECRET), "{query}: {p}");
@@ -306,6 +302,47 @@ async fn a_gasho_server_that_never_asks_for_the_log_is_sent_what_it_was() {
     );
 }
 
+/// Neither the commands nor the connection wait for the log, and a page goes only to the connection that asked for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn while_the_log_is_read_commands_are_answered_and_a_new_connection_is_not_sent_the_page_of_the_one_before() {
+    let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
+    let dir = tempfile::tempdir().unwrap();
+    two_days(dir.path());
+    // Each page is held until the test lets it go.
+    let (go_on, held) = std::sync::mpsc::channel();
+    let _run = connect_logs(&senju(), &hub.url, Logs::at(dir.path()).held(held));
+    let ask = |id: &str| json!({ "type": "log.get", "requestId": id, "limit": 100 });
+    let mut first = hub.next().await;
+    first.status().await;
+    first.send(ask("old")).await;
+    let r = first.request("r1", json!({ "type": "screenshot" })).await;
+    assert_eq!(r["image"]["width"], 64);
+    first.ping().await;
+    assert!(
+        first.received().iter().all(|m| m["type"] != "log.page"),
+        "{:?}",
+        first.received()
+    );
+
+    first.close(1001, "going away").await;
+    let mut second = hub.next().await;
+    second.status().await;
+    second.send(ask("new")).await;
+    let r = second.request("r2", json!({ "type": "screenshot" })).await;
+    assert_eq!(r["image"]["width"], 64);
+    // The pages are read one after the other: that of "old" is done first.
+    go_on.send(()).unwrap();
+    go_on.send(()).unwrap();
+    let p = second.recv_kind("log.page").await;
+    assert_eq!((&p["requestId"], texts(&p).len()), (&json!("new"), 6), "{p}");
+    assert!(!second.closed_within(Duration::from_millis(300)).await);
+    assert!(
+        second.received().iter().all(|m| m["type"] != "log.page"),
+        "{:?}",
+        second.received()
+    );
+}
+
 const AGAIN: &str = "GASHO_SENJU_TEST_LOGS_DIR";
 
 /// That it was asked is in no log: whoever reads it would read of their own reading. What is known to be a secret since
@@ -339,6 +376,19 @@ fn to_be_asked_writes_nothing_and_a_secret_told_since_is_left_out() {
             ] {
                 let p = page(&mut conn, query).await;
                 assert!(!p.to_string().contains(TOLD_LATER), "{p}");
+            }
+            // Nor is it told by what is found, with the whole of it or with a part.
+            for sought in [TOLD_LATER, "TOLD-LATER", "told", "ld-lat", "later", "before: t"] {
+                let p = page(&mut conn, json!({ "text": sought })).await;
+                assert!(texts(&p).is_empty() && p.get("error").is_none(), "{sought}: {p}");
+            }
+            // Those that cannot be answered are passed by. Each message is read after the one before.
+            for m in [
+                json!({ "type": "log.get", "limit": 1 }),
+                json!({ "type": "log.get", "limit": 1, "requestId": 7 }),
+                json!({ "type": "log.get", "limit": 1, "requestId": "", "unknown": 1 }),
+            ] {
+                conn.send(m).await;
             }
             let p = page(&mut conn, json!({ "text": "before: " })).await;
             assert_eq!(texts(&p), ["before: …"]);

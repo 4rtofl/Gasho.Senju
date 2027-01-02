@@ -123,9 +123,21 @@ mod tests {
         assert_eq!(
             read(r#"{"type":"log.get","requestId":"l2","limit":10,"path":"/etc/passwd"}"#),
             Incoming::UnreadableLogGet {
-                request_id: "l2".into()
+                request_id: Some("l2".into())
             }
         );
+    }
+
+    /// Not [`Incoming::Dropped`], which is told in the log: whoever reads the log would fill it.
+    #[test]
+    fn an_ask_for_the_log_that_cannot_be_answered_is_known_as_one() {
+        for m in [
+            r#"{"type":"log.get","limit":10}"#,
+            r#"{"type":"log.get","requestId":7,"limit":10}"#,
+            r#"{"type":"log.get","requestId":"","path":"/etc/passwd"}"#,
+        ] {
+            assert_eq!(read(m), Incoming::UnreadableLogGet { request_id: None }, "{m}");
+        }
     }
 
     #[test]

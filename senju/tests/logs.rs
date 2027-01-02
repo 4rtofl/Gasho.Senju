@@ -178,13 +178,7 @@ fn the_record_of_the_commands_in_the_same_folder_is_not_written() {
     let dir = tempfile::tempdir().unwrap();
     two_days(dir.path());
     let log = dir.path().join("runlog");
-    let record = json!({
-        "at": 1, "kind": "command", "level": "info", "from": "hub", "text": "ひみつ",
-        "command": { "type": "key", "key": "ひみつ" },
-    });
-    for name in ["senju.jsonl", "senju.jsonl.1", "20260102-007.jsonl"] {
-        std::fs::write(log.join(name), format!("{record}\n")).unwrap();
-    }
+    gasho_senju_testhub::strangers_in(&log, "ひみつ");
     for args in [
         &["--limit", "0"][..],
         &["--limit", "0", "--json"],
@@ -195,6 +189,8 @@ fn the_record_of_the_commands_in_the_same_folder_is_not_written() {
         assert!(out.status.success());
         let all = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
         assert!(!all.contains("ひみつ"), "{args:?}: {all}");
+        let lines = if args.contains(&"--grep") { 0 } else { 4 };
+        assert_eq!(out.stdout.split(|b| *b == b'\n').count() - 1, lines, "{args:?}: {all}");
     }
 }
 

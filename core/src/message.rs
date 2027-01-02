@@ -20,9 +20,10 @@ pub enum Incoming {
         request_id: String,
         why: String,
     },
-    /// An ask for the log that did not read: answered with `reason: "unsupported"`.
+    /// An ask for the log that did not read: answered with `reason: "unsupported"`, or dropped when it cannot be
+    /// answered. Apart from [`Incoming::Dropped`], as it is not to be told in the log.
     UnreadableLogGet {
-        request_id: String,
+        request_id: Option<String>,
     },
     /// Anything else that did not read: dropped.
     Dropped(String),
@@ -48,8 +49,8 @@ pub fn read(text: &str) -> Incoming {
             request_id: id.to_string(),
             why,
         },
-        (Some("log.get"), Some(id)) if !id.is_empty() => Incoming::UnreadableLogGet {
-            request_id: id.to_string(),
+        (Some("log.get"), id) => Incoming::UnreadableLogGet {
+            request_id: id.filter(|id| !id.is_empty()).map(str::to_string),
         },
         (t, _) => Incoming::Dropped(format!("{}: {why}", t.unwrap_or("a message without a type"))),
     }

@@ -22,29 +22,66 @@ use gasho_protocol::{Int, LogLevel, LogLine, LogRefusal, SenjuToHub};
 
 use crate::runlog;
 
+/// What lets each page that a test holds go.
+#[cfg(test)]
+type Held = std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>;
+
 /// Where the log is that the Gasho server may ask for.
 #[derive(Clone, Debug)]
-pub struct Logs(Option<PathBuf>);
+pub struct Logs {
+    dir: Option<PathBuf>,
+    #[cfg(test)]
+    held: Option<Held>,
+}
 
 impl Logs {
+    fn of(dir: Option<PathBuf>) -> Logs {
+        Logs {
+            dir,
+            #[cfg(test)]
+            held: None,
+        }
+    }
+
     /// The log of this gasho-senju's runs, or none when it keeps none.
     pub fn here() -> Logs {
-        Logs(runlog::dir())
+        Logs::of(runlog::dir())
     }
 
     pub fn at(dir: impl Into<PathBuf>) -> Logs {
-        Logs(Some(dir.into()))
+        Logs::of(Some(dir.into()))
     }
 
     pub fn off() -> Logs {
-        Logs(None)
+        Logs::of(None)
     }
 
-    /// Its pages, without what is known to be a secret by then. None: it is off.
-    pub(crate) fn pages(self) -> Option<Pages> {
-        let redactor = gasho_log::global().map_or_else(Redactor::new, |l| l.redactor().clone());
-        self.0.map(|dir| Pages::new(dir, redactor))
+    /// Has the thread that reads wait for `held` with each page, as a slow disk would have it.
+    #[cfg(test)]
+    pub(crate) fn held(self, held: std::sync::mpsc::Receiver<()>) -> Logs {
+        Logs {
+            held: Some(std::sync::Arc::new(std::sync::Mutex::new(held))),
+            ..self
+        }
     }
+
+    /// To be read from, without what is known to be a secret by then.
+    pub(crate) fn open(self) -> Open {
+        let redactor = gasho_log::global().map_or_else(Redactor::new, |l| l.redactor().clone());
+        Open {
+            pages: self.dir.map(|dir| Pages::new(dir, redactor)),
+            #[cfg(test)]
+            held: self.held,
+        }
+    }
+}
+
+/// The log, as it is read for the Gasho server.
+pub(crate) struct Open {
+    /// None: it is off.
+    pages: Option<Pages>,
+    #[cfg(test)]
+    held: Option<Held>,
 }
 
 /// `gasho-senju logs`, with what follows that, whether a gasho-senju runs or not. An error: why it failed.
@@ -88,23 +125,33 @@ impl Wanted {
     }
 }
 
-/// Has a page be read, and `then` be called with the answer, in the thread that reads. What it gives is the answer when
-/// no page is read.
-pub(crate) fn ask(
-    pages: Option<&Pages>,
-    request_id: String,
-    wanted: Wanted,
-    then: impl FnOnce(SenjuToHub) + Send + 'static,
-) -> Option<SenjuToHub> {
-    let Some(q) = wanted.query() else {
-        return Some(refused(request_id, LogRefusal::Invalid));
-    };
-    let Some(pages) = pages else {
-        return Some(refused(request_id, LogRefusal::Off));
-    };
-    let id = request_id.clone();
-    let taken = pages.ask(q, move |page| then(answer(id, page)));
-    (!taken).then(|| refused(request_id, LogRefusal::Timeout))
+impl Open {
+    /// Has a page be read, and `then` be called with the answer, in the thread that reads. What it gives is the answer
+    /// when no page is read.
+    pub(crate) fn ask(
+        &self,
+        request_id: String,
+        wanted: Wanted,
+        then: impl FnOnce(SenjuToHub) + Send + 'static,
+    ) -> Option<SenjuToHub> {
+        let Some(q) = wanted.query() else {
+            return Some(refused(request_id, LogRefusal::Invalid));
+        };
+        let Some(pages) = &self.pages else {
+            return Some(refused(request_id, LogRefusal::Off));
+        };
+        let id = request_id.clone();
+        #[cfg(test)]
+        let held = self.held.clone();
+        let taken = pages.ask(q, move |page| {
+            #[cfg(test)]
+            if let Some(held) = held {
+                let _ = held.lock().unwrap().recv();
+            }
+            then(answer(id, page));
+        });
+        (!taken).then(|| refused(request_id, LogRefusal::Timeout))
+    }
 }
 
 /// The answer that no lines are given.

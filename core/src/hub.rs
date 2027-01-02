@@ -253,7 +253,7 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
     } = c;
     // The pages of the log that were asked for, each for the connection that asked.
     let (pages, mut paged) = mpsc::unbounded_channel::<(u64, SenjuToHub)>();
-    let log = logs.pages();
+    let log = logs.open();
     let status = || text(&senju.status_with(update.as_ref().map(|u| u.info())));
     // The update that is ready, and by when gasho-senju starts again with it.
     let mut pending: Option<(Ready, Instant)> = None;
@@ -425,17 +425,17 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
                                             let then = move |page| {
                                                 let _ = to.send((conn, page));
                                             };
-                                            if let Some(refused) = logs::ask(log.as_ref(), request_id, wanted, then)
+                                            if let Some(refused) = log.ask(request_id, wanted, then)
                                                 && lost(&mut broken, send(&mut write, text(&refused), gone_at).await)
                                             {
                                                 break;
                                             }
                                         }
                                         Incoming::UnreadableLogGet { request_id } => {
-                                            if !ready {
+                                            let Some(id) = request_id.filter(|_| ready) else {
                                                 continue;
-                                            }
-                                            let m = logs::refused(request_id, LogRefusal::Unsupported);
+                                            };
+                                            let m = logs::refused(id, LogRefusal::Unsupported);
                                             if lost(&mut broken, send(&mut write, text(&m), gone_at).await) {
                                                 break;
                                             }

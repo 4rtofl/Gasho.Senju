@@ -154,6 +154,30 @@ fn where_there_is_no_log_it_says_so_and_ends_well() {
     assert!(!dir.path().join("runlog").exists());
 }
 
+/// Some of it is some help, and none is a failure.
+#[test]
+fn what_cannot_be_read_is_told_of_and_is_a_failure_only_when_nothing_else_can() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("runlog");
+    std::fs::create_dir_all(&log).unwrap();
+    std::fs::write(log.join("20260103-000.jsonl.gz"), "no gzip").unwrap();
+    for some in [false, true] {
+        if some {
+            two_days(dir.path());
+        }
+        let out = run(dir.path(), &[]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(if some { 0 } else { 1 }), "{err}");
+        assert!(
+            err.contains("cannot read all of a file") && err.contains("20260103-000"),
+            "{err}"
+        );
+        assert_eq!(err.lines().count(), 1, "{err}");
+        let lines = String::from_utf8(out.stdout).unwrap().lines().count();
+        assert_eq!(lines, if some { 4 } else { 0 });
+    }
+}
+
 #[test]
 fn what_it_does_not_know_is_told_of() {
     let dir = tempfile::tempdir().unwrap();
@@ -167,7 +191,7 @@ fn what_it_does_not_know_is_told_of() {
         &["--limit"],
     ] {
         let out = run(dir.path(), args);
-        assert!(!out.status.success(), "{args:?}");
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
         assert!(out.stdout.is_empty() && !out.stderr.is_empty(), "{args:?}: {out:?}");
     }
 }

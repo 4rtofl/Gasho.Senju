@@ -305,12 +305,28 @@ async fn a_gasho_server_that_never_asks_for_the_log_is_sent_what_it_was() {
 /// Neither the commands nor the connection wait for the log, and a page goes only to the connection that asked for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn while_the_log_is_read_commands_are_answered_and_a_new_connection_is_not_sent_the_page_of_the_one_before() {
-    let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
     let dir = tempfile::tempdir().unwrap();
     two_days(dir.path());
+    let p = after_a_connection_that_asked_too(Logs::at(dir.path())).await;
+    assert_eq!(texts(&p).len(), 6, "{p}");
+}
+
+/// Nor does why there is none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_connection_is_not_sent_why_the_one_before_was_refused_either() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, "no folder").unwrap();
+    refused(&after_a_connection_that_asked_too(Logs::at(file)).await, "unreadable");
+}
+
+/// What a connection is answered that asks for a page while that of the one before, which dropped, is read still: the
+/// only answer it is sent.
+async fn after_a_connection_that_asked_too(logs: Logs) -> Value {
+    let mut hub = TestHub::start(vec![Answer::Welcome], None).await;
     // Each page is held until the test lets it go.
     let (go_on, held) = std::sync::mpsc::channel();
-    let _run = connect_logs(&senju(), &hub.url, Logs::at(dir.path()).held(held));
+    let _run = connect_logs(&senju(), &hub.url, logs.held(held));
     let ask = |id: &str| json!({ "type": "log.get", "requestId": id, "limit": 100 });
     let mut first = hub.next().await;
     first.status().await;
@@ -334,13 +350,14 @@ async fn while_the_log_is_read_commands_are_answered_and_a_new_connection_is_not
     go_on.send(()).unwrap();
     go_on.send(()).unwrap();
     let p = second.recv_kind("log.page").await;
-    assert_eq!((&p["requestId"], texts(&p).len()), (&json!("new"), 6), "{p}");
+    assert_eq!(p["requestId"], "new", "{p}");
     assert!(!second.closed_within(Duration::from_millis(300)).await);
     assert!(
         second.received().iter().all(|m| m["type"] != "log.page"),
         "{:?}",
         second.received()
     );
+    p
 }
 
 const AGAIN: &str = "GASHO_SENJU_TEST_LOGS_DIR";

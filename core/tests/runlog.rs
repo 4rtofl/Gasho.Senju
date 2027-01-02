@@ -127,6 +127,32 @@ fn past_the_limit_of_them_all_the_oldest_go_first_and_the_one_written_to_stays()
     assert!(size <= 500 + 400, "{size}");
 }
 
+/// On Windows, a folder that took the place of the log's is written to only when it is this user's alone: one that
+/// another gasho-senju made (as the one that takes the place of this at an update) is.
+#[test]
+fn the_folder_that_gasho_senju_makes_is_written_to_by_each_and_made_again_when_it_is_gone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("logs").join("gasho-senju");
+    let clock = Arc::new(Hands(AtomicI64::new(NOON)));
+    let [one, other] = [(); 2].map(|()| Log::open(options(&dir, &clock)));
+    let both_write = |text: &str| {
+        one.write(Level::Info, "test", &format!("{text}, one"));
+        other.write(Level::Info, "test", &format!("{text}, other"));
+        let mut texts = texts(&dir);
+        texts.retain(|t| t.starts_with(text));
+        texts.sort();
+        assert_eq!(texts, [format!("{text}, one"), format!("{text}, other")]);
+    };
+    both_write("at the start");
+    clock.0.fetch_add(DAY, Ordering::SeqCst);
+    both_write("on the next day");
+    std::fs::remove_dir_all(&dir).unwrap();
+    // It is looked for now and then.
+    clock.0.fetch_add(60_000, Ordering::SeqCst);
+    both_write("made again");
+    assert_eq!((one.dropped(), other.dropped()), (0, 0));
+}
+
 #[test]
 fn where_the_log_cannot_be_written_gasho_senju_goes_on() {
     if let Some(dir) = again() {

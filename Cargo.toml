@@ -22,9 +22,9 @@ flate2 = "1.1"
 # From Gasho.Daemon, all of one rev: the files of a run's log (gasho-log); the protocol's types, until 4rtofl/Gasho.Hub#2
 # moves them; and the mark of the machine, which gasho-daemon reads with the same crate. The branch of
 # 4rtofl/Gasho.Daemon#638 (4rtofl/Gasho.Epic#2233), until a commit of its main has it.
-gasho-log = { git = "https://github.com/4rtofl/Gasho.Daemon", rev = "481df8c546c551ce2cd3d9d7ca3f71ab3ddbba97" }
-gasho-machine = { git = "https://github.com/4rtofl/Gasho.Daemon", rev = "481df8c546c551ce2cd3d9d7ca3f71ab3ddbba97" }
-gasho-protocol = { git = "https://github.com/4rtofl/Gasho.Daemon", rev = "481df8c546c551ce2cd3d9d7ca3f71ab3ddbba97" }
+gasho-log = { git = "https://github.com/4rtofl/Gasho.Daemon", rev = "dc20eb01c0cbd08d3447f930cb0eb673741d69c6" }
+gasho-machine = { git = "https://github.com/4rtofl/Gasho.Daemon", rev = "dc20eb01c0cbd08d3447f930cb0eb673741d69c6" }
+gasho-protocol = { git = "https://github.com/4rtofl/Gasho.Daemon", rev = "dc20eb01c0cbd08d3447f930cb0eb673741d69c6" }
 png = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

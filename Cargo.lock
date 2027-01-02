@@ -1554,7 +1554,7 @@ dependencies = [
 [[package]]
 name = "gasho-log"
 version = "0.1.0"
-source = "git+https://github.com/4rtofl/Gasho.Daemon?rev=481df8c546c551ce2cd3d9d7ca3f71ab3ddbba97#481df8c546c551ce2cd3d9d7ca3f71ab3ddbba97"
+source = "git+https://github.com/4rtofl/Gasho.Daemon?rev=dc20eb01c0cbd08d3447f930cb0eb673741d69c6#dc20eb01c0cbd08d3447f930cb0eb673741d69c6"
 dependencies = [
  "flate2",
  "gasho-os",
@@ -1565,7 +1565,7 @@ dependencies = [
 [[package]]
 name = "gasho-machine"
 version = "0.1.0"
-source = "git+https://github.com/4rtofl/Gasho.Daemon?rev=481df8c546c551ce2cd3d9d7ca3f71ab3ddbba97#481df8c546c551ce2cd3d9d7ca3f71ab3ddbba97"
+source = "git+https://github.com/4rtofl/Gasho.Daemon?rev=dc20eb01c0cbd08d3447f930cb0eb673741d69c6#dc20eb01c0cbd08d3447f930cb0eb673741d69c6"
 dependencies = [
  "gasho-protocol",
  "getrandom 0.3.4",
@@ -1574,7 +1574,7 @@ dependencies = [
 [[package]]
 name = "gasho-os"
 version = "0.1.0"
-source = "git+https://github.com/4rtofl/Gasho.Daemon?rev=481df8c546c551ce2cd3d9d7ca3f71ab3ddbba97#481df8c546c551ce2cd3d9d7ca3f71ab3ddbba97"
+source = "git+https://github.com/4rtofl/Gasho.Daemon?rev=dc20eb01c0cbd08d3447f930cb0eb673741d69c6#dc20eb01c0cbd08d3447f930cb0eb673741d69c6"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -1583,7 +1583,7 @@ dependencies = [
 [[package]]
 name = "gasho-protocol"
 version = "0.1.0"
-source = "git+https://github.com/4rtofl/Gasho.Daemon?rev=481df8c546c551ce2cd3d9d7ca3f71ab3ddbba97#481df8c546c551ce2cd3d9d7ca3f71ab3ddbba97"
+source = "git+https://github.com/4rtofl/Gasho.Daemon?rev=dc20eb01c0cbd08d3447f930cb0eb673741d69c6#dc20eb01c0cbd08d3447f930cb0eb673741d69c6"
 dependencies = [
  "regress",
  "serde",

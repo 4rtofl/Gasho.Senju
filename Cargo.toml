@@ -19,14 +19,12 @@ base64 = "0.22"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 # flate2, sha2, tar and zip check and unpack gasho-senju's own updates (core/src/update.rs), as Gasho.GPUI does.
 flate2 = "1.1"
-# The files of a run's log, from Gasho.Daemon's log/ (the head of 4rtofl/Gasho.Daemon#646 at e174a8e; 4rtofl/Gasho.Epic#2233
-# changes it to a commit of its main).
-gasho-log = { git = "https://github.com/4rtofl/Gasho.Daemon", rev = "e174a8ec2088133567f6b38f5e0be4fbe4fde8c7" }
-# The protocol's types, from Gasho.Daemon's protocol/ until 4rtofl/Gasho.Hub#2 moves them, and the mark of the machine,
-# which gasho-daemon reads with the same crate (the head of 4rtofl/Gasho.Daemon#643 at 0f925cc: 4rtofl/Gasho.Epic#2165;
-# its main once that is merged). Both of one rev: the types of the one are the other's.
-gasho-machine = { git = "https://github.com/4rtofl/Gasho.Daemon", rev = "0f925cc667710f2ec6321e8a862257d753a13968" }
-gasho-protocol = { git = "https://github.com/4rtofl/Gasho.Daemon", rev = "0f925cc667710f2ec6321e8a862257d753a13968" }
+# From Gasho.Daemon, all of one rev: the files of a run's log (gasho-log); the protocol's types, until 4rtofl/Gasho.Hub#2
+# moves them; and the mark of the machine, which gasho-daemon reads with the same crate. The branch of
+# 4rtofl/Gasho.Daemon#638 (4rtofl/Gasho.Epic#2233), until a commit of its main has it.
+gasho-log = { git = "https://github.com/4rtofl/Gasho.Daemon", rev = "f11b300722dc3b7552291938ba945c363803e176" }
+gasho-machine = { git = "https://github.com/4rtofl/Gasho.Daemon", rev = "f11b300722dc3b7552291938ba945c363803e176" }
+gasho-protocol = { git = "https://github.com/4rtofl/Gasho.Daemon", rev = "f11b300722dc3b7552291938ba945c363803e176" }
 png = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

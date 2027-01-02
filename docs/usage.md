@@ -200,6 +200,29 @@ gasho-senju run
 - エージェントが打った文と、セッションの名前は書きません。登録のトークンなどの秘密は、`…` に替えてから書きます
 - フォルダーとファイルは、その人だけが読み書きできます。書けないとき（ディスクがいっぱい、権限が無い）は、書かずに動き続けます
 
+実行ログは、Gasho の画面からも、gasho-senju のマシンのコマンドからも読めます。
+
+- Gasho の画面：端末が頼むと、Gasho サーバーが gasho-senju に取り次ぎ、gasho-senju が新しい行から少しずつ返します。送る前に、秘密をもう一度 `…` に替えます。読むのは上のフォルダーの実行ログだけで、「操作の記録」（`senju.jsonl`・`senju.jsonl.1`）は、同じフォルダーに置いていても返しません。読んだことは、実行ログにも操作の記録にも残しません。対応していない古い Gasho サーバーにつないだときは、今までどおり動きます
+- コマンド：`gasho-senju logs`。gasho-senju が止まっていても、動いていても読めます。圧縮した前の日の分も続けて出します
+
+```sh
+gasho-senju logs                                    # 新しい 200 行を、古い順に出す（最後が最新）
+gasho-senju logs --since 2027-01-01 --level warn    # その日からの、warn と error
+gasho-senju logs --grep hub --limit 0               # 「hub」を含む行を、すべて
+```
+
+| 引数 | 意味 |
+|---|---|
+| `--since <日付か時刻>`・`--until <日付か時刻>` | その時刻から・その時刻より前の行。`2027-01-02`、`12:04`（今日）、`"2027-01-02 12:04"` のように書く。そのマシンの時刻帯で読む。日付だけの `--until` は、その日の終わりまで |
+| `--level <error\|warn\|info\|debug>` | その重さ以上の行 |
+| `--grep <文>` | 文か出どころにその文を含む行（英字の大文字と小文字は分けない） |
+| `--limit <行数>` | 出す行の数（既定は 200。0 ならすべて） |
+| `--json` | ファイルの行のまま（1 行に 1 つの JSON）出す |
+
+- 1 行は `2027-01-02 12:04:05.678 warn hub: 文` の形です。文の中の改行は、次の行を空白 4 つで下げて出します。出す行が無いときは、そのことを標準エラー出力に書いて、0 で終わります
+- macOS では、ターミナルで `"/Applications/Gasho Senju.app/Contents/MacOS/gasho-senju" logs` を実行します（画面の許可は要りません）
+- Windows では、PowerShell かコマンド プロンプトで実行します。`gasho-senju.exe` は GUI のプログラムなので、そのまま実行すると、プロンプトが先に戻り、そのあとに行が出ます。終わりまで待つには `gasho-senju logs | more` のようにパイプにつなぎます
+
 ## 使い方（Linux・Wayland）
 
 GNOME 45 以降（mutter と xdg-desktop-portal-gnome）と、KDE Plasma 6.1 以降（kwin と xdg-desktop-portal-kde）で動きます。画面は xdg-desktop-portal の ScreenCast と PipeWire で撮り、入力は RemoteDesktop のポータルで送ります。wlroots の系統（Sway など）は、RemoteDesktop のポータルが無いので対象外です（起動すると、理由を出して終わります）。

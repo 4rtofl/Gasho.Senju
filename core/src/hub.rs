@@ -5,9 +5,9 @@
 //! The connection to the Gasho server, as gasho-daemon keeps its own (its hub_client.rs): a WebSocket to `/ws/senju`
 //! opened with the device's token (hello), its state once welcomed (status, and again whenever it changes), the
 //! commands done one at a time (screen.request -> screen.result), and connecting again with backoff when it drops or
-//! falls silent. An `update` has it put a newer version of itself in its place (update.rs): it answers whether it took
-//! it (update.result), tells its steps in `status`, answers the commands it still has, and ends for whoever runs it to
-//! start the new one.
+//! falls silent. A `log.get` is answered with a page of the log of its runs (log.page; logs.rs). An `update` has it put
+//! a newer version of itself in its place (update.rs): it answers whether it took it (update.result), tells its steps in
+//! `status`, answers the commands it still has, and ends for whoever runs it to start the new one.
 //! When the URL opens no WebSocket, `/.well-known/gasho-hub` says where the Gasho server went: gasho-senju goes there by
 //! itself on the same host only, and never from https to http; else it tells the person to register it again.
 use std::path::PathBuf;
@@ -17,7 +17,8 @@ use std::time::{Duration, SystemTime};
 
 use futures_util::{Sink, SinkExt, StreamExt};
 use gasho_protocol::{
-    HubToSenju, MachineHost, ScreenCommand, ScreenRefusal, ScreenRefusalKind, ScreenResult, ScreenSession, SenjuToHub,
+    HubToSenju, LogRefusal, MachineHost, ScreenCommand, ScreenRefusal, ScreenRefusalKind, ScreenResult, ScreenSession,
+    SenjuToHub,
 };
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout_at};
@@ -25,6 +26,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 use crate::credentials::{self, Credentials, Undiscovered};
+use crate::logs::{self, Logs, Wanted};
 use crate::message::{self, Incoming};
 use crate::seen::View;
 use crate::senju::Senju;
@@ -91,6 +93,8 @@ pub struct Connect {
     /// The machine gasho-senju runs on, for `hello` (machine::host), so that Gasho shows it as one with the
     /// gasho-daemon there. A Gasho server that does not know it passes it by.
     pub host: Option<MachineHost>,
+    /// The log that the Gasho server may ask for.
+    pub logs: Logs,
 }
 
 /// When a command came, by two clocks: on Linux and macOS, `Instant` stands still while the machine sleeps.
@@ -245,7 +249,11 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
         backoff: wait,
         update,
         host,
+        logs,
     } = c;
+    // The pages of the log that were asked for, each for the connection that asked.
+    let (pages, mut paged) = mpsc::unbounded_channel::<(u64, SenjuToHub)>();
+    let log = logs.pages();
     let status = || text(&senju.status_with(update.as_ref().map(|u| u.info())));
     // The update that is ready, and by when gasho-senju starts again with it.
     let mut pending: Option<(Ready, Instant)> = None;
@@ -392,6 +400,46 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
                                                 break;
                                             }
                                         }
+                                        // That it was asked is said nowhere: whoever reads the log would fill it.
+                                        Incoming::Message(HubToSenju::LogGet {
+                                            request_id,
+                                            cursor,
+                                            since,
+                                            until,
+                                            level,
+                                            text: contains,
+                                            limit,
+                                        }) => {
+                                            if !ready {
+                                                continue;
+                                            }
+                                            let wanted = Wanted {
+                                                cursor,
+                                                since,
+                                                until,
+                                                level,
+                                                text: contains,
+                                                limit,
+                                            };
+                                            let to = pages.clone();
+                                            let then = move |page| {
+                                                let _ = to.send((conn, page));
+                                            };
+                                            if let Some(refused) = logs::ask(log.as_ref(), request_id, wanted, then)
+                                                && lost(&mut broken, send(&mut write, text(&refused), gone_at).await)
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        Incoming::UnreadableLogGet { request_id } => {
+                                            if !ready {
+                                                continue;
+                                            }
+                                            let m = logs::refused(request_id, LogRefusal::Unsupported);
+                                            if lost(&mut broken, send(&mut write, text(&m), gone_at).await) {
+                                                break;
+                                            }
+                                        }
                                         Incoming::Message(HubToSenju::Unrecognized) => {}
                                         Incoming::Unreadable { request_id, why } => {
                                             log_warn!("could not read command {request_id}: {why}");
@@ -443,6 +491,11 @@ pub async fn run(senju: Arc<Senju>, c: Connect) -> End {
                                         break;
                                     }
                                     senju.saw(view);
+                                }
+                            }
+                            Some((from, m)) = paged.recv(), if ready => {
+                                if from == conn && lost(&mut broken, send(&mut write, text(&m), gone_at).await) {
+                                    break;
                                 }
                             }
                             Ok(()) = changes.changed(), if ready => {

@@ -20,6 +20,10 @@ pub enum Incoming {
         request_id: String,
         why: String,
     },
+    /// An ask for the log that did not read: answered with `reason: "unsupported"`.
+    UnreadableLogGet {
+        request_id: String,
+    },
     /// Anything else that did not read: dropped.
     Dropped(String),
 }
@@ -43,6 +47,9 @@ pub fn read(text: &str) -> Incoming {
         (Some("update"), Some(id)) if !id.is_empty() => Incoming::UnreadableUpdate {
             request_id: id.to_string(),
             why,
+        },
+        (Some("log.get"), Some(id)) if !id.is_empty() => Incoming::UnreadableLogGet {
+            request_id: id.to_string(),
         },
         (t, _) => Incoming::Dropped(format!("{}: {why}", t.unwrap_or("a message without a type"))),
     }
@@ -105,6 +112,20 @@ mod tests {
         };
         assert_eq!(request_id, "u2");
         assert!(why.contains("url"), "{why}");
+    }
+
+    #[test]
+    fn an_ask_for_the_log_with_a_field_not_known_is_answered_by_its_request_id() {
+        assert!(matches!(
+            read(r#"{"type":"log.get","requestId":"l1","limit":10}"#),
+            Incoming::Message(HubToSenju::LogGet { .. })
+        ));
+        assert_eq!(
+            read(r#"{"type":"log.get","requestId":"l2","limit":10,"path":"/etc/passwd"}"#),
+            Incoming::UnreadableLogGet {
+                request_id: "l2".into()
+            }
+        );
     }
 
     #[test]

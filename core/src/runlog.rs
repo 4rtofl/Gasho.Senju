@@ -67,6 +67,11 @@ fn folder(said: Option<PathBuf>) -> Option<PathBuf> {
     }
 }
 
+/// Where this process keeps its log, or would: every way of reading it (logs.rs) is of this folder. None: it is off.
+pub fn dir() -> Option<PathBuf> {
+    folder(std::env::var_os(ENV).map(PathBuf::from))
+}
+
 /// How gasho-senju keeps its log in `dir`.
 pub fn options(dir: PathBuf) -> Options {
     Options {
@@ -82,7 +87,7 @@ pub fn options(dir: PathBuf) -> Options {
 /// Keeps the log of this run from now on, a panic's place and reason too, where [`ENV`] or the default says. What
 /// cannot be written is left out: gasho-senju runs without.
 pub fn start() {
-    if let Some(dir) = folder(std::env::var_os(ENV).map(PathBuf::from)) {
+    if let Some(dir) = dir() {
         start_with(options(dir));
     }
 }

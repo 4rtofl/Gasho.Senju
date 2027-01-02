@@ -112,17 +112,11 @@ fn only_the_lines_that_are_asked_for_are_written() {
     ] {
         assert_eq!(ends(&said(dir.path(), args)), texts, "{args:?}");
     }
+    // As the files have it.
     let lines = said(dir.path(), &["--json", "--limit", "1"]);
     assert_eq!(
         lines,
-        [line("2026-01-02T12:00:00.000Z", "info", "Wayland::bus", "four").trim_end()].map(|l| {
-            // The keys in the order the log has them.
-            let v: serde_json::Value = serde_json::from_str(l).unwrap();
-            format!(
-                r#"{{"at":{},"level":{},"from":{},"text":{}}}"#,
-                v["at"], v["level"], v["from"], v["text"]
-            )
-        })
+        [line("2026-01-02T12:00:00.000Z", "info", "Wayland::bus", "four").trim_end()]
     );
 }
 

@@ -462,6 +462,7 @@ impl Senju {
             screens: self.screens(),
             commands: self.platform.commands(),
             update,
+            can_read_logs: Some(true),
         }
     }
 

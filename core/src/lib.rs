@@ -10,6 +10,7 @@ pub mod credentials;
 pub mod hub;
 pub mod image;
 pub mod keys;
+pub mod logs;
 pub mod message;
 pub mod platform;
 pub mod record;

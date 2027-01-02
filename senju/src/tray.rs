@@ -411,6 +411,7 @@ pub(crate) fn run(args: &[String], resident: bool, console: bool) -> Result<(), 
                 backoff: Backoff::default(),
                 update: Some(update.clone()),
                 host: Some(gasho_senju_core::machine::host()),
+                logs: gasho_senju_core::logs::Logs::here(),
             };
             let end = tokio::select! {
                 end = hub::run(senju.clone(), connect) => end,

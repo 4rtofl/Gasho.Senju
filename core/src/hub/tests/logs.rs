@@ -236,6 +236,10 @@ async fn the_record_of_the_commands_is_not_given_however_it_is_asked_for() {
     ] {
         refused(&page(&mut conn, json!({ "cursor": cursor })).await, "invalid");
     }
+    // No more than 200 characters are looked for.
+    let p = page(&mut conn, json!({ "text": "あ".repeat(200) })).await;
+    assert!(texts(&p).is_empty() && p.get("error").is_none(), "{p}");
+    refused(&page(&mut conn, json!({ "text": "あ".repeat(201) })).await, "invalid");
     // Nothing that is asked says where to read, and it is answered by its requestId all the same.
     for field in ["path", "dir", "file"] {
         let p = page(
